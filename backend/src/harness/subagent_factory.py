@@ -1,0 +1,316 @@
+"""Build a compiled deep-agent graph from a stored ``AgentConfig``.
+
+One file, one entry point: :func:`build_subagent`. Memoised per
+``(agent_config_id, version)`` so that editing an agent does not retroactively
+change in-flight threads — they are bound to the version they snapshotted at
+their first message (the lock-config-per-thread rule from CLAUDE.md).
+"""
+
+from __future__ import annotations
+
+import asyncio
+import os
+import time
+from dataclasses import dataclass
+from typing import Any
+from uuid import UUID
+
+from deepagents import create_deep_agent
+from langchain.chat_models import init_chat_model
+from langchain_core.language_models import BaseChatModel
+from langchain_core.tools import BaseTool, StructuredTool
+from langchain_mcp_adapters.client import MultiServerMCPClient
+from langgraph.types import interrupt
+from pydantic import BaseModel
+from sqlalchemy import text
+
+from harness.checkpoint import get_checkpointer
+from harness.config import get_settings
+from harness.db import connection
+from harness.logging_setup import get_logger
+from harness.skill_loader import build_skill_bundle
+from harness.tools.builtin import resolve_builtin_tools
+from harness.tools.defaults import default_subagents
+
+log = get_logger(__name__)
+
+_TTL_SECONDS = 300
+
+
+@dataclass
+class _CacheEntry:
+    graph: Any
+    version: int
+    expires_at: float
+
+
+_cache: dict[str, _CacheEntry] = {}
+
+
+# ---------------------------------------------------------------------------
+# Public API
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class SubagentBuild:
+    id: str
+    name: str
+    description: str
+    graph: Any  # CompiledStateGraph
+    version: int
+
+
+async def build_subagent(agent_id: UUID | str) -> SubagentBuild:
+    """Build (or fetch from cache) the compiled deep-agent graph for an agent_id."""
+    aid = str(agent_id)
+    config = await _load_agent_full(aid)
+    if config is None:
+        raise LookupError(f"agent_config {aid} not found")
+
+    cached = _cache.get(aid)
+    now = time.time()
+    if cached and cached.version == config["version"] and cached.expires_at > now:
+        return SubagentBuild(
+            id=aid,
+            name=config["name"],
+            description=config["description"],
+            graph=cached.graph,
+            version=config["version"],
+        )
+
+    graph = await _compile(config)
+    _cache[aid] = _CacheEntry(graph=graph, version=config["version"], expires_at=now + _TTL_SECONDS)
+    return SubagentBuild(
+        id=aid,
+        name=config["name"],
+        description=config["description"],
+        graph=graph,
+        version=config["version"],
+    )
+
+
+def invalidate_subagent(agent_id: UUID | str) -> None:
+    _cache.pop(str(agent_id), None)
+
+
+# ---------------------------------------------------------------------------
+# Loading config rows
+# ---------------------------------------------------------------------------
+
+
+async def _load_agent_full(agent_id: str) -> dict[str, Any] | None:
+    async with connection() as conn:
+        row = (
+            await conn.execute(
+                text(
+                    "SELECT id::text, owner_id, name, description, provider, model, "
+                    "model_params, system_prompt, require_tool_approval, version "
+                    "FROM agent_configs WHERE id = :id"
+                ),
+                {"id": agent_id},
+            )
+        ).mappings().first()
+        if row is None:
+            return None
+
+        skills = (
+            await conn.execute(
+                text(
+                    "SELECT skill_id::text AS skill_id, load_mode "
+                    "FROM agent_skills WHERE agent_id = :id"
+                ),
+                {"id": agent_id},
+            )
+        ).mappings().all()
+
+        mcps = (
+            await conn.execute(
+                text(
+                    "SELECT name, url, auth_secret_ref "
+                    "FROM agent_mcp_servers WHERE agent_id = :id AND enabled = TRUE"
+                ),
+                {"id": agent_id},
+            )
+        ).mappings().all()
+
+        builtins = (
+            await conn.execute(
+                text("SELECT tool_name, config FROM agent_builtin_tools WHERE agent_id = :id"),
+                {"id": agent_id},
+            )
+        ).mappings().all()
+
+        return {
+            **dict(row),
+            "skills": [(r["skill_id"], r["load_mode"]) for r in skills],
+            "mcps": [dict(r) for r in mcps],
+            "builtins": [(r["tool_name"], dict(r["config"] or {})) for r in builtins],
+        }
+
+
+# ---------------------------------------------------------------------------
+# Compilation
+# ---------------------------------------------------------------------------
+
+
+def _build_model(provider: str, model: str, params: dict[str, Any]) -> BaseChatModel:
+    """Provider-aware LLM construction via ``init_chat_model``."""
+    kwargs: dict[str, Any] = dict(params or {})
+    if provider == "ollama":
+        kwargs.setdefault("base_url", get_settings().ollama_base_url)
+    return init_chat_model(model=model, model_provider=provider, **kwargs)
+
+
+async def _build_mcp_tools(mcps: list[dict[str, Any]]) -> list[BaseTool]:
+    if not mcps:
+        return []
+    server_map: dict[str, dict[str, Any]] = {}
+    for row in mcps:
+        entry: dict[str, Any] = {"url": row["url"], "transport": _detect_transport(row["url"])}
+        ref = row.get("auth_secret_ref")
+        if ref:
+            token = os.environ.get(ref)
+            if token:
+                entry["headers"] = {"Authorization": f"Bearer {token}"}
+            else:
+                log.warning("mcp.missing_secret", server=row["name"], ref=ref)
+        server_map[row["name"]] = entry
+
+    try:
+        client = MultiServerMCPClient(server_map)
+        return await client.get_tools()
+    except Exception as e:  # pragma: no cover - network dependent
+        log.error("mcp.load_failed", error=str(e))
+        return []
+
+
+def _detect_transport(url: str) -> str:
+    return "sse" if url.rstrip("/").endswith("/sse") else "streamable_http"
+
+
+def _wrap_for_hitl(tools: list[BaseTool], agent_name: str) -> list[BaseTool]:
+    """Wrap each tool so it calls ``interrupt(...)`` before executing.
+
+    Resume payload contract (frontend ↔ backend):
+      "approve"            → run the tool with original args
+      "reject"             → return a refusal message; tool not executed
+      {"edit": {...args}}  → run the tool with edited args
+    """
+    wrapped: list[BaseTool] = []
+    for tool in tools:
+        wrapped.append(_wrap_tool(tool, agent_name))
+    return wrapped
+
+
+def _wrap_tool(tool: BaseTool, agent_name: str) -> BaseTool:
+    inner = tool
+
+    def _gated(**kwargs: Any) -> Any:
+        decision = interrupt(
+            {
+                "type": "tool_approval",
+                "agent": agent_name,
+                "tool": inner.name,
+                "args": kwargs,
+                "rationale": inner.description,
+            }
+        )
+        if decision == "approve" or decision is None:
+            return inner.invoke(kwargs)
+        if isinstance(decision, dict) and "edit" in decision:
+            return inner.invoke(decision["edit"])
+        return f"User rejected the tool call to {inner.name}."
+
+    args_schema: type[BaseModel] | None = inner.args_schema  # type: ignore[assignment]
+    return StructuredTool.from_function(
+        func=_gated,
+        name=inner.name,
+        description=inner.description,
+        args_schema=args_schema,
+    )
+
+
+async def _compile(cfg: dict[str, Any]) -> Any:
+    # 1. Skills → instruction appendix + VFS files + discoverable tools
+    bundle = build_skill_bundle(cfg["owner_id"], cfg["skills"])
+
+    # 2. Tools: builtin + MCP + discoverable skill loaders
+    builtin_tools = resolve_builtin_tools(cfg["builtins"])
+    mcp_tools = await _build_mcp_tools(cfg["mcps"])
+    tools: list[BaseTool] = [*builtin_tools, *mcp_tools, *bundle.discoverable_tools]
+
+    # 3. HITL gate (if enabled on this agent)
+    if cfg["require_tool_approval"]:
+        tools = _wrap_for_hitl(tools, cfg["name"])
+
+    # 4. Compose final instructions
+    instructions = cfg["system_prompt"].strip()
+    if bundle.instruction_appendix:
+        instructions = f"{instructions}\n\n{bundle.instruction_appendix}".strip()
+
+    # 5. Build the deepagent
+    model = _build_model(cfg["provider"], cfg["model"], cfg["model_params"] or {})
+    checkpointer = await get_checkpointer()
+
+    graph = create_deep_agent(
+        tools=tools,
+        system_prompt=instructions,
+        model=model,
+        subagents=default_subagents(),
+    )
+    # The deepagent factory returns an uncompiled or pre-compiled graph depending
+    # on version. Normalise: if it's already compiled it has `.invoke`; if not we
+    # call `.compile`. Either way attach our shared checkpointer.
+    if hasattr(graph, "compile") and not hasattr(graph, "ainvoke"):
+        graph = graph.compile(checkpointer=checkpointer)
+    else:
+        # Already compiled — re-bind the checkpointer if the deepagent didn't.
+        try:
+            graph.checkpointer = checkpointer  # type: ignore[attr-defined]
+        except Exception:
+            pass
+
+    # Preload virtual filesystem files via the deepagent's "files" state slot.
+    if bundle.initial_files:
+        graph = _attach_initial_files(graph, bundle.initial_files)
+
+    return graph
+
+
+def _attach_initial_files(graph: Any, files: dict[str, str]) -> Any:
+    """Inject seed files into the deepagent state on first turn.
+
+    deepagents stores virtual-filesystem contents under a ``files`` key in
+    state. We attach a one-shot input transformer that merges these on the
+    initial invocation.
+    """
+    original_invoke = graph.ainvoke
+
+    async def _ainvoke(state: dict[str, Any], config: Any | None = None, **kw: Any) -> Any:
+        if "files" not in state:
+            state = {**state, "files": dict(files)}
+        else:
+            merged = {**files, **state["files"]}
+            state = {**state, "files": merged}
+        return await original_invoke(state, config=config, **kw)
+
+    graph.ainvoke = _ainvoke  # type: ignore[method-assign]
+    return graph
+
+
+# Optional helper: warm the cache on startup ---------------------------------
+
+
+async def warm_cache(owner_id: str) -> None:
+    async with connection() as conn:
+        rows = (
+            await conn.execute(
+                text(
+                    "SELECT id::text FROM agent_configs "
+                    "WHERE owner_id = :owner AND subagent_enabled = TRUE"
+                ),
+                {"owner": owner_id},
+            )
+        ).all()
+    await asyncio.gather(*(build_subagent(r[0]) for r in rows), return_exceptions=True)

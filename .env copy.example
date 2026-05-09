@@ -1,0 +1,36 @@
+# =============================================================================
+# Personal Agent Harness — environment variables
+# Copy to .env and fill in. Never commit .env.
+# =============================================================================
+
+# --- Database ---------------------------------------------------------------
+# Used by both the migration runner and PostgresSaver.
+DATABASE_URL=postgresql://harness:harness@localhost:5432/harness
+
+# --- LLM providers ----------------------------------------------------------
+# Provide whichever you intend to use. Agents that reference a provider
+# whose key is unset will fail at first turn with a clear error.
+ANTHROPIC_API_KEY=
+OPENAI_API_KEY=
+GOOGLE_API_KEY=
+
+# Ollama is reached over HTTP; no API key needed.
+# In docker-compose, the backend reaches the host's Ollama via
+# host.docker.internal:11434. Adjust if running natively.
+OLLAMA_BASE_URL=http://host.docker.internal:11434
+
+# --- Observability ----------------------------------------------------------
+# LangSmith tracing is wired from day one (CLAUDE.md). Leave key blank to
+# disable; set LANGSMITH_TRACING=false to disable explicitly.
+LANGSMITH_API_KEY=
+LANGSMITH_TRACING=true
+LANGSMITH_PROJECT=harness-me
+
+# --- MCP server auth (examples) --------------------------------------------
+# auth_secret_ref columns in agent_mcp_servers point to env-var names like
+# the ones below. Add one entry per MCP server you connect to.
+EXAMPLE_MCP_TOKEN=
+
+# --- Solo-mode owner --------------------------------------------------------
+# Hardcoded in v1; future NextAuth replaces this with the session user.
+HARNESS_OWNER_ID=me

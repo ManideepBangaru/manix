@@ -1,0 +1,69 @@
+# =============================================================================
+# docker-compose.yml — Personal Agent Harness (local-only v1)
+#
+# Services:
+#   postgres   16 — checkpoints + control-plane tables (one engine)
+#   backend    LangGraph Server + custom HTTP routes (Starlette mounted via
+#              langgraph.json). Reads .env at the repo root.
+#   frontend   Next.js 15 chat + admin
+#
+# Ollama lives on the host; the backend reaches it at host.docker.internal.
+# On Linux see the `extra_hosts` block below.
+# =============================================================================
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: harness
+      POSTGRES_PASSWORD: harness
+      POSTGRES_DB: harness
+    ports:
+      - "5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "harness"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    depends_on:
+      postgres:
+        condition: service_healthy
+    env_file:
+      - ./.env
+    environment:
+      DATABASE_URL: postgresql://harness:harness@postgres:5432/harness
+      OLLAMA_BASE_URL: http://host.docker.internal:11434
+      HARNESS_OWNER_ID: ${HARNESS_OWNER_ID:-me}
+      LANGSMITH_TRACING: ${LANGSMITH_TRACING:-true}
+      LANGSMITH_PROJECT: ${LANGSMITH_PROJECT:-harness-me}
+    ports:
+      - "2024:2024"
+    volumes:
+      # Persist user-authored skill folders across container restarts.
+      - ./backend/data/skills:/app/data/skills
+    extra_hosts:
+      # Required on Linux to reach the host's Ollama. No-op on Mac/Windows.
+      - "host.docker.internal:host-gateway"
+
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+      args:
+        NEXT_PUBLIC_API_URL: http://localhost:2024
+        NEXT_PUBLIC_OWNER_ID: ${HARNESS_OWNER_ID:-me}
+        NEXT_PUBLIC_ASSISTANT_ID: supervisor
+    depends_on:
+      - backend
+    ports:
+      - "3000:3000"
+
+volumes:
+  pgdata:

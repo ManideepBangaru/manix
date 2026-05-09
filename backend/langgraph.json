@@ -1,0 +1,11 @@
+{
+  "dependencies": ["."],
+  "graphs": {
+    "supervisor": "./src/harness/supervisor.py:make_supervisor_graph"
+  },
+  "env": "../.env",
+  "http": {
+    "app": "./src/harness/control_plane/app.py:app"
+  },
+  "python_version": "3.12"
+}
