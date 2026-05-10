@@ -2,14 +2,27 @@
 
 Note: standard thread CRUD (create, run, stream, delete) is provided by
 LangGraph Server's auto-generated SDK endpoints. These custom routes only
-add the harness-specific bits: scoping by owner and the time-travel fork.
+add the harness-specific bits: scoping by owner, time-travel history, and
+LLM-titled threads.
+
+Implementation: we talk to the LangGraph Server via the official
+``langgraph_sdk`` async client over HTTP loopback. The licensed
+``langchain/langgraph-api`` postgres runtime does not expose a Python
+``Threads`` ops class — thread state lives behind a Go gRPC core — so the
+SDK is the supported surface. Same code works against ``langgraph dev``
+(in-mem) and the production postgres image.
 """
 
 from __future__ import annotations
 
+import os
+from functools import lru_cache
+from typing import Any
+from uuid import UUID
+
 from langchain.chat_models import init_chat_model
-from langgraph_runtime.database import connect
-from langgraph_runtime.ops import Threads
+from langgraph_sdk import get_client
+from langgraph_sdk.client import LangGraphClient
 from starlette.requests import Request
 from starlette.responses import Response
 from starlette.routing import Route
@@ -27,6 +40,18 @@ _TITLE_SYSTEM = (
 )
 
 
+@lru_cache(maxsize=1)
+def _client() -> LangGraphClient:
+    """One shared async SDK client, talking to the local LangGraph Server.
+
+    The base image binds the API on :8000 inside the container; ``langgraph
+    dev`` defaults to :2024. Override via ``LANGGRAPH_API_URL`` if needed.
+    """
+    url = os.environ.get("LANGGRAPH_API_URL", "http://localhost:8000")
+    api_key = os.environ.get("LANGGRAPH_API_KEY") or None
+    return get_client(url=url, api_key=api_key)
+
+
 def _title_model():
     """Pick a small/cheap model based on which provider key is available.
 
@@ -34,7 +59,6 @@ def _title_model():
     Google. Caller wraps in try/except so an unavailable provider triggers
     the heuristic fallback.
     """
-    import os
     if os.environ.get("ANTHROPIC_API_KEY"):
         return init_chat_model(model="claude-haiku-4-5-20251001", model_provider="anthropic")
     if os.environ.get("OPENAI_API_KEY"):
@@ -58,25 +82,17 @@ def _serialize_thread(t: dict) -> dict:
 
 async def list_threads(request: Request) -> Response:
     user_id = current_user_id(request)
-    # Threads live in the LangGraph runtime store (inmem for `langgraph dev`,
-    # Postgres for prod). Use the runtime ops API rather than raw SQL — there
-    # is no `thread` table in our app DB.
-    #
     # Solo-mode posture: include threads tagged with `owner_id` plus any
     # legacy/untagged threads. When real auth lands, tighten the filter to
-    # require `owner_id` match.
-    async with connect() as conn:
-        threads_iter, _ = await Threads.search(
-            conn,
-            metadata=None,
-            values=None,
-            status=None,
-            limit=200,
-            offset=0,
-            sort_by="updated_at",
-            sort_order="DESC",
-        )
-        raw = [t async for t in threads_iter] if hasattr(threads_iter, "__aiter__") else list(threads_iter)
+    # require `owner_id` match (or push it into metadata= on the search).
+    raw = await _client().threads.search(
+        metadata=None,
+        status=None,
+        limit=200,
+        offset=0,
+        sort_by="updated_at",
+        sort_order="desc",
+    )
     visible = [
         t for t in raw
         if (t.get("metadata") or {}).get("owner_id") in (None, user_id)
@@ -91,62 +107,106 @@ def _msg_payload(m: object) -> dict:
 
 
 async def thread_history(request: Request) -> Response:
-    """Return checkpoint history for one thread — drives the time-travel rail.
-
-    Reads from the LangGraph runtime's own checkpointer (inmem in `langgraph dev`,
-    Postgres in deployed mode) — the platform injects this at request time and
-    ignores any checkpointer baked into the graph factory.
-    """
+    """Return checkpoint history for one thread — drives the time-travel rail."""
     thread_id = request.path_params["thread_id"]
-    config = {"configurable": {"thread_id": thread_id}}
-    snapshots = []
-    async with connect() as conn:
-        states = await Threads.State.list(conn, config=config, limit=200)
+    states = await _client().threads.get_history(thread_id=thread_id, limit=200)
+
+    snapshots: list[dict] = []
     for state in states:
-        cfg = getattr(state, "config", None) or {}
-        configurable = cfg.get("configurable", {}) if isinstance(cfg, dict) else {}
-        values = getattr(state, "values", {}) or {}
+        # SDK returns dicts. Newer servers expose checkpoint_id at the top
+        # level; older ones nest it under config.configurable. Handle both.
+        cfg = state.get("config") or {}
+        configurable = cfg.get("configurable") or {} if isinstance(cfg, dict) else {}
+        checkpoint_id = state.get("checkpoint_id") or configurable.get("checkpoint_id")
+        values = state.get("values") or {}
         messages = values.get("messages", []) if isinstance(values, dict) else []
-        created_at = getattr(state, "created_at", None)
+        created_at = state.get("created_at")
         snapshots.append(
             {
-                "checkpoint_id": configurable.get("checkpoint_id"),
+                "checkpoint_id": checkpoint_id,
                 "messages": [_msg_payload(m) for m in messages],
                 "created_at": (
                     created_at.isoformat() if hasattr(created_at, "isoformat") else created_at
                 ),
-                "next": list(getattr(state, "next", ()) or ()),
+                "next": list(state.get("next") or ()),
             }
         )
     return ok(snapshots)
 
 
-async def fork_thread(request: Request) -> Response:
-    """Fork from a past supervisor checkpoint into a fresh thread.
+async def _get_thread_or_none(thread_id: str | UUID) -> dict | None:
+    try:
+        return await _client().threads.get(str(thread_id))
+    except Exception as e:  # noqa: BLE001
+        # SDK raises httpx.HTTPStatusError on 404; treat any fetch failure as
+        # "not found" for the caller's purposes (delete cascade tolerates it).
+        log.debug("thread.get.miss", thread_id=str(thread_id), error=str(e))
+        return None
 
-    Implementation note: forking-at-checkpoint goes through the standard
-    LangGraph SDK on the frontend (``client.runs.stream`` with a ``checkpoint``
-    payload + ``if_not_exists="create"``). This route only carves out a new
-    thread id and echoes the fork pointer so the UI can route to it.
+
+async def delete_thread(request: Request) -> Response:
+    """Delete a thread and cascade to every descendant branch.
+
+    A descendant is any thread whose ``metadata.parent_thread_id`` eventually
+    chains back to this one. We BFS through the parent_thread_id metadata
+    pointer and delete leaves first.
     """
-    src_thread = request.path_params["thread_id"]
-    body = await request.json()
-    checkpoint_id = body.get("checkpoint_id")
-    if not checkpoint_id:
-        return err("checkpoint_id required", 400)
-
-    from uuid import uuid4
+    raw_id = request.path_params["thread_id"]
     user_id = current_user_id(request)
-    new_thread_id = str(uuid4())
-    return ok(
-        {
-            "thread_id": new_thread_id,
-            "forked_from": src_thread,
-            "checkpoint_id": checkpoint_id,
-            "owner_id": user_id,
-        },
-        201,
-    )
+    try:
+        root_uuid = UUID(raw_id)
+    except ValueError:
+        return err("invalid thread_id", 400)
+
+    client = _client()
+
+    root = await _get_thread_or_none(root_uuid)
+    if root is None:
+        return err("not found", 404)
+    owner = (root.get("metadata") or {}).get("owner_id")
+    if owner not in (None, user_id):
+        return err("forbidden", 403)
+
+    # BFS all descendants via metadata.parent_thread_id.
+    to_visit: list[UUID] = [root_uuid]
+    all_ids: list[UUID] = []
+    seen: set[UUID] = set()
+    while to_visit:
+        current = to_visit.pop()
+        if current in seen:
+            continue
+        seen.add(current)
+        all_ids.append(current)
+        children = await client.threads.search(
+            metadata={"parent_thread_id": str(current)},
+            status=None,
+            limit=500,
+            offset=0,
+            sort_by="created_at",
+            sort_order="asc",
+        )
+        for child in children:
+            cid_raw = child.get("thread_id")
+            if not cid_raw:
+                continue
+            try:
+                cid = cid_raw if isinstance(cid_raw, UUID) else UUID(str(cid_raw))
+            except ValueError:
+                continue
+            if cid not in seen:
+                to_visit.append(cid)
+
+    # Delete leaves first (reverse BFS order).
+    for tid in reversed(all_ids):
+        try:
+            await client.threads.delete(str(tid))
+        except Exception as e:  # noqa: BLE001
+            log.warning("thread.delete.failed", thread_id=str(tid), error=str(e))
+
+    return ok({
+        "deleted": str(root_uuid),
+        "cascaded": [str(t) for t in all_ids[1:]],
+    })
 
 
 async def title_thread(request: Request) -> Response:
@@ -174,14 +234,26 @@ async def title_thread(request: Request) -> Response:
         log.warning("thread.title.fallback", error=str(e))
         title = snippet.splitlines()[0][:60]
 
-    async with connect() as conn:
-        await Threads.patch(conn, thread_id, metadata={"title": title})
+    try:
+        UUID(thread_id)
+    except ValueError:
+        return err("invalid thread_id", 400)
+
+    # Merge with existing metadata — ``threads.update`` replaces the metadata
+    # column wholesale, so sending only {"title": ...} would wipe owner_id and
+    # any branch pointers (parent_thread_id / parent_message_id).
+    existing = await _get_thread_or_none(thread_id)
+    if existing is None:
+        return err("not found", 404)
+    existing_meta = (existing.get("metadata") or {})
+    merged = {**existing_meta, "title": title}
+    await _client().threads.update(thread_id, metadata=merged)
     return ok({"thread_id": thread_id, "title": title})
 
 
 routes: list[Route] = [
     Route("/harness/threads", list_threads, methods=["GET"]),
+    Route("/harness/threads/{thread_id}", delete_thread, methods=["DELETE"]),
     Route("/harness/threads/{thread_id}/history", thread_history, methods=["GET"]),
-    Route("/harness/threads/{thread_id}/fork", fork_thread, methods=["POST"]),
     Route("/harness/threads/{thread_id}/title", title_thread, methods=["POST"]),
 ]

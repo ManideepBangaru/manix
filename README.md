@@ -19,13 +19,14 @@ intent.
 
 | Layer | Choice |
 |---|---|
-| Orchestration | LangGraph supervisor (`create_react_agent`) over `deepagents` subagents |
+| Orchestration | LangChain supervisor (`langchain.agents.create_agent`) over `deepagents` subagents |
 | Provider abstraction | `init_chat_model` (Anthropic / OpenAI / Google / Ollama) |
 | Persistence + time travel | `PostgresSaver` (one shared instance — non-negotiable for HITL) |
 | MCP integration | `langchain-mcp-adapters` per agent |
-| Backend runtime | LangGraph Server + custom HTTP routes (Starlette via `langgraph.json#http`) |
-| Frontend | NextJS 15 App Router + `@langchain/langgraph-sdk/react` (`useStream`) |
+| Backend runtime | LangGraph Server (production runtime image `langchain/langgraph-api`) + custom HTTP routes (Starlette via `langgraph.json#http`) |
+| Frontend | NextJS 15 App Router + `@langchain/langgraph-sdk/react` (`useStream` with `fetchStateHistory: true` for branching) |
 | DB | PostgreSQL 16 — checkpoints + control plane in one engine |
+| Pub/sub | Redis 7 — required by the production runtime to stream output from background runs |
 | Observability | LangSmith from day one + structlog JSON |
 | Deploy | Docker Compose, local-only for v1 (containers are cloud-ready) |
 
@@ -64,21 +65,34 @@ intent.
 
 ## Quick start (Docker — recommended)
 
-You need: Docker, an Anthropic API key (default supervisor is Claude Haiku 4.5).
+You need: Docker, an Anthropic API key (default supervisor is Claude Haiku 4.5),
+**a free LangSmith API key** (the production runtime image refuses to start
+without one — sign up at https://smith.langchain.com).
 
 ```bash
 git clone <this repo> manix && cd manix
 cp .env.example .env
-# Edit .env — at minimum set ANTHROPIC_API_KEY.
-# Optional: OPENAI_API_KEY, GOOGLE_API_KEY, LANGSMITH_API_KEY.
+# Edit .env — REQUIRED:
+#   - LANGSMITH_API_KEY  (free; production runtime won't boot without it)
+#   - ANTHROPIC_API_KEY  (default supervisor model)
+# Optional: OPENAI_API_KEY, GOOGLE_API_KEY.
 
 docker compose up --build
 ```
 
-Once everything is healthy:
+The compose stack runs the **LangGraph production runtime image**
+(`langchain/langgraph-api:3.12`), not `langgraph dev`. That's what gives you
+real Postgres-backed threads/runs/checkpoints, Redis-backed run streaming,
+and the canonical SDK branching primitives. First boot takes a few minutes
+to pull the base image and install deps.
+
+Services:
 - **Frontend:** http://localhost:3000
 - **Backend (LangGraph Server + control plane):** http://localhost:2024
+  (host port 2024 → container port 8000, so `NEXT_PUBLIC_API_URL` stays
+  unchanged)
 - **Postgres:** `localhost:5432` user/pass/db = `harness`
+- **Redis:** internal only (no host port exposed)
 
 First-run flow:
 1. Open http://localhost:3000 — redirects to `/chat`. The thread list will
@@ -94,8 +108,16 @@ First-run flow:
 
 You need: Postgres 16 reachable, `uv`, `pnpm`, Node 20+, Python 3.12.
 
+> **Caveat about `langgraph dev`:** the in-mem dev server is in-memory **by
+> design** — it pickles state to a local directory and *ignores* the
+> `PostgresSaver` baked into the graph. Use it for fast iteration on graph
+> code, but: (a) thread state does not survive restarts, (b) the canonical
+> branching/time-travel UX (which depends on the production runtime's
+> checkpoint history) won't work end-to-end. For the full Postgres-backed
+> experience, use `docker compose up`.
+
 ```bash
-# Backend
+# Backend (in-mem; control-plane Postgres is still required)
 cd backend
 uv sync
 DATABASE_URL=postgresql://harness:harness@localhost:5432/harness \
@@ -171,9 +193,10 @@ Default supervisor: `claude-haiku-4-5-20251001`. Override per-user from the
 ## How the moving parts fit
 
 ```
-browser ──useStream──▶ LangGraph Server ──▶ Postgres (checkpoints)
+browser ──useStream──▶ LangGraph Server ──▶ Postgres (threads + checkpoints)
+                       │                 ──▶ Redis    (run-stream pub/sub)
                        │
-                       ├── supervisor (create_react_agent, plain router)
+                       ├── supervisor (create_agent, plain router)
                        │     └─ tools = transfer_to_<name>(task) per subagent
                        │
                        ├── subagents (create_deep_agent, one per agent_config)
@@ -190,10 +213,19 @@ browser ──useStream──▶ LangGraph Server ──▶ Postgres (checkpoint
   tool with an `interrupt({type:"tool_approval", …})` gate. The frontend
   reads `stream.interrupt.value` and renders an inline approve / reject /
   edit-args card. Resume goes back as `Command(resume=…)`.
-- **Time travel**: the right rail in `/chat/[threadId]` lists checkpoints
-  via `aget_state_history`; "Fork here" creates a new thread at the picked
-  checkpoint. v1 is supervisor-message granularity only — per-step subagent
-  drilldown is `DEFERRED.md` v2.
+- **Time travel / message editing**: implemented via the canonical
+  LangGraph SDK pattern. `useStream` is mounted with
+  `fetchStateHistory: true`, so each rendered message has
+  `getMessagesMetadata(msg) → { branch, branchOptions, firstSeenState }`.
+  Editing a user message calls
+  `stream.submit({ messages: [{...orig, content: new}] }, { checkpoint })`
+  with `checkpoint = firstSeenState.parent_checkpoint`. The backend forks
+  **inside the same thread** — no new thread row, no URL change. The
+  original is preserved as a sibling branch; `‹ k/N ›` arrows under the
+  message swap branches via `stream.setBranch(branchId)`. v1 is
+  supervisor-message granularity only — per-step subagent drilldown is
+  `DEFERRED.md` v2. Reference:
+  https://docs.langchain.com/oss/javascript/langchain/frontend/branching-chat
 
 ---
 
@@ -236,9 +268,13 @@ Don't silently change them.
 
 ## Troubleshooting
 
-**Backend exits at boot.** Check `docker compose logs backend`. The lifespan
-handler runs migrations + `PostgresSaver.setup()` first; a missing
-`DATABASE_URL` or unreachable Postgres surfaces here.
+**Backend exits at boot.** Check `docker compose logs backend`. The two
+common causes are:
+- **Missing `LANGSMITH_API_KEY`** — the production runtime image refuses to
+  start without one. Set it in `.env` (free tier is fine).
+- **Postgres / Redis unreachable** — the lifespan handler runs migrations +
+  `PostgresSaver.setup()` first; a missing `DATABASE_URI` or `REDIS_URI`
+  surfaces here.
 
 **`/agents` returns []** but you created one. Verify the `X-Harness-User`
 header matches `HARNESS_OWNER_ID` (default `me`). The frontend sends it
@@ -255,6 +291,10 @@ agent (not the supervisor). Toggle it from the agent edit page.
 **Ollama unreachable from container (Linux).** `extra_hosts` in
 `docker-compose.yml` should fix it. If your distro's Docker is older, fall
 back to `network_mode: host` on the backend service.
+
+**Edit on a message does nothing / spawns extra thread rows in the sidebar.**
+You're running `langgraph dev` (in-mem), not `docker compose up`. Branching
+needs the production runtime's checkpoint history. Switch to compose.
 
 ---
 

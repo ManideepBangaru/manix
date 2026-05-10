@@ -41,9 +41,9 @@ Designed so that flipping to a multi-tenant subscription model later is additive
 
 The four hardest requirements — multi-turn state, HITL interrupts, conversation forking, durable persistence — reduce to four LangGraph primitives: `StateGraph`, `interrupt()`, `aget_state_history` + checkpoint-id replay, and `PostgresSaver`. Building any one of these on top of raw provider SDKs is months of work and a permanent maintenance cost. `init_chat_model` covers all four target providers with one API, which means provider switching is a DB column rather than a switch statement.
 
-For each user-created agent we want **planning, scratch space, and sub-task delegation** — that's exactly what `deepagents` adds on top of `create_react_agent`: `write_todos` planning, virtual filesystem (`ls`/`read`/`write`/`edit`), and `task` for spawning sub-sub-agents. Building any of those independently is non-trivial.
+For each user-created agent we want **planning, scratch space, and sub-task delegation** — that's exactly what `deepagents` adds on top of LangChain's agent runtime: `write_todos` planning, virtual filesystem (`ls`/`read`/`write`/`edit`), and `task` for spawning sub-sub-agents. Building any of those independently is non-trivial.
 
-The supervisor stays a plain `create_react_agent`. It's a router, not a worker. Heavy planning at the supervisor level would slow every interaction and duplicate what subagents already do.
+The supervisor stays a plain `langchain.agents.create_agent` (the LangChain v1 successor to `langgraph.prebuilt.create_react_agent`). It's a router, not a worker. Heavy planning at the supervisor level would slow every interaction and duplicate what subagents already do.
 
 The only non-LangChain piece is the **control plane** (CRUD on agents, skills, MCP configs). That's plain HTTP — no LangChain primitive applies. It's mounted as custom HTTP routes inside LangGraph Server via `langgraph.json`'s `http` field, so we ship one service, not two.
 
@@ -99,7 +99,7 @@ graph TB
     User([User])
 
     subgraph "User's Supervisor (one per user; per-user in DB)"
-        SUP["create_react_agent<br/>model: claude-haiku-4-5 (default)<br/>prompt: routing instructions + parallel/sequential examples<br/>tools: dynamically generated transfer_to_*"]
+        SUP["create_agent<br/>model: claude-haiku-4-5 (default)<br/>system_prompt: routing instructions + parallel/sequential examples<br/>tools: dynamically generated transfer_to_*"]
     end
 
     subgraph "User-created subagents (deep-agents)"
@@ -154,7 +154,7 @@ Yellow = supervisor (plain react). Blue = user-created deep-agents. **Crucially,
 ```mermaid
 graph TB
     subgraph "One user-created subagent (e.g. 'Fitness Coach')"
-        DA["deepagent core<br/>(react loop wrapping create_react_agent)"]
+        DA["deepagent core<br/>(react loop wrapping create_agent)"]
         Plan["write_todos<br/>(planning tool — built in)"]
         FS["virtual filesystem<br/>ls / read_file / write_file / edit_file<br/>(state-backed — survives across turns within thread)"]
         SubAg["task tool<br/>(spawn sub-sub-agents from the FIXED v1 defaults)"]
@@ -181,8 +181,8 @@ Blue = comes free with `deepagents`. White = user-defined config.
 
 | Subsystem | Choice | Why this | Rejected | Why not |
 |---|---|---|---|---|
-| Top-level orchestration | Supervisor (`create_react_agent`) over N subagents | Multi-agent routing with native parallel/sequential tool calls | Single configurable graph | Doesn't compose; each agent isolated and weaker |
-| User-agent runtime | `create_deep_agent` | Planning + VFS + sub-agent delegation built-in | `create_react_agent` | No planning, no scratch space — too weak for project-shaped tasks |
+| Top-level orchestration | Supervisor (`langchain.agents.create_agent`) over N subagents | Multi-agent routing with native parallel/sequential tool calls | Single configurable graph | Doesn't compose; each agent isolated and weaker |
+| User-agent runtime | `create_deep_agent` | Planning + VFS + sub-agent delegation built-in | bare `create_agent` | No planning, no scratch space — too weak for project-shaped tasks |
 | LLM abstraction | `init_chat_model` | Unified API for all four providers | Direct SDKs | 4× the code, 4× the divergent APIs |
 | Subagent invocation | Compiled subagent graph wrapped as `transfer_to_*` tool | Cleanest LangGraph pattern; both ends share checkpointer; HITL bubbles correctly | `langgraph-supervisor` library | Younger API, deepagent worker support uncertain — wrap manually |
 | Checkpointer | `PostgresSaver` | Production-grade, gives time-travel and persistence for free | `MemorySaver` | Loses everything on restart |
@@ -266,7 +266,7 @@ In v1 only the first clause matches (`owner_id = 'me'`). When multi-user flips o
 
 ## Wiring pattern (prose)
 
-**Supervisor build at the start of each chat turn.** The supervisor for user `me` is built lazily from `agent_configs WHERE owner_id = 'me' OR id IN (active_subscriptions) OR visibility = 'public'`. For each row, we build the deepagent (memoized per `(agent_config_id, version)` with TTL) and wrap it as a `transfer_to_<name>(task: str)` tool. The tool body invokes the deepagent's compiled graph with the parent thread's `RunnableConfig` (so they share a checkpointer and inherit the parent thread context), passing the `task` argument as the initial human message, and returns the deepagent's final AI message content as the tool result. The supervisor itself is then `create_react_agent(model=init_chat_model(supervisor_model), tools=transfer_tools, prompt=routing_prompt)`, also memoized per user with a short TTL.
+**Supervisor build at the start of each chat turn.** The supervisor for user `me` is built lazily from `agent_configs WHERE owner_id = 'me' OR id IN (active_subscriptions) OR visibility = 'public'`. For each row, we build the deepagent (memoized per `(agent_config_id, version)` with TTL) and wrap it as a `transfer_to_<name>(task: str)` tool. The tool body invokes the deepagent's compiled graph with the parent thread's `RunnableConfig` (so they share a checkpointer and inherit the parent thread context), passing the `task` argument as the initial human message, and returns the deepagent's final AI message content as the tool result. The supervisor itself is then `create_agent(model=init_chat_model(supervisor_model), tools=transfer_tools, system_prompt=routing_prompt, checkpointer=checkpointer)`, also memoized per user with a short TTL.
 
 **The supervisor's compiled graph is what `agent-chat-ui` chats with via `useStream`.** From the frontend's perspective, nothing exotic: one thread, one stream, messages come in, tool calls come in (which happen to be `transfer_to_*` calls), tool results come in. The deepagent's internal steps stream too — they appear as nested events under the tool call, which agent-chat-ui already renders sensibly.
 
@@ -524,3 +524,18 @@ GET    /providers                   # list of supported providers + their models
 21. README walkthrough
 
 **MVP cut line:** steps 1–14 give a working chat with one hand-rolled agent in the DB. Steps 15+ make the harness usable without DB poking.
+
+
+---
+
+## Design changelog (post-lock)
+
+### 2026-05-09 — LangChain v1 alignment
+
+**Change.** Supervisor migrated from `langgraph.prebuilt.create_react_agent` to `langchain.agents.create_agent` (LangChain v1 LTS, released 2026-04-20). The deepagents internal runtime now wraps `create_agent` rather than `create_react_agent` (transitive — deepagents 0.5.x).
+
+**Why.** `create_react_agent` is deprecated in LangGraph v1; `create_agent` is the v1 successor with the same semantics plus a middleware system (`before_model` / `after_model` / `wrap_tool_call`). Backward-compatible at runtime, but the floors in `pyproject.toml` were misdocumenting the actual installed API surface.
+
+**Impact.** Renamed import + parameter (`prompt` → `system_prompt`). HITL wrapper, checkpointer plumbing, parallel/sequential tool-call semantics, and `transfer_to_*` pattern are unchanged. Pin floors tightened to 1.x with semver caps.
+
+**Classification.** Tweak — no topology change; one call site touched.

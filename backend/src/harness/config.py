@@ -23,12 +23,38 @@ class Settings(BaseModel):
 
 @lru_cache(maxsize=1)
 def get_settings() -> Settings:
+    owner = os.environ.get("HARNESS_OWNER_ID", "me")
+    # Default supervisor LangSmith project is ``harness-{owner}-supervisor``;
+    # subagent invocations override per-call to ``harness-{owner}-{agent}``.
+    # An explicit ``LANGSMITH_PROJECT`` env var takes precedence.
+    default_project = f"harness-{owner}-supervisor"
+    project = os.environ.get("LANGSMITH_PROJECT") or default_project
+
+    # Propagate to env so the LangSmith SDK auto-tracer picks it up for any
+    # untagged outer run (e.g. supervisor runs invoked through LangGraph
+    # Server). ``setdefault`` so a user-set value isn't clobbered.
+    os.environ.setdefault("LANGSMITH_PROJECT", project)
+
+    # DATABASE_URI is the LangGraph production runtime's canonical env name
+    # (uses the postgres:// scheme). DATABASE_URL is the legacy name we use
+    # for our control-plane SQLAlchemy engine (postgresql://). Accept both;
+    # normalise to the SQLAlchemy form (postgresql://) for downstream use.
+    db = (
+        os.environ.get("DATABASE_URL")
+        or os.environ.get("DATABASE_URI")
+        or "postgresql://harness:harness@localhost:5432/harness"
+    )
+    if db.startswith("postgres://"):
+        db = "postgresql://" + db[len("postgres://"):]
+    # Strip ?sslmode=... if the URI carries it — asyncpg / psycopg accept it
+    # but our SQLAlchemy URL builder is happier without query params for the
+    # local insecure case. Production deploys should re-add it explicitly.
+    if "?" in db:
+        db = db.split("?", 1)[0]
+
     return Settings(
-        database_url=os.environ.get(
-            "DATABASE_URL",
-            "postgresql://harness:harness@localhost:5432/harness",
-        ),
-        owner_id=os.environ.get("HARNESS_OWNER_ID", "me"),
+        database_url=db,
+        owner_id=owner,
         skills_root=Path(
             os.environ.get(
                 "HARNESS_SKILLS_ROOT",
@@ -37,5 +63,5 @@ def get_settings() -> Settings:
         ),
         ollama_base_url=os.environ.get("OLLAMA_BASE_URL", "http://host.docker.internal:11434"),
         langsmith_tracing=os.environ.get("LANGSMITH_TRACING", "true").lower() == "true",
-        langsmith_project=os.environ.get("LANGSMITH_PROJECT", "harness-me"),
+        langsmith_project=project,
     )

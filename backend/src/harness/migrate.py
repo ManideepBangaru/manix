@@ -24,7 +24,7 @@ log = get_logger(__name__)
 async def _ensure_table(conn) -> None:
     await conn.execute(
         text(
-            "CREATE TABLE IF NOT EXISTS schema_migrations ("
+            "CREATE TABLE IF NOT EXISTS harness_schema_migrations ("
             "  version TEXT PRIMARY KEY,"
             "  applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW()"
             ")"
@@ -33,7 +33,7 @@ async def _ensure_table(conn) -> None:
 
 
 async def _applied(conn) -> set[str]:
-    rows = (await conn.execute(text("SELECT version FROM schema_migrations"))).all()
+    rows = (await conn.execute(text("SELECT version FROM harness_schema_migrations"))).all()
     return {r[0] for r in rows}
 
 
@@ -68,7 +68,7 @@ async def run() -> None:
             asyncpg_conn = raw.driver_connection  # type: ignore[attr-defined]
             await asyncpg_conn.execute(sql)
             await conn.execute(
-                text("INSERT INTO schema_migrations (version) VALUES (:v)"),
+                text("INSERT INTO harness_schema_migrations (version) VALUES (:v)"),
                 {"v": version},
             )
         log.info("migration.done", version=version)

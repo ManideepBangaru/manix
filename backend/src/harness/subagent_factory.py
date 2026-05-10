@@ -24,7 +24,6 @@ from langgraph.types import interrupt
 from pydantic import BaseModel
 from sqlalchemy import text
 
-from harness.checkpoint import get_checkpointer
 from harness.config import get_settings
 from harness.db import connection
 from harness.logging_setup import get_logger
@@ -55,6 +54,7 @@ _cache: dict[str, _CacheEntry] = {}
 @dataclass
 class SubagentBuild:
     id: str
+    owner_id: str
     name: str
     description: str
     graph: Any  # CompiledStateGraph
@@ -73,6 +73,7 @@ async def build_subagent(agent_id: UUID | str) -> SubagentBuild:
     if cached and cached.version == config["version"] and cached.expires_at > now:
         return SubagentBuild(
             id=aid,
+            owner_id=config["owner_id"],
             name=config["name"],
             description=config["description"],
             graph=cached.graph,
@@ -83,6 +84,7 @@ async def build_subagent(agent_id: UUID | str) -> SubagentBuild:
     _cache[aid] = _CacheEntry(graph=graph, version=config["version"], expires_at=now + _TTL_SECONDS)
     return SubagentBuild(
         id=aid,
+        owner_id=config["owner_id"],
         name=config["name"],
         description=config["description"],
         graph=graph,
@@ -204,9 +206,22 @@ def _wrap_for_hitl(tools: list[BaseTool], agent_name: str) -> list[BaseTool]:
 
 
 def _wrap_tool(tool: BaseTool, agent_name: str) -> BaseTool:
+    """Return an async HITL-gated proxy of ``tool``.
+
+    Why async: many tools (especially MCP-loaded ones) have only an async
+    implementation. The previous sync wrapper called ``inner.invoke(kwargs)``
+    which (a) blocks the event loop and (b) raises NotImplementedError for
+    async-only tools. Using ``coroutine=`` + ``await inner.ainvoke(kwargs)``
+    works for both sync and async tools (BaseTool.ainvoke proxies to invoke
+    via thread executor when no async impl exists).
+
+    The interrupt payload shape ({type, agent, tool, args, rationale}) is
+    consumed by ``frontend/components/chat/HitlApprovalCard.tsx`` — do not
+    reshape without updating that file in lockstep.
+    """
     inner = tool
 
-    def _gated(**kwargs: Any) -> Any:
+    async def _gated(**kwargs: Any) -> Any:
         decision = interrupt(
             {
                 "type": "tool_approval",
@@ -217,14 +232,14 @@ def _wrap_tool(tool: BaseTool, agent_name: str) -> BaseTool:
             }
         )
         if decision == "approve" or decision is None:
-            return inner.invoke(kwargs)
+            return await inner.ainvoke(kwargs)
         if isinstance(decision, dict) and "edit" in decision:
-            return inner.invoke(decision["edit"])
+            return await inner.ainvoke(decision["edit"])
         return f"User rejected the tool call to {inner.name}."
 
     args_schema: type[BaseModel] | None = inner.args_schema  # type: ignore[assignment]
     return StructuredTool.from_function(
-        func=_gated,
+        coroutine=_gated,
         name=inner.name,
         description=inner.description,
         args_schema=args_schema,
@@ -251,25 +266,21 @@ async def _compile(cfg: dict[str, Any]) -> Any:
 
     # 5. Build the deepagent
     model = _build_model(cfg["provider"], cfg["model"], cfg["model_params"] or {})
-    checkpointer = await get_checkpointer()
 
+    # Per-invocation persistence (LangChain default for tool-wrapped subagents):
+    # omit the checkpointer so the subagent inherits the supervisor's at runtime.
+    # That keeps HITL interrupt() unwinding through the transfer_to_* boundary
+    # (the invariant from CLAUDE.md) while ensuring each subagent invocation
+    # is treated as a nested sub-run on the supervisor's thread — not a new
+    # top-level run, which is what was creating ghost rows in the sidebar.
+    # Refs: https://docs.langchain.com/oss/python/langchain/multi-agent/subagents#checkpointing-and-state-inspection
+    #       https://docs.langchain.com/oss/python/langgraph/use-subgraphs#subgraph-persistence
     graph = create_deep_agent(
         tools=tools,
         system_prompt=instructions,
         model=model,
         subagents=default_subagents(),
     )
-    # The deepagent factory returns an uncompiled or pre-compiled graph depending
-    # on version. Normalise: if it's already compiled it has `.invoke`; if not we
-    # call `.compile`. Either way attach our shared checkpointer.
-    if hasattr(graph, "compile") and not hasattr(graph, "ainvoke"):
-        graph = graph.compile(checkpointer=checkpointer)
-    else:
-        # Already compiled — re-bind the checkpointer if the deepagent didn't.
-        try:
-            graph.checkpointer = checkpointer  # type: ignore[attr-defined]
-        except Exception:
-            pass
 
     # Preload virtual filesystem files via the deepagent's "files" state slot.
     if bundle.initial_files:

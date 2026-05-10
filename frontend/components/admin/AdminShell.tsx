@@ -1,10 +1,11 @@
 "use client";
 
+import type { Route } from "next";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
 import type { ReactNode } from "react";
 
-const NAV = [
+const NAV: { href: Route; label: string }[] = [
   { href: "/chat", label: "Chat" },
   { href: "/agents", label: "Agents" },
   { href: "/skills", label: "Skills" },

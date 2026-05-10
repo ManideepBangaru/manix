@@ -1,6 +1,6 @@
 """Build the per-user supervisor graph.
 
-The supervisor is a plain ``create_react_agent`` (not a deep-agent — it is a
+The supervisor is a plain ``create_agent`` (not a deep-agent — it is a
 router, not a worker). It owns no domain knowledge; its tool list is
 generated dynamically from the current user's ``agent_configs`` rows, each
 wrapped via :mod:`subagent_as_tool` as a ``transfer_to_<name>`` tool.
@@ -16,8 +16,8 @@ import time
 from dataclasses import dataclass
 from typing import Any
 
+from langchain.agents import create_agent
 from langchain.chat_models import init_chat_model
-from langgraph.prebuilt import create_react_agent
 from sqlalchemy import text
 
 from harness.checkpoint import get_checkpointer
@@ -76,11 +76,24 @@ async def build_supervisor(user_id: str | None = None) -> Any:
     )
     checkpointer = await get_checkpointer()
 
-    graph = create_react_agent(
+    graph = create_agent(
         model=model,
         tools=transfer_tools,
-        prompt=settings["routing_prompt"],
+        system_prompt=settings["routing_prompt"],
         checkpointer=checkpointer,
+    )
+
+    # Static LangSmith tags + metadata for the supervisor's outer trace. The
+    # supervisor's project is set via the ``LANGSMITH_PROJECT`` env var (default
+    # ``harness-{owner}-supervisor`` from config). Subagent invocations override
+    # the project per-call inside ``make_transfer_tool``.
+    graph = graph.with_config(
+        tags=["supervisor", f"owner:{user_id}", f"model:{settings['supervisor_model']}"],
+        metadata={
+            "is_supervisor": True,
+            "owner_id": user_id,
+            "supervisor_model": settings["supervisor_model"],
+        },
     )
 
     _cache[user_id] = _CacheEntry(graph=graph, settings_stamp=stamp, expires_at=now + _TTL_SECONDS)

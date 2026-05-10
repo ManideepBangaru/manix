@@ -62,6 +62,37 @@ Supervisor prompt is updated to "always call `find_agent` first if you're unsure
 
 ---
 
+## v1.5 — Lock-config-per-thread strict enforcement
+
+**Why deferred.** The v1.0 docs claim threads snapshot `agent_config_version` at first message and replay through that exact version forever. The v1 implementation snapshots into thread metadata for audit and warns on drift, but does **not** actually load the historical config — it always falls back to the current version because there is no `agent_config_versions` history table. So today the guarantee is "we know when drift happens" not "drift is impossible."
+
+**Trigger.** Any of: a real incident where a mid-thread agent edit changed past behavior in a way the user noticed; we begin charging or sharing agents (where reproducibility matters legally); the `agent.version_drift` warning fires in production logs more than occasionally.
+
+**Plan.**
+1. Add `agent_config_versions` table — same columns as `agent_configs` plus `(agent_id, version)` PK; on every PATCH to `agent_configs`, INSERT the *previous* row before bumping version.
+2. Mirror for the satellites that affect agent behavior: `agent_skills_versions`, `agent_mcp_servers_versions`, `agent_builtin_tools_versions`. Each keyed by `(agent_id, agent_version, …)`.
+3. Refactor `subagent_factory._load_agent_full(agent_id)` → `_load_agent_full(agent_id, version)` reading from the versioned tables when `version != current`.
+4. Cache key becomes `(agent_id, version)` — already is. Just plumb the snapshot version through `make_transfer_tool` (the helper exists, it's just ignored on the load side).
+
+**Schema hooks (already present).** `agent_configs.version` column is bumped on every PATCH; `subagent_as_tool._ensure_version_snapshot` already writes the snapshot to thread metadata; `make_transfer_tool` already passes a `snapshot_version` variable through.
+
+---
+
+## v1.5 — HITL via LangChain `HumanInTheLoopMiddleware`
+
+**Why deferred.** LangChain v1 (released 2026-04-20) ships a built-in `HumanInTheLoopMiddleware` that interrupts on configured tool calls and supports approve / reject / edit-args decisions natively. This overlaps with the custom HITL wrapper currently in `subagent_as_tool.py`. The wrapper works, its interrupt payload (`{type, agent, tool, args, rationale}`) is wired into `frontend/components/chat/HitlApprovalCard.tsx`, and swapping it out now would require either reshaping the frontend payload or writing a translation layer — both bigger than the win. We migrated to `create_agent` for the import + `system_prompt` rename only; the middleware swap is a separate refactor.
+
+**Trigger.** Any of: we want richer HITL semantics that the wrapper doesn't cover (e.g. `allowed_decisions`, structured `HITLRequest` types from `langchain.agents.middleware.human_in_the_loop`); the wrapper drifts from the underlying `interrupt()` contract as LangGraph evolves; we're touching `HitlApprovalCard.tsx` for unrelated reasons and the cost of co-evolving the payload disappears.
+
+**Plan.**
+1. Replace the per-tool wrapping in `subagent_factory.build_subagent` with `middleware=[HumanInTheLoopMiddleware(interrupt_on={...})]` constructed from the same `agent_config.require_tool_approval` flag and per-tool include/exclude rules.
+2. Map `HITLRequest` → the existing frontend payload shape in a thin translation, OR update `HitlApprovalCard.tsx` to consume `HITLRequest` directly. Decide based on which is shorter when this lands.
+3. Remove the custom async wrapper and its tests; add tests that round-trip an approval via the middleware against `PostgresSaver`.
+
+**Schema hooks (already present).** `agent_configs.require_tool_approval` (bool) and the per-tool flags on `agent_skills` / `agent_mcp_servers` / `agent_builtin_tools` already exist and are exactly what `interrupt_on` wants.
+
+---
+
 ## v2 — Time Travel
 
 ### Per-step subagent drill-down

@@ -34,7 +34,7 @@ CREATE TABLE IF NOT EXISTS users (
 -- Per-user supervisor settings ---------------------------------------------
 CREATE TABLE IF NOT EXISTS user_supervisor_settings (
     user_id          TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
-    supervisor_model TEXT NOT NULL DEFAULT 'gpt-4.1-mini',
+    supervisor_model TEXT NOT NULL DEFAULT 'claude-haiku-4-5-20251001',
     routing_prompt   TEXT NOT NULL,
     created_at       TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     updated_at       TIMESTAMPTZ NOT NULL DEFAULT NOW()
@@ -145,7 +145,7 @@ ON CONFLICT (id) DO NOTHING;
 INSERT INTO user_supervisor_settings (user_id, supervisor_model, routing_prompt)
 VALUES (
     'me',
-    'gpt-4.1-mini',
+    'claude-haiku-4-5-20251001',
     $ROUTING$You are the routing supervisor for a personal agent harness. You do not answer the user directly. Your only job is to delegate work to the user's specialised subagents by calling the appropriate transfer_to_<name> tool(s).
 
 Rules:

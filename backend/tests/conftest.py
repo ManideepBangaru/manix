@@ -11,6 +11,23 @@ from pathlib import Path
 
 import pytest
 
+# ``langgraph_runtime`` is imported transitively by control-plane modules
+# (e.g. ``threads.py``) and refuses to import without this env var set. In
+# normal operation it is set by ``langgraph dev`` / ``langgraph build``;
+# tests must set it before any harness import happens.
+os.environ.setdefault("LANGGRAPH_RUNTIME_EDITION", "inmem")
+
+# ``langgraph_runtime`` reads its DB config under the key ``DATABASE_URI``
+# (not ``DATABASE_URL``) via Starlette's ``Config``. ``langgraph dev`` sets
+# this; tests need it for routes that touch ``langgraph_runtime`` (threads).
+os.environ.setdefault(
+    "DATABASE_URI",
+    os.environ.get("DATABASE_URL", "postgresql://harness:harness@localhost:5432/harness"),
+)
+# Inmem edition doesn't connect to Redis but its config layer demands the
+# env var be present. Dummy value is fine — never dialed.
+os.environ.setdefault("REDIS_URI", "redis://localhost:6379")
+
 
 @pytest.fixture(autouse=True)
 def _isolate_skills_root(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

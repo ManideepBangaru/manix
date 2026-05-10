@@ -47,7 +47,7 @@ A self-hosted multi-agent platform built on LangGraph + deepagents. Single user 
 ## v1.0 locked decisions (rationale in `ARCHITECTURE.md`)
 
 ### Topology
-- **Supervisor** (plain `create_react_agent`) sits above **N user-created subagents** (each a `create_deep_agent`)
+- **Supervisor** (plain `langchain.agents.create_agent`) sits above **N user-created subagents** (each a `create_deep_agent`)
 - Subagents are wrapped as `transfer_to_<name>(task: str)` tools on the supervisor
 - Supervisor and all subagents share the same `PostgresSaver` so HITL interrupts unwind cleanly across the boundary
 
@@ -62,7 +62,7 @@ A self-hosted multi-agent platform built on LangGraph + deepagents. Single user 
 - **Sub-sub-agents** are FIXED defaults for v1: `research-agent`, `summarizer`. Baked into the deepagent factory. User-configurable in v1.5 (see `DEFERRED.md`).
 
 ### Parallel / sequential subagent invocation
-- Native — `create_react_agent` + LangGraph `ToolNode` execute parallel tool calls in parallel, sequential tool calls across react loop turns
+- Native — `create_agent` + LangGraph `ToolNode` execute parallel tool calls in parallel, sequential tool calls across react loop turns
 - The supervisor model just needs to be smart enough to decide; that's why we picked Haiku 4.5 over a nano-class model
 
 ### Skills

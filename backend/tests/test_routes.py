@@ -1,0 +1,227 @@
+"""Happy-path smoke tests for every control-plane route.
+
+CLAUDE.md mandates "at least one happy-path test per ... route". These run
+against a real Postgres because the routes are SQL-shaped — mocking the DB
+would test nothing useful. The whole module skips gracefully when Postgres
+is unreachable so contributors without ``docker compose up -d postgres``
+running can still ``uv run pytest`` and get green.
+"""
+
+from __future__ import annotations
+
+import os
+from collections.abc import Iterator
+from typing import Any
+
+import psycopg
+import pytest
+from starlette.testclient import TestClient
+
+
+def _postgres_reachable() -> bool:
+    url = os.environ.get(
+        "DATABASE_URL", "postgresql://harness:harness@localhost:5432/harness"
+    )
+    sync_url = url.replace("postgresql+asyncpg://", "postgresql://", 1)
+    try:
+        with psycopg.connect(sync_url, connect_timeout=2) as conn:
+            conn.execute("SELECT 1")
+        return True
+    except Exception:
+        return False
+
+
+pytestmark = pytest.mark.skipif(
+    not _postgres_reachable(),
+    reason="Postgres unreachable — start it with `docker compose up -d postgres`",
+)
+
+
+@pytest.fixture(scope="module")
+def client() -> Iterator[TestClient]:
+    """Boot the Starlette app once per module. Lifespan applies migrations."""
+    from harness.control_plane.app import app
+
+    with TestClient(app) as c:
+        yield c
+
+
+# ---------------------------------------------------------------------------
+# /health  (no DB)
+# ---------------------------------------------------------------------------
+
+
+def test_health(client: TestClient) -> None:
+    r = client.get("/health")
+    assert r.status_code == 200
+    assert r.json() == {"status": "ok"}
+
+
+# ---------------------------------------------------------------------------
+# /agents — list + full CRUD round-trip
+# ---------------------------------------------------------------------------
+
+
+def _agent_payload(**overrides: Any) -> dict[str, Any]:
+    base: dict[str, Any] = {
+        "name": "test-agent",
+        "description": "smoke",
+        "provider": "anthropic",
+        "model": "claude-haiku-4-5-20251001",
+        "system_prompt": "You are a smoke test.",
+        "visibility": "private",
+        "require_tool_approval": False,
+        "subagent_enabled": True,
+    }
+    base.update(overrides)
+    return base
+
+
+def test_list_agents(client: TestClient) -> None:
+    r = client.get("/agents")
+    assert r.status_code == 200
+    assert isinstance(r.json(), list)
+
+
+def test_agent_crud_roundtrip(client: TestClient) -> None:
+    # CREATE
+    r = client.post("/agents", json=_agent_payload(name="route-test-agent-crud"))
+    assert r.status_code == 201, r.text
+    created = r.json()
+    aid = created["id"]
+    assert created["name"] == "route-test-agent-crud"
+    assert created["version"] == 1
+
+    try:
+        # GET
+        r = client.get(f"/agents/{aid}")
+        assert r.status_code == 200
+        assert r.json()["id"] == aid
+
+        # PATCH bumps version
+        r = client.patch(f"/agents/{aid}", json={"description": "edited"})
+        assert r.status_code == 200
+        assert r.json()["description"] == "edited"
+        assert r.json()["version"] == 2
+
+        # Sub-resource lists return 200 with empty arrays
+        for sub in ("skills", "mcps", "tools"):
+            r = client.get(f"/agents/{aid}/{sub}")
+            assert r.status_code == 200, f"GET /agents/{{id}}/{sub}"
+            assert r.json() == []
+    finally:
+        # DELETE — always run, even on assertion failure
+        r = client.delete(f"/agents/{aid}")
+        assert r.status_code == 200
+
+
+# ---------------------------------------------------------------------------
+# /skills — list + full CRUD round-trip
+# ---------------------------------------------------------------------------
+
+
+def _skill_payload(**overrides: Any) -> dict[str, Any]:
+    base: dict[str, Any] = {
+        "name": "route-test-skill",
+        "description": "smoke skill",
+        "version": "1.0.0",
+        "body": "# Test skill\n\nThis is a smoke-test skill body.",
+        "assets": {},
+    }
+    base.update(overrides)
+    return base
+
+
+def test_list_skills(client: TestClient) -> None:
+    r = client.get("/skills")
+    assert r.status_code == 200
+    assert isinstance(r.json(), list)
+
+
+def test_skill_crud_roundtrip(client: TestClient) -> None:
+    r = client.post("/skills", json=_skill_payload(name="route-test-skill-crud"))
+    assert r.status_code == 201, r.text
+    created = r.json()
+    sid = created["id"]
+    assert created["name"] == "route-test-skill-crud"
+    assert created["folder_path"]  # populated after second UPDATE inside create_skill
+
+    try:
+        r = client.get(f"/skills/{sid}")
+        assert r.status_code == 200
+        body = r.json()
+        assert body["id"] == sid
+        assert "Test skill" in body["body"]
+
+        r = client.patch(
+            f"/skills/{sid}",
+            json=_skill_payload(name="route-test-skill-crud", description="edited"),
+        )
+        assert r.status_code == 200
+        assert r.json()["description"] == "edited"
+    finally:
+        r = client.delete(f"/skills/{sid}")
+        assert r.status_code == 200
+
+
+# ---------------------------------------------------------------------------
+# /threads — list (forks/history/title need an actual graph run; out of scope
+# for a route-shape smoke test).
+# ---------------------------------------------------------------------------
+
+
+def test_list_threads(client: TestClient) -> None:
+    r = client.get("/harness/threads")
+    assert r.status_code == 200
+    assert isinstance(r.json(), list)
+
+
+def test_delete_thread_invalid_id(client: TestClient) -> None:
+    r = client.delete("/harness/threads/not-a-uuid")
+    assert r.status_code == 400
+
+
+def test_delete_thread_not_found(client: TestClient) -> None:
+    r = client.delete("/harness/threads/00000000-0000-0000-0000-000000000000")
+    assert r.status_code == 404
+
+
+def test_thread_siblings_invalid_id(client: TestClient) -> None:
+    r = client.get("/harness/threads/not-a-uuid/siblings")
+    assert r.status_code == 400
+
+
+def test_thread_siblings_unknown(client: TestClient) -> None:
+    # Unknown thread -> the runtime's own 404 propagates; either 404 or a
+    # 200 with [] is acceptable depending on the runtime edition.
+    r = client.get("/harness/threads/00000000-0000-0000-0000-000000000000/siblings")
+    assert r.status_code in (200, 404)
+
+
+# ---------------------------------------------------------------------------
+# /settings — supervisor + providers + tools/builtin
+# ---------------------------------------------------------------------------
+
+
+def test_get_supervisor_settings(client: TestClient) -> None:
+    r = client.get("/settings/supervisor")
+    assert r.status_code == 200
+    body = r.json()
+    assert body["user_id"]
+    assert body["supervisor_model"]
+    assert body["routing_prompt"]
+
+
+def test_list_providers(client: TestClient) -> None:
+    r = client.get("/providers")
+    assert r.status_code == 200
+    body = r.json()
+    assert isinstance(body, list)
+    ids = {p["id"] for p in body}
+    assert {"anthropic", "openai", "google", "ollama"}.issubset(ids)
+
+
+def test_list_builtin_tools(client: TestClient) -> None:
+    r = client.get("/tools/builtin")
+    assert r.status_code == 200
+    assert isinstance(r.json(), list)
