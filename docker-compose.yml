@@ -1,0 +1,106 @@
+# =============================================================================
+# docker-compose.yml — Personal Agent Harness (local-only v1)
+#
+# Services:
+#   postgres   16 — checkpoints + control-plane tables (one engine)
+#   redis      7  — pub/sub broker for streaming background runs
+#                   (required by LangGraph production runtime)
+#   backend    LangGraph production runtime (langchain/langgraph-api base
+#              image) + our custom Starlette routes mounted via langgraph.json.
+#              Listens on :8000 internally; published on host :2024 so the
+#              frontend env (NEXT_PUBLIC_API_URL=http://localhost:2024) works
+#              unchanged.
+#   frontend   Next.js 15 chat + admin
+#
+# Why Redis?
+#   `langgraph dev` is in-mem only and does not need it. The production
+#   runtime uses Redis as the pub/sub broker for streaming output from
+#   background runs (REDIS_URI env). Reference:
+#   https://docs.langchain.com/langsmith/deploy-standalone-server
+#
+# Ollama lives on the host; the backend reaches it via host.docker.internal.
+# On Linux see the `extra_hosts` block below.
+# =============================================================================
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: harness
+      POSTGRES_PASSWORD: harness
+      POSTGRES_DB: harness
+    ports:
+      - "5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "harness"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  redis:
+    image: redis:7-alpine
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    env_file:
+      - ./.env
+    environment:
+      # LangGraph production runtime canonical env names. DATABASE_URI is
+      # used by the LangGraph server itself for thread/run/checkpoint
+      # storage. We keep DATABASE_URL too for our control-plane SQLAlchemy
+      # engine (config.py reads either; see harness/config.py).
+      DATABASE_URI: postgres://harness:harness@postgres:5432/harness?sslmode=disable
+      DATABASE_URL: postgresql://harness:harness@postgres:5432/harness
+      REDIS_URI: redis://redis:6379
+      OLLAMA_BASE_URL: http://host.docker.internal:11434
+      HARNESS_OWNER_ID: ${HARNESS_OWNER_ID:-me}
+      LANGSMITH_API_KEY: ${LANGSMITH_API_KEY:-}
+      LANGSMITH_TRACING: ${LANGSMITH_TRACING:-true}
+      LANGSMITH_PROJECT: ${LANGSMITH_PROJECT:-harness-me}
+    ports:
+      # Map host :2024 → container :8000 so the frontend's existing
+      # NEXT_PUBLIC_API_URL keeps working.
+      - "2024:8000"
+    volumes:
+      # Persist user-authored skill folders across container restarts.
+      - ./backend/data/skills:/deps/harness/data/skills
+    extra_hosts:
+      # Required on Linux to reach the host's Ollama. No-op on Mac/Windows.
+      - "host.docker.internal:host-gateway"
+    healthcheck:
+      test: ["CMD-SHELL", "python -c \"import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://localhost:8000/ok', timeout=2).status==200 else 1)\""]
+      interval: 5s
+      timeout: 3s
+      retries: 30
+      start_period: 30s
+
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+      args:
+        NEXT_PUBLIC_API_URL: http://localhost:2024
+        NEXT_PUBLIC_OWNER_ID: ${HARNESS_OWNER_ID:-me}
+        NEXT_PUBLIC_ASSISTANT_ID: supervisor
+    depends_on:
+      backend:
+        condition: service_healthy
+    ports:
+      - "3000:3000"
+
+volumes:
+  pgdata:
