@@ -1,0 +1,337 @@
+"""CRUD on agent_configs + attached skills/MCPs/builtin tools.
+
+Editing an agent bumps ``agent_configs.version`` and busts the subagent
+factory cache (lock-config-per-thread: in-flight threads keep using whatever
+version they snapshotted at first message).
+"""
+
+from __future__ import annotations
+
+from sqlalchemy import text
+from starlette.requests import Request
+from starlette.responses import JSONResponse, Response
+from starlette.routing import Route
+
+from harness.control_plane._helpers import current_user_id, err, ok, parse_body
+from harness.db import connection, transaction
+from harness.models import (
+    AgentConfigCreate,
+    AgentConfigUpdate,
+    AgentMcpServerCreate,
+    AgentSkillAssignment,
+)
+from harness.subagent_factory import invalidate_subagent
+from harness.supervisor import invalidate_supervisor
+
+
+async def list_agents(request: Request) -> Response:
+    user_id = current_user_id(request)
+    sql = text(
+        """
+        SELECT * FROM agent_configs
+        WHERE owner_id = :u
+           OR id IN (SELECT agent_id FROM subscriptions
+                     WHERE user_id = :u AND ended_at IS NULL)
+           OR visibility = 'public'
+        ORDER BY name
+        """
+    )
+    async with connection() as conn:
+        rows = (await conn.execute(sql, {"u": user_id})).mappings().all()
+    return ok([dict(r) for r in rows])
+
+
+async def create_agent(request: Request) -> Response:
+    parsed = await parse_body(request, AgentConfigCreate)
+    if isinstance(parsed, JSONResponse):
+        return parsed
+    body: AgentConfigCreate = parsed  # type: ignore[assignment]
+    user_id = current_user_id(request)
+
+    async with transaction() as conn:
+        row = (
+            await conn.execute(
+                text(
+                    """
+                    INSERT INTO agent_configs
+                      (owner_id, name, description, provider, model, model_params,
+                       system_prompt, visibility, require_tool_approval, subagent_enabled)
+                    VALUES (:owner_id, :name, :description, :provider, :model,
+                            CAST(:model_params AS jsonb), :system_prompt, :visibility,
+                            :require_tool_approval, :subagent_enabled)
+                    RETURNING *
+                    """
+                ),
+                {
+                    "owner_id": user_id,
+                    "name": body.name,
+                    "description": body.description,
+                    "provider": body.provider.value,
+                    "model": body.model,
+                    "model_params": _jsonb(body.model_params),
+                    "system_prompt": body.system_prompt,
+                    "visibility": body.visibility.value,
+                    "require_tool_approval": body.require_tool_approval,
+                    "subagent_enabled": body.subagent_enabled,
+                },
+            )
+        ).mappings().first()
+    invalidate_supervisor(user_id)
+    return ok(dict(row), 201)
+
+
+async def get_agent(request: Request) -> Response:
+    aid = request.path_params["id"]
+    user_id = current_user_id(request)
+    async with connection() as conn:
+        row = (
+            await conn.execute(
+                text("SELECT * FROM agent_configs WHERE id = :id AND owner_id = :u"),
+                {"id": aid, "u": user_id},
+            )
+        ).mappings().first()
+    if row is None:
+        return err("not found", 404)
+    return ok(dict(row))
+
+
+async def update_agent(request: Request) -> Response:
+    aid = request.path_params["id"]
+    user_id = current_user_id(request)
+    parsed = await parse_body(request, AgentConfigUpdate)
+    if isinstance(parsed, JSONResponse):
+        return parsed
+    body: AgentConfigUpdate = parsed  # type: ignore[assignment]
+
+    fields = body.model_dump(exclude_unset=True)
+    if not fields:
+        return err("no fields to update", 400)
+
+    sets: list[str] = []
+    params: dict[str, object] = {"id": aid, "u": user_id}
+    for k, v in fields.items():
+        if k == "model_params":
+            sets.append("model_params = CAST(:model_params AS jsonb)")
+            params["model_params"] = _jsonb(v)
+        elif k in {"provider", "visibility"} and hasattr(v, "value"):
+            sets.append(f"{k} = :{k}")
+            params[k] = v.value  # type: ignore[union-attr]
+        else:
+            sets.append(f"{k} = :{k}")
+            params[k] = v
+
+    sets.append("version = version + 1")
+    sql = text(
+        f"UPDATE agent_configs SET {', '.join(sets)} "
+        "WHERE id = :id AND owner_id = :u RETURNING *"
+    )
+    async with transaction() as conn:
+        row = (await conn.execute(sql, params)).mappings().first()
+    if row is None:
+        return err("not found", 404)
+    invalidate_subagent(aid)
+    invalidate_supervisor(user_id)
+    return ok(dict(row))
+
+
+async def delete_agent(request: Request) -> Response:
+    aid = request.path_params["id"]
+    user_id = current_user_id(request)
+    async with transaction() as conn:
+        result = await conn.execute(
+            text("DELETE FROM agent_configs WHERE id = :id AND owner_id = :u"),
+            {"id": aid, "u": user_id},
+        )
+    if result.rowcount == 0:
+        return err("not found", 404)
+    invalidate_subagent(aid)
+    invalidate_supervisor(user_id)
+    return ok({"deleted": aid})
+
+
+# ---- Attached skills -------------------------------------------------------
+
+
+async def list_agent_skills(request: Request) -> Response:
+    aid = request.path_params["id"]
+    async with connection() as conn:
+        rows = (
+            await conn.execute(
+                text(
+                    """
+                    SELECT s.id, s.name, s.description, s.version, ax.load_mode
+                    FROM agent_skills ax
+                    JOIN skills s ON s.id = ax.skill_id
+                    WHERE ax.agent_id = :id
+                    ORDER BY s.name
+                    """
+                ),
+                {"id": aid},
+            )
+        ).mappings().all()
+    return ok([dict(r) for r in rows])
+
+
+async def attach_skill(request: Request) -> Response:
+    aid = request.path_params["id"]
+    parsed = await parse_body(request, AgentSkillAssignment)
+    if isinstance(parsed, JSONResponse):
+        return parsed
+    body: AgentSkillAssignment = parsed  # type: ignore[assignment]
+
+    async with transaction() as conn:
+        await conn.execute(
+            text(
+                """
+                INSERT INTO agent_skills (agent_id, skill_id, load_mode)
+                VALUES (:a, :s, :m)
+                ON CONFLICT (agent_id, skill_id) DO UPDATE SET load_mode = EXCLUDED.load_mode
+                """
+            ),
+            {"a": aid, "s": str(body.skill_id), "m": body.load_mode.value},
+        )
+    invalidate_subagent(aid)
+    return ok({"agent_id": aid, "skill_id": str(body.skill_id), "load_mode": body.load_mode.value})
+
+
+async def detach_skill(request: Request) -> Response:
+    aid = request.path_params["id"]
+    sid = request.path_params["skill_id"]
+    async with transaction() as conn:
+        await conn.execute(
+            text("DELETE FROM agent_skills WHERE agent_id = :a AND skill_id = :s"),
+            {"a": aid, "s": sid},
+        )
+    invalidate_subagent(aid)
+    return ok({"detached": sid})
+
+
+# ---- Attached MCP servers --------------------------------------------------
+
+
+async def list_agent_mcps(request: Request) -> Response:
+    aid = request.path_params["id"]
+    async with connection() as conn:
+        rows = (
+            await conn.execute(
+                text("SELECT * FROM agent_mcp_servers WHERE agent_id = :id ORDER BY name"),
+                {"id": aid},
+            )
+        ).mappings().all()
+    return ok([dict(r) for r in rows])
+
+
+async def add_agent_mcp(request: Request) -> Response:
+    aid = request.path_params["id"]
+    parsed = await parse_body(request, AgentMcpServerCreate)
+    if isinstance(parsed, JSONResponse):
+        return parsed
+    body: AgentMcpServerCreate = parsed  # type: ignore[assignment]
+
+    async with transaction() as conn:
+        row = (
+            await conn.execute(
+                text(
+                    """
+                    INSERT INTO agent_mcp_servers (agent_id, name, url, auth_secret_ref, enabled)
+                    VALUES (:a, :n, :u, :s, :e) RETURNING *
+                    """
+                ),
+                {
+                    "a": aid,
+                    "n": body.name,
+                    "u": body.url,
+                    "s": body.auth_secret_ref,
+                    "e": body.enabled,
+                },
+            )
+        ).mappings().first()
+    invalidate_subagent(aid)
+    return ok(dict(row), 201)
+
+
+async def remove_agent_mcp(request: Request) -> Response:
+    aid = request.path_params["id"]
+    mcp_id = request.path_params["mcp_id"]
+    async with transaction() as conn:
+        await conn.execute(
+            text("DELETE FROM agent_mcp_servers WHERE id = :m AND agent_id = :a"),
+            {"m": mcp_id, "a": aid},
+        )
+    invalidate_subagent(aid)
+    return ok({"deleted": mcp_id})
+
+
+# ---- Attached builtin tools ------------------------------------------------
+
+
+async def list_agent_tools(request: Request) -> Response:
+    aid = request.path_params["id"]
+    async with connection() as conn:
+        rows = (
+            await conn.execute(
+                text("SELECT tool_name, config FROM agent_builtin_tools WHERE agent_id = :id"),
+                {"id": aid},
+            )
+        ).mappings().all()
+    return ok([dict(r) for r in rows])
+
+
+async def attach_tool(request: Request) -> Response:
+    aid = request.path_params["id"]
+    body = await request.json()
+    tool_name = body.get("tool_name")
+    config = body.get("config", {})
+    if not tool_name:
+        return err("tool_name required", 400)
+    async with transaction() as conn:
+        await conn.execute(
+            text(
+                """
+                INSERT INTO agent_builtin_tools (agent_id, tool_name, config)
+                VALUES (:a, :t, CAST(:c AS jsonb))
+                ON CONFLICT (agent_id, tool_name) DO UPDATE SET config = EXCLUDED.config
+                """
+            ),
+            {"a": aid, "t": tool_name, "c": _jsonb(config)},
+        )
+    invalidate_subagent(aid)
+    return ok({"agent_id": aid, "tool_name": tool_name})
+
+
+async def detach_tool(request: Request) -> Response:
+    aid = request.path_params["id"]
+    tool_name = request.path_params["tool_name"]
+    async with transaction() as conn:
+        await conn.execute(
+            text(
+                "DELETE FROM agent_builtin_tools WHERE agent_id = :a AND tool_name = :t"
+            ),
+            {"a": aid, "t": tool_name},
+        )
+    invalidate_subagent(aid)
+    return ok({"detached": tool_name})
+
+
+def _jsonb(value: object) -> str:
+    import json
+
+    return json.dumps(value)
+
+
+routes: list[Route] = [
+    Route("/agents", list_agents, methods=["GET"]),
+    Route("/agents", create_agent, methods=["POST"]),
+    Route("/agents/{id}", get_agent, methods=["GET"]),
+    Route("/agents/{id}", update_agent, methods=["PATCH"]),
+    Route("/agents/{id}", delete_agent, methods=["DELETE"]),
+    Route("/agents/{id}/skills", list_agent_skills, methods=["GET"]),
+    Route("/agents/{id}/skills", attach_skill, methods=["POST"]),
+    Route("/agents/{id}/skills/{skill_id}", detach_skill, methods=["DELETE"]),
+    Route("/agents/{id}/mcps", list_agent_mcps, methods=["GET"]),
+    Route("/agents/{id}/mcps", add_agent_mcp, methods=["POST"]),
+    Route("/agents/{id}/mcps/{mcp_id}", remove_agent_mcp, methods=["DELETE"]),
+    Route("/agents/{id}/tools", list_agent_tools, methods=["GET"]),
+    Route("/agents/{id}/tools", attach_tool, methods=["POST"]),
+    Route("/agents/{id}/tools/{tool_name}", detach_tool, methods=["DELETE"]),
+]
