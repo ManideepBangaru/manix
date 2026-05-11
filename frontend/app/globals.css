@@ -2,54 +2,188 @@
 @tailwind components;
 @tailwind utilities;
 
+/* ────────────────────────────────────────────────────────────────
+   Manix design tokens — driven by data-* attributes on <html>.
+   Mirrors prototype/index.html so the visual output matches 1:1.
+   ──────────────────────────────────────────────────────────────── */
+
 :root {
-  --bg: 250 250 249;
-  --fg: 28 25 23;
-  --muted: 120 113 108;
-  --accent: 217 119 6;
-  --border: 231 229 228;
+  --font-sans: "IBM Plex Sans", ui-sans-serif, system-ui, sans-serif;
+  --font-mono: "IBM Plex Mono", ui-monospace, "JetBrains Mono", Menlo, monospace;
+
+  --accent: oklch(0.62 0.18 295);
+  --accent-soft: oklch(0.62 0.18 295 / 0.14);
+  --accent-fg: #ffffff;
+
+  --ok: oklch(0.68 0.15 155);
+  --warn: oklch(0.78 0.16 75);
+  --err: oklch(0.65 0.20 25);
+
+  --gap-1: 4px;
+  --gap-2: 8px;
+  --gap-3: 12px;
+  --gap-4: 16px;
+  --gap-5: 20px;
+  --gap-6: 24px;
+  --gap-8: 32px;
+  --row-h: 36px;
+  --radius: 8px;
+  --radius-lg: 12px;
 }
 
-@media (prefers-color-scheme: dark) {
-  :root {
-    --bg: 12 10 9;
-    --fg: 250 250 249;
-    --muted: 168 162 158;
-    --accent: 251 191 36;
-    --border: 41 37 36;
-  }
+[data-density="compact"] {
+  --gap-2: 6px; --gap-3: 10px; --gap-4: 12px; --gap-5: 14px; --gap-6: 18px; --gap-8: 24px;
+  --row-h: 30px; --radius: 6px; --radius-lg: 10px;
+}
+[data-density="spacious"] {
+  --gap-2: 10px; --gap-3: 14px; --gap-4: 20px; --gap-5: 24px; --gap-6: 30px; --gap-8: 40px;
+  --row-h: 44px; --radius: 10px; --radius-lg: 14px;
 }
 
-html, body {
-  background: rgb(var(--bg));
-  color: rgb(var(--fg));
+[data-palette="warm"][data-theme="dark"] {
+  --bg:           oklch(0.165 0.008 60);
+  --bg-elev:      oklch(0.195 0.009 60);
+  --bg-sunken:    oklch(0.135 0.007 60);
+  --panel:        oklch(0.205 0.010 60);
+  --border:       oklch(0.30 0.010 60);
+  --border-soft:  oklch(0.25 0.010 60);
+  --fg:           oklch(0.96 0.005 80);
+  --fg-muted:     oklch(0.72 0.008 70);
+  --fg-subtle:    oklch(0.55 0.010 70);
+}
+[data-palette="warm"][data-theme="light"] {
+  --bg:           oklch(0.985 0.003 80);
+  --bg-elev:      oklch(1.00 0 0);
+  --bg-sunken:    oklch(0.96 0.004 80);
+  --panel:        oklch(0.995 0.002 80);
+  --border:       oklch(0.88 0.006 75);
+  --border-soft:  oklch(0.93 0.005 75);
+  --fg:           oklch(0.22 0.010 60);
+  --fg-muted:     oklch(0.48 0.012 60);
+  --fg-subtle:    oklch(0.62 0.010 60);
 }
 
+[data-palette="slate"][data-theme="dark"] {
+  --bg:           oklch(0.175 0.010 255);
+  --bg-elev:      oklch(0.21 0.012 255);
+  --bg-sunken:    oklch(0.145 0.010 255);
+  --panel:        oklch(0.22 0.013 255);
+  --border:       oklch(0.31 0.014 255);
+  --border-soft:  oklch(0.26 0.012 255);
+  --fg:           oklch(0.96 0.006 250);
+  --fg-muted:     oklch(0.72 0.012 255);
+  --fg-subtle:    oklch(0.55 0.014 255);
+}
+[data-palette="slate"][data-theme="light"] {
+  --bg:           oklch(0.985 0.004 250);
+  --bg-elev:      oklch(1 0 0);
+  --bg-sunken:    oklch(0.955 0.006 250);
+  --panel:        oklch(0.995 0.003 250);
+  --border:       oklch(0.88 0.008 250);
+  --border-soft:  oklch(0.93 0.006 250);
+  --fg:           oklch(0.22 0.012 255);
+  --fg-muted:     oklch(0.48 0.014 255);
+  --fg-subtle:    oklch(0.62 0.012 255);
+}
+
+[data-palette="mono"][data-theme="dark"] {
+  --bg:           oklch(0.13 0 0);
+  --bg-elev:      oklch(0.175 0 0);
+  --bg-sunken:    oklch(0.10 0 0);
+  --panel:        oklch(0.18 0 0);
+  --border:       oklch(0.30 0 0);
+  --border-soft:  oklch(0.23 0 0);
+  --fg:           oklch(0.98 0 0);
+  --fg-muted:     oklch(0.70 0 0);
+  --fg-subtle:    oklch(0.50 0 0);
+}
+[data-palette="mono"][data-theme="light"] {
+  --bg:           oklch(1 0 0);
+  --bg-elev:      oklch(0.985 0 0);
+  --bg-sunken:    oklch(0.965 0 0);
+  --panel:        oklch(1 0 0);
+  --border:       oklch(0.88 0 0);
+  --border-soft:  oklch(0.93 0 0);
+  --fg:           oklch(0.18 0 0);
+  --fg-muted:     oklch(0.46 0 0);
+  --fg-subtle:    oklch(0.60 0 0);
+}
+
+[data-palette="terminal"][data-theme="dark"] {
+  --bg:           oklch(0.155 0.012 145);
+  --bg-elev:      oklch(0.185 0.013 145);
+  --bg-sunken:    oklch(0.125 0.012 145);
+  --panel:        oklch(0.195 0.014 145);
+  --border:       oklch(0.30 0.015 145);
+  --border-soft:  oklch(0.24 0.013 145);
+  --fg:           oklch(0.94 0.020 145);
+  --fg-muted:     oklch(0.70 0.025 145);
+  --fg-subtle:    oklch(0.52 0.025 145);
+  --radius: 4px;
+  --radius-lg: 6px;
+}
+[data-palette="terminal"][data-theme="light"] {
+  --bg:           oklch(0.97 0.010 145);
+  --bg-elev:      oklch(1 0 0);
+  --bg-sunken:    oklch(0.94 0.012 145);
+  --panel:        oklch(0.99 0.008 145);
+  --border:       oklch(0.85 0.014 145);
+  --border-soft:  oklch(0.91 0.010 145);
+  --fg:           oklch(0.20 0.015 145);
+  --fg-muted:     oklch(0.46 0.018 145);
+  --fg-subtle:    oklch(0.60 0.015 145);
+  --radius: 4px;
+  --radius-lg: 6px;
+}
+
+[data-accent="purple"]  { --accent: oklch(0.62 0.18 295); --accent-soft: oklch(0.62 0.18 295 / 0.16); }
+[data-accent="indigo"]  { --accent: oklch(0.58 0.18 265); --accent-soft: oklch(0.58 0.18 265 / 0.16); }
+[data-accent="emerald"] { --accent: oklch(0.65 0.15 160); --accent-soft: oklch(0.65 0.15 160 / 0.16); --accent-fg:#06140d; }
+[data-accent="amber"]   { --accent: oklch(0.78 0.16 75);  --accent-soft: oklch(0.78 0.16 75 / 0.18);  --accent-fg:#1a1205; }
+[data-accent="rose"]    { --accent: oklch(0.66 0.18 15);  --accent-soft: oklch(0.66 0.18 15 / 0.16); }
+
+* { box-sizing: border-box; }
+html, body { height: 100%; }
 body {
-  font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+  margin: 0;
+  font-family: var(--font-sans);
+  font-size: 14px;
+  line-height: 1.5;
+  color: var(--fg);
+  background: var(--bg);
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
+  font-feature-settings: "cv11", "ss01";
 }
+button { font: inherit; color: inherit; background: none; border: 0; cursor: pointer; padding: 0; }
+a { color: inherit; text-decoration: none; }
+input, textarea, select { font: inherit; color: inherit; }
+pre, code, .mono { font-family: var(--font-mono); }
+::selection { background: var(--accent-soft); color: var(--fg); }
 
-/* Skeleton shimmer — used for thread-switch + fork latency boundaries
-   per the engagement-layer table in ARCHITECTURE.md. No bare spinners. */
-.skeleton {
-  position: relative;
-  overflow: hidden;
-  background: rgb(var(--border));
-  border-radius: 0.375rem;
-}
-.skeleton::after {
-  content: "";
-  position: absolute;
-  inset: 0;
+*::-webkit-scrollbar { width: 10px; height: 10px; }
+*::-webkit-scrollbar-thumb { background: color-mix(in oklab, var(--fg-subtle) 30%, transparent); border-radius: 8px; border: 2px solid transparent; background-clip: content-box; }
+*::-webkit-scrollbar-thumb:hover { background: color-mix(in oklab, var(--fg-subtle) 55%, transparent); border: 2px solid transparent; background-clip: content-box; }
+*::-webkit-scrollbar-track { background: transparent; }
+
+.shimmer, .skeleton { position: relative; overflow: hidden; background: var(--border-soft); border-radius: 6px; }
+.shimmer::after, .skeleton::after {
+  content: ""; position: absolute; inset: 0;
   transform: translateX(-100%);
-  background: linear-gradient(
-    90deg,
-    transparent,
-    rgba(255, 255, 255, 0.08),
-    transparent
-  );
-  animation: shimmer 1.4s infinite;
+  background: linear-gradient(90deg, transparent, color-mix(in oklab, var(--fg) 6%, transparent), transparent);
+  animation: shim 1.4s infinite;
 }
-@keyframes shimmer {
-  100% { transform: translateX(100%); }
-}
+@keyframes shim { 100% { transform: translateX(100%); } }
+
+.fade-in { animation: fade .25s ease; }
+@keyframes fade { from { opacity: 0; transform: translateY(2px); } to { opacity: 1; transform: none; } }
+
+.markdown p { margin: 0; }
+.markdown p + p { margin-top: 10px; }
+.markdown code { background: color-mix(in oklab, var(--fg) 8%, transparent); padding: 0.5px 5px; border-radius: 4px; font-size: 12.5px; }
+.markdown pre { background: var(--bg-sunken); border: 1px solid var(--border-soft); border-radius: var(--radius); padding: 10px 12px; font-size: 12.5px; overflow-x: auto; }
+.markdown pre code { background: transparent; padding: 0; }
+.markdown ol, .markdown ul { margin: 8px 0 0; padding-left: 22px; }
+.markdown li + li { margin-top: 4px; }
+.markdown strong { font-weight: 600; }
+.markdown a { color: var(--accent); text-decoration: underline; text-underline-offset: 2px; }

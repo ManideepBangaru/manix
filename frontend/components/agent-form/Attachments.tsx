@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useState, type CSSProperties } from "react";
 import {
   addAgentMcp,
   attachSkill,
@@ -16,7 +16,14 @@ import {
   type AgentMcp,
   type Skill,
 } from "@/lib/control-plane";
-import { Field, ghostBtnCls, inputCls } from "@/components/ui/Field";
+import {
+  Field,
+  Select,
+  ghostBtnStyle,
+  inputStyle,
+  primaryBtnStyle,
+} from "@/components/ui/Field";
+import { Icons } from "@/components/icons";
 import { toast } from "@/components/ui/Toast";
 
 interface Props {
@@ -25,7 +32,7 @@ interface Props {
 
 export function Attachments({ agentId }: Props) {
   return (
-    <div className="space-y-8">
+    <div style={{ display: "flex", flexDirection: "column", gap: 24 }}>
       <SkillsSection agentId={agentId} />
       <McpsSection agentId={agentId} />
       <ToolsSection agentId={agentId} />
@@ -33,12 +40,19 @@ export function Attachments({ agentId }: Props) {
   );
 }
 
-// ---- Skills --------------------------------------------------------------
+function SectionHead({ title, sub }: { title: string; sub?: string }) {
+  return (
+    <div style={{ marginBottom: 12 }}>
+      <h3 style={{ margin: 0, fontSize: 14, fontWeight: 600 }}>{title}</h3>
+      {sub ? <p style={{ margin: "3px 0 0", fontSize: 12, color: "var(--fg-subtle)" }}>{sub}</p> : null}
+    </div>
+  );
+}
+
+// ── Skills ──────────────────────────────────────────────────────────────────
 
 function SkillsSection({ agentId }: { agentId: string }) {
-  const [attached, setAttached] = useState<
-    Array<Skill & { load_mode: "always" | "discoverable" }>
-  >([]);
+  const [attached, setAttached] = useState<Array<Skill & { load_mode: "always" | "discoverable" }>>([]);
   const [available, setAvailable] = useState<Skill[]>([]);
   const [pickId, setPickId] = useState("");
   const [mode, setMode] = useState<"always" | "discoverable">("always");
@@ -71,44 +85,45 @@ function SkillsSection({ agentId }: { agentId: string }) {
 
   return (
     <section>
-      <h3 className="mb-2 text-sm font-semibold">Skills</h3>
-      <ul className="mb-3 space-y-1">
-        {attached.length === 0 ? (
-          <li className="text-xs text-muted">None attached.</li>
-        ) : null}
-        {attached.map((s) => (
-          <li key={s.id} className="flex items-center justify-between rounded-md border border-border px-3 py-1.5 text-sm">
-            <span>
-              {s.name}{" "}
-              <span className="text-xs text-muted">· {s.load_mode}</span>
+      <SectionHead title="Skills" sub="Tools the agent can call. `always` skills are baked into instructions; `discoverable` ones load on demand." />
+      {attached.length === 0 ? (
+        <div style={{ fontSize: 12, color: "var(--fg-subtle)", marginBottom: 10 }}>None attached.</div>
+      ) : (
+        <div style={{ display: "flex", flexWrap: "wrap", gap: 6, marginBottom: 12 }}>
+          {attached.map((s) => (
+            <span key={s.id} style={chipStyle}>
+              <Icons.Skill size={11} />
+              <span className="mono">{s.name}</span>
+              <span style={{ color: "var(--fg-subtle)", fontSize: 10.5 }}>· {s.load_mode}</span>
+              <button onClick={() => remove(s.id)} style={{ color: "var(--fg-subtle)", marginLeft: 2 }} title="Detach">
+                <Icons.X size={11} />
+              </button>
             </span>
-            <button onClick={() => remove(s.id)} className={ghostBtnCls}>Detach</button>
-          </li>
-        ))}
-      </ul>
-
-      <div className="flex items-end gap-2">
+          ))}
+        </div>
+      )}
+      <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr auto", gap: 10, alignItems: "end" }}>
         <Field label="Add skill">
-          <select className={inputCls} value={pickId} onChange={(e) => setPickId(e.target.value)}>
+          <Select value={pickId} onChange={setPickId}>
             <option value="">Select…</option>
             {remaining.map((s) => (
               <option key={s.id} value={s.id}>{s.name}</option>
             ))}
-          </select>
+          </Select>
         </Field>
         <Field label="Load mode">
-          <select className={inputCls} value={mode} onChange={(e) => setMode(e.target.value as "always" | "discoverable")}>
+          <Select value={mode} onChange={(v) => setMode(v as "always" | "discoverable")}>
             <option value="always">always</option>
             <option value="discoverable">discoverable</option>
-          </select>
+          </Select>
         </Field>
-        <button className={ghostBtnCls} onClick={add} disabled={!pickId}>Attach</button>
+        <button onClick={add} disabled={!pickId} style={{ ...primaryBtnStyle, marginBottom: 16 }}>Attach</button>
       </div>
     </section>
   );
 }
 
-// ---- MCPs ----------------------------------------------------------------
+// ── MCPs ────────────────────────────────────────────────────────────────────
 
 function McpsSection({ agentId }: { agentId: string }) {
   const [list, setList] = useState<AgentMcp[]>([]);
@@ -116,9 +131,7 @@ function McpsSection({ agentId }: { agentId: string }) {
   const [url, setUrl] = useState("");
   const [secretRef, setSecretRef] = useState("");
 
-  async function refresh() {
-    setList(await listAgentMcps(agentId));
-  }
+  async function refresh() { setList(await listAgentMcps(agentId)); }
   useEffect(() => { refresh().catch((e) => toast(String(e), "err")); }, [agentId]);
 
   async function add() {
@@ -131,45 +144,50 @@ function McpsSection({ agentId }: { agentId: string }) {
     } catch (e) { toast(String(e), "err"); }
   }
   async function remove(id: string) {
-    try {
-      await removeAgentMcp(agentId, id);
-      toast("Removed");
-      await refresh();
-    } catch (e) { toast(String(e), "err"); }
+    try { await removeAgentMcp(agentId, id); toast("Removed"); await refresh(); }
+    catch (e) { toast(String(e), "err"); }
   }
 
   return (
     <section>
-      <h3 className="mb-2 text-sm font-semibold">MCP servers</h3>
-      <ul className="mb-3 space-y-1">
-        {list.length === 0 ? <li className="text-xs text-muted">None attached.</li> : null}
-        {list.map((m) => (
-          <li key={m.id} className="flex items-center justify-between rounded-md border border-border px-3 py-1.5 text-sm">
-            <span className="truncate">
-              <span className="font-mono">{m.name}</span>{" "}
-              <span className="text-xs text-muted">{m.url}</span>
-              {m.auth_secret_ref ? <span className="ml-1 text-xs text-muted">· ${m.auth_secret_ref}</span> : null}
-            </span>
-            <button onClick={() => remove(m.id)} className={ghostBtnCls}>Remove</button>
-          </li>
-        ))}
-      </ul>
-
-      <div className="grid grid-cols-3 gap-2">
-        <Field label="Name"><input className={inputCls} value={name} onChange={(e) => setName(e.target.value)} placeholder="exa" /></Field>
-        <Field label="URL"><input className={inputCls} value={url} onChange={(e) => setUrl(e.target.value)} placeholder="https://…/sse" /></Field>
-        <Field label="Auth env-var" hint="Name of env var; never the secret itself">
-          <input className={inputCls} value={secretRef} onChange={(e) => setSecretRef(e.target.value)} placeholder="EXAMPLE_MCP_TOKEN" />
+      <SectionHead title="MCP servers" sub="Per-agent MCP servers loaded as tools at run time. Secrets are env-var references, not raw values." />
+      {list.length === 0 ? (
+        <div style={{ fontSize: 12, color: "var(--fg-subtle)", marginBottom: 10 }}>None attached.</div>
+      ) : (
+        <div style={{ display: "flex", flexDirection: "column", gap: 6, marginBottom: 12 }}>
+          {list.map((m) => (
+            <div key={m.id} style={rowStyle}>
+              <div style={{ display: "flex", flexDirection: "column", gap: 2, minWidth: 0 }}>
+                <span className="mono" style={{ fontSize: 13 }}>{m.name}</span>
+                <span style={{ fontSize: 11.5, color: "var(--fg-subtle)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                  {m.url}
+                  {m.auth_secret_ref ? <> · <span className="mono">${m.auth_secret_ref}</span></> : null}
+                </span>
+              </div>
+              <button onClick={() => remove(m.id)} style={ghostBtnStyle}>Remove</button>
+            </div>
+          ))}
+        </div>
+      )}
+      <div style={{ display: "grid", gridTemplateColumns: "1fr 1.6fr 1fr", gap: 10 }}>
+        <Field label="Name">
+          <input style={inputStyle} value={name} onChange={(e) => setName(e.target.value)} placeholder="exa" />
+        </Field>
+        <Field label="URL">
+          <input style={inputStyle} value={url} onChange={(e) => setUrl(e.target.value)} placeholder="https://…/sse" />
+        </Field>
+        <Field label="Auth env-var" hint="Name of env var; never the secret itself.">
+          <input style={inputStyle} value={secretRef} onChange={(e) => setSecretRef(e.target.value)} placeholder="EXAMPLE_MCP_TOKEN" />
         </Field>
       </div>
-      <div className="mt-2">
-        <button className={ghostBtnCls} onClick={add} disabled={!name || !url}>Add server</button>
+      <div>
+        <button onClick={add} disabled={!name || !url} style={primaryBtnStyle}>Add server</button>
       </div>
     </section>
   );
 }
 
-// ---- Builtin tools -------------------------------------------------------
+// ── Builtin tools ───────────────────────────────────────────────────────────
 
 function ToolsSection({ agentId }: { agentId: string }) {
   const [attached, setAttached] = useState<Array<{ tool_name: string }>>([]);
@@ -178,8 +196,7 @@ function ToolsSection({ agentId }: { agentId: string }) {
 
   async function refresh() {
     const [a, c] = await Promise.all([listAgentTools(agentId), listBuiltinTools()]);
-    setAttached(a);
-    setCatalog(c);
+    setAttached(a); setCatalog(c);
   }
   useEffect(() => { refresh().catch((e) => toast(String(e), "err")); }, [agentId]);
 
@@ -189,48 +206,64 @@ function ToolsSection({ agentId }: { agentId: string }) {
     if (!pick) return;
     try {
       await attachTool(agentId, { tool_name: pick });
-      toast("Tool attached");
-      setPick("");
-      await refresh();
+      toast("Tool attached"); setPick(""); await refresh();
     } catch (e) { toast(String(e), "err"); }
   }
-  async function remove(name: string) {
-    try {
-      await detachTool(agentId, name);
-      toast("Detached");
-      await refresh();
-    } catch (e) { toast(String(e), "err"); }
+  async function remove(n: string) {
+    try { await detachTool(agentId, n); toast("Detached"); await refresh(); }
+    catch (e) { toast(String(e), "err"); }
   }
 
   return (
     <section>
-      <h3 className="mb-2 text-sm font-semibold">Builtin tools</h3>
-      <ul className="mb-3 space-y-1">
-        {attached.length === 0 ? <li className="text-xs text-muted">None attached.</li> : null}
-        {attached.map((t) => {
-          const c = catalog.find((x) => x.name === t.tool_name);
-          return (
-            <li key={t.tool_name} className="flex items-center justify-between rounded-md border border-border px-3 py-1.5 text-sm">
-              <span>
-                <span className="font-mono">{t.tool_name}</span>
-                {c ? <span className="ml-2 text-xs text-muted">{c.description}</span> : null}
-              </span>
-              <button onClick={() => remove(t.tool_name)} className={ghostBtnCls}>Detach</button>
-            </li>
-          );
-        })}
-      </ul>
-      <div className="flex items-end gap-2">
+      <SectionHead title="Builtin tools" />
+      {attached.length === 0 ? (
+        <div style={{ fontSize: 12, color: "var(--fg-subtle)", marginBottom: 10 }}>None attached.</div>
+      ) : (
+        <div style={{ display: "flex", flexDirection: "column", gap: 6, marginBottom: 12 }}>
+          {attached.map((t) => {
+            const c = catalog.find((x) => x.name === t.tool_name);
+            return (
+              <div key={t.tool_name} style={rowStyle}>
+                <div style={{ display: "flex", flexDirection: "column", gap: 2, minWidth: 0 }}>
+                  <span className="mono" style={{ fontSize: 13 }}>{t.tool_name}</span>
+                  {c ? <span style={{ fontSize: 11.5, color: "var(--fg-subtle)" }}>{c.description}</span> : null}
+                </div>
+                <button onClick={() => remove(t.tool_name)} style={ghostBtnStyle}>Detach</button>
+              </div>
+            );
+          })}
+        </div>
+      )}
+      <div style={{ display: "grid", gridTemplateColumns: "1fr auto", gap: 10, alignItems: "end" }}>
         <Field label="Add tool">
-          <select className={inputCls} value={pick} onChange={(e) => setPick(e.target.value)}>
+          <Select value={pick} onChange={setPick}>
             <option value="">Select…</option>
             {remaining.map((c) => (
               <option key={c.name} value={c.name}>{c.name}</option>
             ))}
-          </select>
+          </Select>
         </Field>
-        <button className={ghostBtnCls} onClick={add} disabled={!pick}>Attach</button>
+        <button onClick={add} disabled={!pick} style={{ ...primaryBtnStyle, marginBottom: 16 }}>Attach</button>
       </div>
     </section>
   );
 }
+
+const chipStyle: CSSProperties = {
+  display: "inline-flex", alignItems: "center", gap: 6,
+  padding: "4px 8px",
+  border: "1px solid var(--border-soft)",
+  background: "var(--bg-elev)",
+  borderRadius: 999,
+  fontSize: 12,
+  color: "var(--fg-muted)",
+};
+
+const rowStyle: CSSProperties = {
+  display: "flex", justifyContent: "space-between", alignItems: "center", gap: 12,
+  padding: "10px 12px",
+  border: "1px solid var(--border-soft)",
+  background: "var(--bg-elev)",
+  borderRadius: "var(--radius)",
+};

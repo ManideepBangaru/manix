@@ -1,19 +1,7 @@
 "use client";
 
-import { useState } from "react";
-import { ghostBtnCls } from "@/components/ui/Field";
-
-/**
- * Inline HITL approval card.
- *
- * Backend interrupt payload (from subagent_factory._wrap_tool):
- *   { type: "tool_approval", agent, tool, args, rationale }
- *
- * Frontend → backend resume contract:
- *   "approve"            → run as-is
- *   "reject"             → return refusal string, tool not executed
- *   { edit: { ...args }} → run with edited args
- */
+import { useState, type CSSProperties } from "react";
+import { Icons } from "@/components/icons";
 
 export interface ToolApprovalPayload {
   type: "tool_approval";
@@ -32,75 +20,75 @@ export function HitlApprovalCard({ payload, onResume }: Props) {
   const [editing, setEditing] = useState(false);
   const [argsText, setArgsText] = useState(() => JSON.stringify(payload.args, null, 2));
   const [busy, setBusy] = useState(false);
+  const [parseError, setParseError] = useState<string | null>(null);
 
   function decide(decision: unknown) {
     setBusy(true);
-    try {
-      onResume(decision);
-    } finally {
-      setBusy(false);
-    }
+    try { onResume(decision); } finally { setBusy(false); }
   }
 
   function submitEdit() {
     try {
       const parsed = JSON.parse(argsText);
+      setParseError(null);
       decide({ edit: parsed });
-    } catch {
-      // leave the editor open — invalid JSON
+    } catch (e) {
+      setParseError(String(e));
     }
   }
 
   return (
-    <div className="mx-auto my-2 max-w-3xl px-4">
-      <div className="rounded-lg border-2 border-accent/60 bg-bg p-3">
-        <div className="text-xs uppercase tracking-wide text-accent">Awaiting approval</div>
-        <div className="mt-1 text-sm">
-          <span className="font-medium">{payload.agent}</span>{" "}
-          <span className="text-muted">wants to call</span>{" "}
-          <span className="font-mono">{payload.tool}</span>
+    <div style={S.wrap}>
+      <div style={S.card}>
+        <div style={S.head}>
+          <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+            <div style={S.icon}><Icons.Shield size={14} /></div>
+            <div style={{ display: "flex", flexDirection: "column", lineHeight: 1.2 }}>
+              <strong style={{ fontSize: 13.5 }}>Approval requested</strong>
+              <span style={{ fontSize: 12, color: "var(--fg-muted)" }}>
+                <span className="mono">{payload.tool}</span> · {payload.agent}
+              </span>
+            </div>
+          </div>
+          <span className="mono" style={S.pip}>HITL</span>
         </div>
+
         {payload.rationale ? (
-          <p className="mt-1 text-xs text-muted line-clamp-2">{payload.rationale}</p>
+          <div style={S.summary}>{payload.rationale}</div>
         ) : null}
 
-        {editing ? (
-          <textarea
-            className="mt-2 w-full rounded-md border border-border bg-bg p-2 text-xs font-mono"
-            rows={6}
-            value={argsText}
-            onChange={(e) => setArgsText(e.target.value)}
-          />
-        ) : (
-          <pre className="mt-2 max-h-40 overflow-auto rounded-md border border-border bg-bg/40 p-2 text-xs">
-            {JSON.stringify(payload.args, null, 2)}
-          </pre>
-        )}
+        <div style={S.details}>
+          <div style={S.sumLabel}>arguments</div>
+          {editing ? (
+            <>
+              <textarea
+                style={{ ...S.pre, width: "100%", minHeight: 160, border: 0, outline: 0, resize: "vertical", background: "transparent" }}
+                value={argsText}
+                onChange={(e) => setArgsText(e.target.value)}
+              />
+              {parseError ? (
+                <div style={{ marginTop: 6, fontSize: 11, color: "var(--err)" }}>{parseError}</div>
+              ) : null}
+            </>
+          ) : (
+            <pre style={S.pre}>{JSON.stringify(payload.args, null, 2)}</pre>
+          )}
+        </div>
 
-        <div className="mt-2 flex flex-wrap gap-2">
+        <div style={S.actions}>
           {!editing ? (
             <>
-              <button
-                onClick={() => decide("approve")}
-                disabled={busy}
-                className="rounded-md bg-accent px-3 py-1.5 text-sm font-medium text-bg disabled:opacity-50"
-              >
-                Approve
-              </button>
-              <button onClick={() => decide("reject")} disabled={busy} className={ghostBtnCls}>
-                Reject
-              </button>
-              <button onClick={() => setEditing(true)} disabled={busy} className={ghostBtnCls}>
-                Edit args
+              <button onClick={() => setEditing(true)} disabled={busy} style={S.ghostBtn}>Edit args</button>
+              <button onClick={() => decide("reject")} disabled={busy} style={S.dangerBtn}>Reject</button>
+              <button onClick={() => decide("approve")} disabled={busy} style={S.primaryBtn}>
+                <Icons.Check size={14} /> Approve &amp; run
               </button>
             </>
           ) : (
             <>
-              <button onClick={submitEdit} disabled={busy} className="rounded-md bg-accent px-3 py-1.5 text-sm font-medium text-bg disabled:opacity-50">
-                Run with edits
-              </button>
-              <button onClick={() => setEditing(false)} disabled={busy} className={ghostBtnCls}>
-                Cancel edit
+              <button onClick={() => setEditing(false)} disabled={busy} style={S.ghostBtn}>Cancel edit</button>
+              <button onClick={submitEdit} disabled={busy} style={S.primaryBtn}>
+                <Icons.Check size={14} /> Run with edits
               </button>
             </>
           )}
@@ -109,3 +97,70 @@ export function HitlApprovalCard({ payload, onResume }: Props) {
     </div>
   );
 }
+
+const S: Record<string, CSSProperties> = {
+  wrap: { padding: "10px 0" },
+  card: {
+    border: "1px solid color-mix(in oklab, var(--accent) 45%, var(--border))",
+    background: "linear-gradient(180deg, var(--accent-soft), transparent 40%), var(--bg-elev)",
+    borderRadius: "var(--radius-lg)",
+    overflow: "hidden",
+  },
+  head: {
+    display: "flex", alignItems: "center", justifyContent: "space-between",
+    padding: "12px 14px 10px",
+  },
+  icon: {
+    width: 28, height: 28, borderRadius: 8,
+    background: "var(--accent)", color: "var(--accent-fg)",
+    display: "grid", placeItems: "center",
+  },
+  pip: {
+    fontSize: 11, color: "var(--fg-subtle)",
+    padding: "2px 8px", border: "1px solid var(--border-soft)", borderRadius: 999,
+  },
+  summary: { padding: "0 14px 10px", fontSize: 13.5, color: "var(--fg)" },
+  details: {
+    margin: "0 14px 12px",
+    background: "var(--bg-sunken)",
+    border: "1px solid var(--border-soft)",
+    borderRadius: "var(--radius)",
+    padding: "8px 10px",
+  },
+  sumLabel: {
+    fontSize: 10.5, color: "var(--fg-subtle)",
+    textTransform: "uppercase", letterSpacing: 0.6, fontWeight: 600, marginBottom: 6,
+  },
+  pre: { margin: 0, fontSize: 12, color: "var(--fg-muted)", whiteSpace: "pre-wrap", wordBreak: "break-word", lineHeight: 1.55, fontFamily: "var(--font-mono)" },
+  actions: {
+    display: "flex", gap: 6, justifyContent: "flex-end",
+    padding: "10px 14px",
+    borderTop: "1px solid var(--border-soft)",
+    background: "color-mix(in oklab, var(--bg-sunken) 70%, transparent)",
+  },
+  ghostBtn: {
+    display: "inline-flex", alignItems: "center", gap: 6,
+    padding: "6px 10px",
+    border: "1px solid var(--border)",
+    borderRadius: "var(--radius)",
+    background: "var(--bg-elev)",
+    color: "var(--fg-muted)",
+    fontSize: 12.5, fontWeight: 500,
+  },
+  primaryBtn: {
+    display: "inline-flex", alignItems: "center", gap: 6,
+    padding: "7px 14px",
+    background: "var(--accent)", color: "var(--accent-fg)",
+    borderRadius: "var(--radius)",
+    fontSize: 13, fontWeight: 600,
+  },
+  dangerBtn: {
+    display: "inline-flex", alignItems: "center", gap: 6,
+    padding: "6px 10px",
+    border: "1px solid color-mix(in oklab, var(--err) 40%, var(--border))",
+    color: "var(--err)",
+    borderRadius: "var(--radius)",
+    fontSize: 12.5, fontWeight: 500,
+    background: "transparent",
+  },
+};

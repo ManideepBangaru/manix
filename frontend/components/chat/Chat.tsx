@@ -1,48 +1,36 @@
 "use client";
 
 import { useStream } from "@langchain/langgraph-sdk/react";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import { env } from "@/lib/env";
 import { titleThread } from "@/lib/control-plane";
 import { toast } from "@/components/ui/Toast";
+import { Icons } from "@/components/icons";
 import { Composer } from "./Composer";
 import { MessageBubble, type DisplayMessage, type SiblingNav } from "./MessageBubble";
 import { HitlApprovalCard, type ToolApprovalPayload } from "./HitlApprovalCard";
 
 interface Props {
   threadId?: string;
+  /** When provided, rendered as the thread title above the transcript. */
+  threadTitle?: string;
 }
 
-export function Chat({ threadId }: Props) {
+export function Chat({ threadId, threadTitle }: Props) {
   const liveThreadIdRef = useRef<string | undefined>(threadId);
   const titledThreadsRef = useRef<Set<string>>(new Set());
   const pendingTitleRef = useRef<string | null>(null);
   const lastSentRef = useRef<string | null>(null);
   const [hasRendered, setHasRendered] = useState(false);
-  // Live thread id fed back into useStream so subsequent submits target the
-  // same thread that was created on the first send. The URL-prop `threadId`
-  // stays undefined after `window.history.replaceState`, so we cannot rely
-  // on it as the stream's bound id.
   const [activeThreadId, setActiveThreadId] = useState<string | undefined>(threadId);
 
   const stream = useStream<{ messages: { type: string; content: string }[] }>({
     apiUrl: env.apiUrl,
     assistantId: env.assistantId,
     threadId: activeThreadId,
-    // Required for branching/time-travel: loads checkpoint history so
-    // `getMessagesMetadata(msg)` can return per-message branchOptions.
-    // The SDK defaults `fetchStateHistory: true` to a limit of 10 states,
-    // which is too small once a thread has any depth + a fork — the fork
-    // point falls off the window and `branchByCheckpoint` never sees two
-    // children sharing a parent, so the ‹ N/M › nav never appears.
-    // 200 covers any realistic conversation; bump higher if needed.
-    // Ref: https://docs.langchain.com/oss/javascript/langchain/frontend/branching-chat
     fetchStateHistory: { limit: 200 },
     defaultHeaders: { "X-Harness-User": env.ownerId },
     onThreadId: (id) => {
-      // Update the URL in place without remounting this route segment —
-      // a Next.js `router.replace` would unmount <Chat>, drop the in-flight
-      // stream + optimistic message, and force a refetch from the server.
       if (!threadId && id && typeof window !== "undefined") {
         window.history.replaceState(null, "", `/chat/${id}`);
         window.dispatchEvent(new CustomEvent("harness:thread-created", { detail: id }));
@@ -80,15 +68,10 @@ export function Chat({ threadId }: Props) {
     [stream.messages],
   );
 
-  // Mark rendered once we've actually received any messages — used to
-  // distinguish "first paint of an existing thread" (show skeleton) from
-  // "empty new thread" (show empty state).
   useEffect(() => {
     if (messages.length > 0) setHasRendered(true);
   }, [messages.length]);
 
-  // The interrupt payload from `langgraph.types.interrupt({...})` is exposed
-  // via `stream.interrupt`. Backend wrapper emits `{type: "tool_approval", ...}`.
   const interruptValue = (stream as unknown as { interrupt?: { value?: unknown } }).interrupt?.value;
   const approval = isToolApproval(interruptValue) ? interruptValue : null;
 
@@ -97,8 +80,6 @@ export function Chat({ threadId }: Props) {
     const isFirstMessage = (stream.messages?.length ?? 0) === 0;
     if (isFirstMessage) {
       pendingTitleRef.current = text;
-      // If we already have a thread id (page loaded with /chat/[id]), title now;
-      // otherwise wait for `onThreadId` to fire after thread creation.
       if (liveThreadIdRef.current) maybeTitle(liveThreadIdRef.current);
     }
     stream.submit(
@@ -120,24 +101,9 @@ export function Chat({ threadId }: Props) {
   }
 
   function resume(decision: unknown) {
-    // Pass the decision through as the `Command(resume=…)` payload — the SDK
-    // wraps this for us when submit is called with `command`.
-    stream.submit(undefined, {
-      command: { resume: decision },
-    });
+    stream.submit(undefined, { command: { resume: decision } });
   }
 
-  /**
-   * Edit a previous user message — canonical LangGraph branching pattern.
-   *
-   * Per https://docs.langchain.com/oss/javascript/langchain/frontend/branching-chat:
-   *   1. Read `parent_checkpoint` from the message's metadata
-   *      (via `stream.getMessagesMetadata(msg)`).
-   *   2. `stream.submit({ messages: [{...orig, content: new}] }, { checkpoint })`.
-   *   3. The backend forks at that checkpoint INSIDE THE SAME THREAD.
-   *      No new thread is created. The original branch is preserved as a
-   *      sibling in `branchOptions`. View auto-switches to the new branch.
-   */
   function handleEdit(rawMsg: unknown, newContent: string) {
     const metadata = (stream as unknown as {
       getMessagesMetadata: (m: unknown) => MessageMetadata | undefined;
@@ -148,14 +114,6 @@ export function Chat({ threadId }: Props) {
       return;
     }
     const orig = rawMsg as { id?: string; type?: string };
-    // IMPORTANT: do NOT reuse `orig.id`. The SDK's `getMessagesMetadata` uses
-    // `findLast` over the full state history to locate `firstSeenState` by
-    // message id; if the edited message keeps the same id as the original,
-    // the lookup returns a checkpoint in the *original* branch, which isn't
-    // present in the current branch's `branchByCheckpoint` map — so
-    // `branchOptions` ends up empty and the ‹ N/M › arrows never render.
-    // Submitting without an id forces the server to mint a fresh id for the
-    // new branch, keeping each branch's message id disjoint.
     stream.submit(
       { messages: [{ type: orig.type ?? "human", content: newContent }] },
       {
@@ -176,9 +134,6 @@ export function Chat({ threadId }: Props) {
     );
   }
 
-  // Per-message branch nav from SDK metadata (no custom backend endpoint).
-  // `branchOptions` are checkpoint branch IDs at this message position;
-  // `setBranch` swaps the view client-side.
   function buildSiblingNav(rawMsg: unknown): SiblingNav | undefined {
     const sdk = stream as unknown as {
       getMessagesMetadata: (m: unknown) => MessageMetadata | undefined;
@@ -196,15 +151,9 @@ export function Chat({ threadId }: Props) {
     };
   }
 
-  // Initial-load skeleton: opening /chat/[id] re-mounts <Chat> with no
-  // messages yet; show a list of message-shaped placeholders until useStream
-  // rehydrates the thread state.
   const showInitialSkeleton =
     !!threadId && !hasRendered && messages.length === 0 && !stream.error && !approval;
 
-  // Raw messages from the SDK, indexed by id, so we can pass the raw object
-  // (not our normalised DisplayMessage) to getMessagesMetadata + handleEdit.
-  // The SDK indexes metadata against the raw message reference.
   const rawById = useMemo(() => {
     const m = new Map<string, unknown>();
     for (const r of (stream.messages ?? []) as Array<{ id?: string }>) {
@@ -213,54 +162,241 @@ export function Chat({ threadId }: Props) {
     return m;
   }, [stream.messages]);
 
+  const showEmpty = !showInitialSkeleton && messages.length === 0 && !stream.isLoading && !approval;
+
   return (
-    <div className="flex h-full flex-col">
-      <div className="flex-1 overflow-y-auto py-4">
-        {showInitialSkeleton ? <ThreadLoadingSkeleton /> : null}
-        {!showInitialSkeleton && messages.length === 0 && !stream.isLoading ? <EmptyState /> : null}
-        {messages.map((m, i) => {
-          const isUser = m.role === "user";
-          const raw = m.id ? rawById.get(m.id) : undefined;
-          const siblings = isUser && raw ? buildSiblingNav(raw) : undefined;
-          return (
-            <MessageBubble
-              key={m.id ?? i}
-              msg={m}
-              onEdit={
-                isUser && raw && activeThreadId
-                  ? (next) => handleEdit(raw, next)
-                  : undefined
-              }
-              siblings={siblings}
-              disableEdit={stream.isLoading || !!approval}
-            />
-          );
-        })}
-        {approval ? <HitlApprovalCard payload={approval} onResume={resume} /> : null}
-        {stream.isLoading && !approval && !showInitialSkeleton ? <AssistantTypingSkeleton /> : null}
-        {stream.error ? (
-          <div className="mx-auto my-2 max-w-3xl rounded-md border border-red-500/40 bg-red-500/10 px-3 py-2 text-sm">
-            <div className="flex items-start justify-between gap-3">
-              <span className="break-words">{String(stream.error)}</span>
+    <div style={S.shell}>
+      <div style={S.scroll}>
+        <div style={S.inner}>
+          {threadId ? (
+            <ThreadHeader title={threadTitle ?? threadId} threadId={threadId} messageCount={messages.length} />
+          ) : null}
+
+          {showInitialSkeleton ? <ThreadLoadingSkeleton /> : null}
+          {showEmpty ? <EmptyHero /> : null}
+
+          {messages.map((m, i) => {
+            const isUser = m.role === "user";
+            const raw = m.id ? rawById.get(m.id) : undefined;
+            const siblings = isUser && raw ? buildSiblingNav(raw) : undefined;
+            return (
+              <MessageBubble
+                key={m.id ?? i}
+                msg={m}
+                onEdit={
+                  isUser && raw && activeThreadId
+                    ? (next) => handleEdit(raw, next)
+                    : undefined
+                }
+                siblings={siblings}
+                disableEdit={stream.isLoading || !!approval}
+              />
+            );
+          })}
+
+          {approval ? <HitlApprovalCard payload={approval} onResume={resume} /> : null}
+          {stream.isLoading && !approval && !showInitialSkeleton ? <AssistantTypingSkeleton /> : null}
+
+          {stream.error ? (
+            <div style={S.errorBox}>
+              <span style={{ flex: 1, wordBreak: "break-word" }}>{String(stream.error)}</span>
               {lastSentRef.current ? (
-                <button
-                  onClick={retry}
-                  className="shrink-0 rounded-md border border-red-500/40 bg-red-500/10 px-2 py-1 text-xs font-medium hover:bg-red-500/20"
-                >
-                  Retry
-                </button>
+                <button onClick={retry} style={S.errorBtn}>Retry</button>
               ) : null}
             </div>
-          </div>
-        ) : null}
+          ) : null}
+        </div>
       </div>
-      <Composer onSend={send} disabled={stream.isLoading || !!approval} />
+
+      <div style={S.composerDock}>
+        <div style={S.composerInner}>
+          <Composer onSend={send} disabled={stream.isLoading || !!approval} />
+        </div>
+      </div>
     </div>
   );
 }
 
-// SDK metadata shape from getMessagesMetadata(msg). Inlined to avoid pulling
-// types from @langchain/langgraph-sdk that may move between versions.
+function ThreadHeader({ title, threadId, messageCount }: { title: string; threadId: string; messageCount: number }) {
+  return (
+    <div style={S.threadHead}>
+      <div style={{ display: "flex", flexDirection: "column", gap: 2, minWidth: 0 }}>
+        <h1 style={S.threadTitle}>{title}</h1>
+        <div style={{ display: "flex", alignItems: "center", gap: 10, fontSize: 12, color: "var(--fg-subtle)" }}>
+          <span className="mono" style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", maxWidth: 240 }}>{threadId}</span>
+          <span>·</span>
+          <span>{messageCount} message{messageCount === 1 ? "" : "s"}</span>
+        </div>
+      </div>
+      <div style={{ display: "flex", gap: 6 }}>
+        <button style={S.ghostBtn} title="Fork this thread (coming soon)"><Icons.Branch size={13} /> Fork</button>
+        <button style={S.iconBtn} title="More"><Icons.Dots size={14} /></button>
+      </div>
+    </div>
+  );
+}
+
+function EmptyHero() {
+  const suggestions = [
+    { icon: Icons.Tool, title: "Investigate a bug", sub: "Engineer reads the repo + traces the issue" },
+    { icon: Icons.Skill, title: "Run a SQL analysis", sub: "Analyst reads the warehouse with approval-gated writes" },
+    { icon: Icons.Sparkle, title: "Research a topic", sub: "Researcher does deep web reads w/ citations" },
+    { icon: Icons.Paper, title: "Draft an internal doc", sub: "Writer produces a structured first draft" },
+  ];
+  return (
+    <div style={{ flex: 1, display: "flex", flexDirection: "column", justifyContent: "center", padding: "60px 0 24px" }}>
+      <div style={{ textAlign: "center", marginBottom: 36 }}>
+        <div
+          style={{
+            width: 48, height: 48, borderRadius: 12,
+            background: "var(--accent-soft)", color: "var(--accent)",
+            display: "inline-grid", placeItems: "center", margin: "0 auto 14px",
+            border: "1px solid color-mix(in oklab, var(--accent) 30%, transparent)",
+          }}
+        >
+          <Icons.Sparkle size={24} />
+        </div>
+        <h1 style={{ margin: 0, fontSize: 24, fontWeight: 600, letterSpacing: -0.4 }}>Talk to your supervisor</h1>
+        <p style={{ margin: "8px 0 0", color: "var(--fg-muted)", fontSize: 14 }}>
+          It&apos;ll route to the right subagent. Create more from{" "}
+          <a href="/agents" style={{ color: "var(--accent)" }}>/agents</a>.
+        </p>
+      </div>
+      <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10, maxWidth: 760, width: "100%", margin: "0 auto" }}>
+        {suggestions.map((s) => (
+          <div key={s.title} style={S.suggest}>
+            <span style={S.suggestIcon}><s.icon size={14} /></span>
+            <span style={{ display: "flex", flexDirection: "column", textAlign: "left", lineHeight: 1.35 }}>
+              <strong style={{ fontSize: 13.5, fontWeight: 500 }}>{s.title}</strong>
+              <span style={{ fontSize: 12, color: "var(--fg-subtle)" }}>{s.sub}</span>
+            </span>
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+function AssistantTypingSkeleton() {
+  return (
+    <div style={{ padding: "10px 0" }} aria-live="polite" aria-label="Assistant is responding">
+      <div style={{
+        maxWidth: "82%",
+        padding: "14px 16px",
+        background: "var(--bg-elev)",
+        border: "1px solid var(--border-soft)",
+        borderRadius: "calc(var(--radius-lg) + 4px)",
+        borderTopLeftRadius: 6,
+      }}>
+        <div className="shimmer" style={{ height: 10, width: "70%", marginBottom: 8 }} />
+        <div className="shimmer" style={{ height: 10, width: "55%", marginBottom: 8 }} />
+        <div className="shimmer" style={{ height: 10, width: "40%" }} />
+      </div>
+    </div>
+  );
+}
+
+function ThreadLoadingSkeleton() {
+  const rows: Array<{ side: "right" | "left"; widths: string[] }> = [
+    { side: "right", widths: ["55%"] },
+    { side: "left", widths: ["80%", "65%", "45%"] },
+    { side: "right", widths: ["38%"] },
+    { side: "left", widths: ["75%", "60%"] },
+    { side: "left", widths: ["55%", "40%", "30%"] },
+  ];
+  return (
+    <div aria-busy="true" aria-label="Loading thread">
+      {rows.map((row, i) => (
+        <div key={i} style={{ display: "flex", justifyContent: row.side === "right" ? "flex-end" : "flex-start", padding: "10px 0" }}>
+          <div
+            style={{
+              width: "78%",
+              padding: "12px 14px",
+              borderRadius: "var(--radius-lg)",
+              background: row.side === "right" ? "color-mix(in oklab, var(--accent) 20%, var(--bg-elev))" : "var(--bg-elev)",
+              border: "1px solid var(--border-soft)",
+            }}
+          >
+            {row.widths.map((w, j) => (
+              <div key={j} className="shimmer" style={{ height: 10, width: w, marginBottom: 8 }} />
+            ))}
+          </div>
+        </div>
+      ))}
+    </div>
+  );
+}
+
+const S: Record<string, CSSProperties> = {
+  shell: { flex: 1, minWidth: 0, minHeight: 0, display: "flex", flexDirection: "column", background: "var(--bg)" },
+  scroll: { flex: 1, minHeight: 0, overflowY: "auto", display: "flex", flexDirection: "column" },
+  inner: {
+    width: "100%", maxWidth: 880, margin: "0 auto",
+    padding: "28px 28px 12px",
+    display: "flex", flexDirection: "column", gap: 6,
+    flex: 1,
+  },
+  composerDock: {
+    flexShrink: 0,
+    borderTop: "1px solid var(--border-soft)",
+    background: "var(--bg)",
+  },
+  composerInner: {
+    width: "100%", maxWidth: 880, margin: "0 auto",
+    padding: "12px 28px 16px",
+  },
+  threadHead: {
+    display: "flex", alignItems: "flex-start", justifyContent: "space-between", gap: 12,
+    padding: "0 0 18px",
+    borderBottom: "1px solid var(--border-soft)",
+    marginBottom: 18,
+  },
+  threadTitle: { margin: 0, fontSize: 18, fontWeight: 600, letterSpacing: -0.2 },
+  ghostBtn: {
+    display: "inline-flex", alignItems: "center", gap: 6,
+    padding: "6px 10px",
+    border: "1px solid var(--border)",
+    borderRadius: "var(--radius)",
+    background: "var(--bg-elev)",
+    color: "var(--fg-muted)",
+    fontSize: 12.5, fontWeight: 500,
+  },
+  iconBtn: {
+    width: 28, height: 28, borderRadius: 7, color: "var(--fg-muted)",
+    display: "inline-flex", alignItems: "center", justifyContent: "center",
+  },
+  suggest: {
+    display: "flex", gap: 10, alignItems: "flex-start",
+    padding: "12px 14px",
+    background: "var(--bg-elev)",
+    border: "1px solid var(--border-soft)",
+    borderRadius: "var(--radius)",
+    textAlign: "left",
+  },
+  suggestIcon: {
+    width: 26, height: 26, borderRadius: 7,
+    background: "var(--accent-soft)", color: "var(--accent)",
+    display: "grid", placeItems: "center", flexShrink: 0,
+  },
+  errorBox: {
+    display: "flex", alignItems: "center", gap: 10,
+    margin: "12px 0",
+    padding: "10px 12px",
+    border: "1px solid color-mix(in oklab, var(--err) 40%, var(--border))",
+    background: "color-mix(in oklab, var(--err) 8%, transparent)",
+    color: "var(--err)",
+    borderRadius: "var(--radius)",
+    fontSize: 13,
+  },
+  errorBtn: {
+    padding: "4px 10px",
+    border: "1px solid color-mix(in oklab, var(--err) 40%, var(--border))",
+    borderRadius: "var(--radius)",
+    color: "var(--err)",
+    fontSize: 12, fontWeight: 500,
+  },
+};
+
 interface MessageMetadata {
   branch?: string;
   branchOptions?: string[];
@@ -281,65 +417,6 @@ function isToolApproval(v: unknown): v is ToolApprovalPayload {
     (v as { type?: unknown }).type === "tool_approval"
   );
 }
-
-function EmptyState() {
-  return (
-    <div className="mx-auto max-w-2xl px-4 py-16 text-center text-muted">
-      <h2 className="text-lg font-medium text-fg">Talk to your supervisor</h2>
-      <p className="mt-2 text-sm">
-        It will route to the right subagent. Create new agents from{" "}
-        <a href="/agents" className="underline">/agents</a>.
-      </p>
-    </div>
-  );
-}
-
-function AssistantTypingSkeleton() {
-  return (
-    <div className="mx-auto max-w-3xl px-4 py-3" aria-live="polite" aria-label="Assistant is responding">
-      <div className="inline-block w-full max-w-[85%] rounded-lg border border-border bg-bg px-3 py-2">
-        <div className="space-y-2">
-          <div className="skeleton h-3 w-[70%]" />
-          <div className="skeleton h-3 w-[55%]" />
-          <div className="skeleton h-3 w-[40%]" />
-        </div>
-      </div>
-    </div>
-  );
-}
-
-function ThreadLoadingSkeleton() {
-  const rows: Array<{ side: "user" | "assistant"; widths: string[] }> = [
-    { side: "user", widths: ["55%"] },
-    { side: "assistant", widths: ["80%", "65%", "45%"] },
-    { side: "user", widths: ["35%"] },
-    { side: "assistant", widths: ["75%", "60%"] },
-  ];
-  return (
-    <div aria-busy="true" aria-label="Loading thread">
-      {rows.map((row, i) => (
-        <div
-          key={i}
-          className={`mx-auto max-w-3xl px-4 py-3 ${row.side === "user" ? "text-right" : ""}`}
-        >
-          <div
-            className={`inline-block w-full max-w-[85%] rounded-lg px-3 py-2 ${
-              row.side === "user" ? "bg-accent/30" : "border border-border bg-bg"
-            }`}
-          >
-            <div className="space-y-2">
-              {row.widths.map((w, j) => (
-                <div key={j} className="skeleton h-3" style={{ width: w }} />
-              ))}
-            </div>
-          </div>
-        </div>
-      ))}
-    </div>
-  );
-}
-
-// ---------------------------------------------------------------------------
 
 interface RawMessage {
   id?: string;
