@@ -1,3 +1,4 @@
+<<<<<<< Updated upstream
 """Build the per-user supervisor graph.
 
 The supervisor is a plain ``create_agent`` (not a deep-agent — it is a
@@ -7,10 +8,28 @@ wrapped via :mod:`subagent_as_tool` as a ``transfer_to_<name>`` tool.
 
 Memoised per ``(user_id, supervisor_settings.updated_at)`` with a short TTL.
 Editing supervisor settings or any agent config invalidates the cache.
+=======
+"""Builds the supervisor StateGraph for a given user / thread snapshot.
+
+Topology:
+
+    START → router → { generic | <subagent_node_1> | ... | <subagent_node_N> } → END
+
+The router emits Command(goto=...); the dispatched node writes the
+user-facing AIMessage(s) and routes to END. No second LLM polish step.
+
+Lock-config-per-thread:
+- For a *new* thread, pass `snapshot=None` and the factory reads the user's
+  currently enabled agents from the control plane.
+- For an *existing* thread, pass the snapshot recorded at thread start so
+  the router only sees (and only routes to) the agents that were valid then.
+  Disabled/edited/new agents do not leak in retroactively.
+>>>>>>> Stashed changes
 """
 
 from __future__ import annotations
 
+<<<<<<< Updated upstream
 import asyncio
 import time
 from dataclasses import dataclass
@@ -181,3 +200,98 @@ def _provider_for(model_name: str) -> str:
     if name.startswith(("ollama", "llama", "qwen", "mistral")):
         return "ollama"
     return "anthropic"
+=======
+import structlog
+from langgraph.checkpoint.base import BaseCheckpointSaver
+from langgraph.graph import START, StateGraph
+
+from harness.nodes import (
+    GENERIC_NODE,
+    ROUTER_NODE,
+    build_generic_node,
+    build_router_node,
+    build_subagent_node,
+)
+from harness.state import AgentRegistrySnapshot, SupervisorState
+
+# TODO(impl): wire these to real modules when they land.
+#   load_thread_snapshot(thread_id)   -> AgentRegistrySnapshot | None
+#   load_current_registry(user_id)    -> AgentRegistrySnapshot
+#   build_subagent(entry)             -> compiled deep_agent (Runnable)
+#   get_checkpointer()                -> PostgresSaver
+from harness.registry_stubs import (  # type: ignore[import-not-found]
+    build_subagent,
+    load_current_registry,
+)
+
+log = structlog.get_logger(__name__)
+
+
+def build_supervisor(
+    user_id: str,
+    snapshot: AgentRegistrySnapshot | None = None,
+    checkpointer: BaseCheckpointSaver | None = None,
+    router_model: str | None = None,
+    generic_model: str | None = None,
+):
+    """Compile and return the supervisor StateGraph.
+
+    Cheap enough (microseconds) that LangGraph Server can call this on every
+    request via the `make_graph` factory hook in `langgraph.json`. No cache
+    invalidation logic needed in v1.
+    """
+
+    registry = snapshot if snapshot is not None else load_current_registry(user_id)
+
+    graph = StateGraph(SupervisorState)
+
+    graph.add_node(
+        ROUTER_NODE,
+        build_router_node(router_model) if router_model else build_router_node(),
+    )
+    graph.add_node(
+        GENERIC_NODE,
+        build_generic_node(generic_model) if generic_model else build_generic_node(),
+    )
+
+    for entry in registry.entries:
+        compiled_subagent = build_subagent(entry)
+        graph.add_node(entry.node_name, build_subagent_node(entry, compiled_subagent))
+
+    graph.add_edge(START, ROUTER_NODE)
+    # No static edges from dispatch nodes — each returns Command(goto=END).
+    # No static edges from router — it returns Command(goto=<destination>).
+
+    log.info(
+        "supervisor.built",
+        user_id=user_id,
+        subagent_count=len(registry.entries),
+        node_names=sorted(registry.node_names()),
+    )
+
+    return graph.compile(checkpointer=checkpointer)
+
+
+# ---- LangGraph Server entry point ------------------------------------------
+# `langgraph.json` references this via:
+#   { "graphs": { "supervisor": "harness.supervisor:make_graph" } }
+# The Server calls it with the run's RunnableConfig; we extract user_id and
+# thread snapshot from `configurable` and rebuild fresh per request.
+
+
+async def make_graph(config: dict):  # pragma: no cover - server entry point
+    from harness.checkpoint import get_checkpointer  # type: ignore[import-not-found]
+    from harness.registry_stubs import load_thread_snapshot  # type: ignore[import-not-found]
+
+    configurable = config.get("configurable", {}) if config else {}
+    user_id: str = configurable.get("user_id", "me")
+    thread_id: str | None = configurable.get("thread_id")
+
+    snapshot = load_thread_snapshot(thread_id) if thread_id else None
+
+    return build_supervisor(
+        user_id=user_id,
+        snapshot=snapshot,
+        checkpointer=await get_checkpointer(),
+    )
+>>>>>>> Stashed changes
