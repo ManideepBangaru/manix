@@ -2,7 +2,6 @@
 
 import Link from "next/link";
 import { useEffect, useMemo, useState, type CSSProperties } from "react";
-import { AdminShell } from "@/components/admin/AdminShell";
 import {
   Chip,
   PageHeader,
@@ -46,7 +45,6 @@ export default function AgentsPage() {
   }), [agents]);
 
   return (
-    <AdminShell>
       <div style={pageStyle}>
         <PageHeader
           title="Agents"
@@ -105,7 +103,6 @@ export default function AgentsPage() {
           </div>
         )}
       </div>
-    </AdminShell>
   );
 }
 

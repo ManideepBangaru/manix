@@ -3,7 +3,6 @@
 import Link from "next/link";
 import { useEffect, useState, use, type CSSProperties } from "react";
 import { useRouter } from "next/navigation";
-import { AdminShell } from "@/components/admin/AdminShell";
 import { AgentForm } from "@/components/agent-form/AgentForm";
 import { Attachments } from "@/components/agent-form/Attachments";
 import {
@@ -39,7 +38,6 @@ export default function AgentDetailPage({ params }: Props) {
   }
 
   return (
-    <AdminShell>
       <div style={pageStyle}>
         <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 4 }}>
           <Link href="/agents" style={{ fontSize: 13, color: "var(--fg-subtle)" }}>Agents</Link>
@@ -108,7 +106,6 @@ export default function AgentDetailPage({ params }: Props) {
           </div>
         )}
       </div>
-    </AdminShell>
   );
 }
 

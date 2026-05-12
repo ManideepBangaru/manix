@@ -1,5 +1,6 @@
 import type { Metadata } from "next";
 import "./globals.css";
+import { AdminShell } from "@/components/admin/AdminShell";
 import { ToastHost } from "@/components/ui/Toast";
 
 export const metadata: Metadata = {
@@ -26,7 +27,7 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
         />
       </head>
       <body>
-        {children}
+        <AdminShell>{children}</AdminShell>
         <ToastHost />
       </body>
     </html>

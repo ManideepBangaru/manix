@@ -1,7 +1,6 @@
 "use client";
 
 import Link from "next/link";
-import type { Route } from "next";
 import { usePathname, useRouter } from "next/navigation";
 import {
   type CSSProperties,
@@ -111,8 +110,9 @@ export function AdminShell({ children }: { children: ReactNode }) {
     return () => window.removeEventListener("keydown", onKey);
   }, [route.name]);
 
-  function railClick(key: Exclude<PanelKey, null>, fallbackHref: Route) {
-    router.push(fallbackHref);
+  function railClick(key: Exclude<PanelKey, null>) {
+    // Toggle the side panel only — do not navigate. Main content changes only
+    // when the user clicks a specific thread / agent / skill row.
     setPanel((p) => (p === key ? null : key));
   }
 
@@ -126,21 +126,21 @@ export function AdminShell({ children }: { children: ReactNode }) {
             label="Chat"
             active={route.name.startsWith("chat")}
             panelOpen={panel === "chats"}
-            onClick={() => railClick("chats", "/chat")}
+            onClick={() => railClick("chats")}
           />
           <RailButton
             icon={<Icons.Agent size={17} />}
             label="Agents"
             active={route.name.startsWith("agent")}
             panelOpen={panel === "agents"}
-            onClick={() => railClick("agents", "/agents")}
+            onClick={() => railClick("agents")}
           />
           <RailButton
             icon={<Icons.Skill size={17} />}
             label="Skills"
             active={route.name.startsWith("skill")}
             panelOpen={panel === "skills"}
-            onClick={() => railClick("skills", "/skills")}
+            onClick={() => railClick("skills")}
           />
         </div>
         <div style={{ flex: 1 }} />
@@ -437,6 +437,8 @@ function ThreadRowSB({
   onConfirm: () => void; onCancel: () => void; onDelete: () => void;
 }) {
   const [hover, setHover] = useState(false);
+  const [delHover, setDelHover] = useState(false);
+  const showDelete = hover || confirming;
   return (
     <div style={{ position: "relative" }} onMouseEnter={() => setHover(true)} onMouseLeave={() => setHover(false)}>
       <Link
@@ -451,7 +453,15 @@ function ThreadRowSB({
           {t.branch ? <Icons.Branch size={11} /> : null}
         </span>
         <span style={SB_STYLES.threadLabel}>{t.title}</span>
-        <span className="mono" style={SB_STYLES.threadTime}>{relTime(t.updated, now)}</span>
+        <span
+          className="mono"
+          style={{
+            ...SB_STYLES.threadTime,
+            visibility: showDelete ? "hidden" : "visible",
+          }}
+        >
+          {relTime(t.updated, now)}
+        </span>
       </Link>
       {confirming ? (
         <div
@@ -473,10 +483,13 @@ function ThreadRowSB({
         <button
           aria-label="Delete thread"
           onClick={(e) => { e.preventDefault(); e.stopPropagation(); onConfirm(); }}
+          onMouseEnter={() => setDelHover(true)}
+          onMouseLeave={() => setDelHover(false)}
           style={{
             position: "absolute", right: 4, top: "50%", transform: "translateY(-50%)",
-            opacity: hover ? 1 : 0, transition: "opacity .12s",
-            color: "var(--fg-subtle)", padding: 4, borderRadius: 4,
+            opacity: hover ? 1 : 0, transition: "opacity .12s, color .12s",
+            color: delHover ? "var(--err)" : "var(--fg-subtle)",
+            padding: 4, borderRadius: 4,
           }}
         >
           <Icons.Trash size={12} />

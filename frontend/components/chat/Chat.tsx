@@ -3,7 +3,7 @@
 import { useStream } from "@langchain/langgraph-sdk/react";
 import { useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import { env } from "@/lib/env";
-import { titleThread } from "@/lib/control-plane";
+import { listThreads, titleThread } from "@/lib/control-plane";
 import { toast } from "@/components/ui/Toast";
 import { Icons } from "@/components/icons";
 import { Composer } from "./Composer";
@@ -30,6 +30,11 @@ export function Chat({ threadId, threadTitle }: Props) {
   const lastSentRef = useRef<string | null>(null);
   const [hasRendered, setHasRendered] = useState(false);
   const [activeThreadId, setActiveThreadId] = useState<string | undefined>(threadId);
+  // Deferred skeleton: only show after a short delay so fast thread switches
+  // don't flicker through a placeholder.
+  const [showDelayedSkeleton, setShowDelayedSkeleton] = useState(false);
+  // Resolved thread title (from thread metadata). Renders into the header with a fade.
+  const [resolvedTitle, setResolvedTitle] = useState<string | null>(threadTitle ?? null);
 
   const stream = useStream<{
     messages: { type: string; content: string }[];
@@ -71,7 +76,37 @@ export function Chat({ threadId, threadTitle }: Props) {
     liveThreadIdRef.current = threadId;
     setActiveThreadId(threadId);
     setHasRendered(false);
-  }, [threadId]);
+    setResolvedTitle(threadTitle ?? null);
+  }, [threadId, threadTitle]);
+
+  // Resolve the thread's title from backend metadata. If not yet titled (e.g.
+  // a fresh thread), this stays null and the header shows a shimmer until
+  // titleThread() returns and fires harness:thread-created.
+  useEffect(() => {
+    if (!threadId) return;
+    if (threadTitle) return;
+    let cancelled = false;
+    const fetchTitle = () => {
+      listThreads()
+        .then((all) => {
+          if (cancelled) return;
+          const t = all.find((x) => x.thread_id === threadId);
+          const meta = (t?.metadata as { title?: string } | null) ?? {};
+          if (meta.title) setResolvedTitle(meta.title);
+        })
+        .catch(() => { /* swallow — header will keep its shimmer */ });
+    };
+    fetchTitle();
+    const onTitled = (e: Event) => {
+      const id = (e as CustomEvent<string>).detail;
+      if (id === threadId) fetchTitle();
+    };
+    window.addEventListener("harness:thread-created", onTitled);
+    return () => {
+      cancelled = true;
+      window.removeEventListener("harness:thread-created", onTitled);
+    };
+  }, [threadId, threadTitle]);
 
   const messages: DisplayMessage[] = useMemo(
     () => normaliseMessages(stream.messages),
@@ -167,8 +202,22 @@ export function Chat({ threadId, threadTitle }: Props) {
     };
   }
 
-  const showInitialSkeleton =
+  const skeletonEligible =
     !!threadId && !hasRendered && messages.length === 0 && !stream.error && !approval;
+
+  // Defer the loading skeleton by ~220ms. Fast thread loads never render it
+  // (avoiding flicker when switching threads quickly); only genuinely slow
+  // loads ever surface the placeholder.
+  useEffect(() => {
+    if (!skeletonEligible) {
+      setShowDelayedSkeleton(false);
+      return;
+    }
+    const id = setTimeout(() => setShowDelayedSkeleton(true), 220);
+    return () => clearTimeout(id);
+  }, [skeletonEligible, threadId]);
+
+  const showInitialSkeleton = skeletonEligible && showDelayedSkeleton;
 
   const rawById = useMemo(() => {
     const m = new Map<string, unknown>();
@@ -183,9 +232,9 @@ export function Chat({ threadId, threadTitle }: Props) {
   return (
     <div style={S.shell}>
       <div style={S.scroll}>
-        <div style={S.inner}>
+        <div key={activeThreadId ?? "new"} className="fade-in" style={S.inner}>
           {threadId ? (
-            <ThreadHeader title={threadTitle ?? threadId} threadId={threadId} messageCount={messages.length} />
+            <ThreadHeader title={resolvedTitle} messageCount={messages.length} />
           ) : null}
 
           {showInitialSkeleton ? <ThreadLoadingSkeleton /> : null}
@@ -239,14 +288,16 @@ export function Chat({ threadId, threadTitle }: Props) {
   );
 }
 
-function ThreadHeader({ title, threadId, messageCount }: { title: string; threadId: string; messageCount: number }) {
+function ThreadHeader({ title, messageCount }: { title: string | null; messageCount: number }) {
   return (
     <div style={S.threadHead}>
-      <div style={{ display: "flex", flexDirection: "column", gap: 2, minWidth: 0 }}>
-        <h1 style={S.threadTitle}>{title}</h1>
+      <div style={{ display: "flex", flexDirection: "column", gap: 4, minWidth: 0 }}>
+        {title ? (
+          <h1 key={title} className="fade-in" style={S.threadTitle}>{title}</h1>
+        ) : (
+          <div className="shimmer" style={{ height: 18, width: 220, borderRadius: 6 }} aria-label="Loading thread title" />
+        )}
         <div style={{ display: "flex", alignItems: "center", gap: 10, fontSize: 12, color: "var(--fg-subtle)" }}>
-          <span className="mono" style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", maxWidth: 240 }}>{threadId}</span>
-          <span>·</span>
           <span>{messageCount} message{messageCount === 1 ? "" : "s"}</span>
         </div>
       </div>

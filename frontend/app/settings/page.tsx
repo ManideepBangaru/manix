@@ -1,7 +1,6 @@
 "use client";
 
 import { useEffect, useState, type CSSProperties } from "react";
-import { AdminShell } from "@/components/admin/AdminShell";
 import {
   Field,
   PageHeader,
@@ -54,7 +53,6 @@ export default function SettingsPage() {
   }
 
   return (
-    <AdminShell>
       <div style={pageStyle}>
         <PageHeader
           title="Settings"
@@ -154,7 +152,6 @@ export default function SettingsPage() {
           </div>
         )}
       </div>
-    </AdminShell>
   );
 }
 

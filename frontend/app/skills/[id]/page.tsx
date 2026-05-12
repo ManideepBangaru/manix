@@ -3,7 +3,6 @@
 import Link from "next/link";
 import { use, useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
-import { AdminShell } from "@/components/admin/AdminShell";
 import { SkillEditor } from "@/components/skill-form/SkillEditor";
 import { dangerBtnStyle, pageStyle } from "@/components/ui/Field";
 import { Icons } from "@/components/icons";
@@ -31,7 +30,6 @@ export default function SkillDetailPage({ params }: Props) {
   }
 
   return (
-    <AdminShell>
       <div style={pageStyle}>
         <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 4 }}>
           <Link href="/skills" style={{ fontSize: 13, color: "var(--fg-subtle)" }}>Skills</Link>
@@ -78,6 +76,5 @@ export default function SkillDetailPage({ params }: Props) {
           <SkillEditor initial={skill} />
         )}
       </div>
-    </AdminShell>
   );
 }

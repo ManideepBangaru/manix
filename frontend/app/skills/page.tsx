@@ -2,7 +2,6 @@
 
 import Link from "next/link";
 import { useEffect, useMemo, useState, type CSSProperties } from "react";
-import { AdminShell } from "@/components/admin/AdminShell";
 import {
   PageHeader,
   pageStyle,
@@ -28,7 +27,6 @@ export default function SkillsPage() {
   );
 
   return (
-    <AdminShell>
       <div style={pageStyle}>
         <PageHeader
           title="Skills"
@@ -94,7 +92,6 @@ export default function SkillsPage() {
           )}
         </div>
       </div>
-    </AdminShell>
   );
 }
 

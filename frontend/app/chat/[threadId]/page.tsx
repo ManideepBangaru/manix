@@ -1,4 +1,3 @@
-import { AdminShell } from "@/components/admin/AdminShell";
 import { Chat } from "@/components/chat/Chat";
 
 interface Props {
@@ -7,9 +6,5 @@ interface Props {
 
 export default async function ChatThread({ params }: Props) {
   const { threadId } = await params;
-  return (
-    <AdminShell>
-      <Chat threadId={threadId} />
-    </AdminShell>
-  );
+  return <Chat threadId={threadId} />;
 }
