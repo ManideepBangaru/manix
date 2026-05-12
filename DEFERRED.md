@@ -12,6 +12,26 @@ This file tracks scope intentionally postponed from v1.0. Each item has:
 
 ## v1.5 — Routing & Discovery
 
+### Typed inter-stage data channel
+
+**Why deferred.** Supervisor v1.1 supports sequential multi-stage delegation, but stage B receives its dependency on stage A's output only via the router LLM **inlining** what A is expected to produce into B's `task` string. This works for small 2-stage chains and avoids a typed handoff format and a synthesis LLM call, but is brittle for long chains and loses the actual output (B gets the *expected* shape, not A's real reply).
+
+**Trigger.** Any of: chains regularly reach 3+ stages; routing eval shows B-side answers diverge from what A actually produced; users explicitly request "use *that* output, verbatim".
+
+**Plan.** Add a `stage_outputs: dict[int, list[SubResult]]` state slot. `stage_runner` for stage N reads `stage_outputs[0..N-1]` and either (a) renders A's actual content into B's task before dispatch, or (b) introduces typed placeholders in the task spec (`{{stage_0.movie_agent}}`) resolved server-side. Option (a) is simpler and stays in the router's mental model.
+
+**Schema hooks.** None required — `Plan` / `SubResult` shapes already round-trip via state.
+
+### Live token streaming inside running subagent cards
+
+**Why deferred.** Supervisor v1.2 ships persisted subagent transcripts that appear when each subagent finishes — already a big jump over v1.1's opaque "thinking…" state. Adding *live token-by-token* streaming inside a running card requires the frontend to subscribe to `messages-tuple` stream mode with `subgraphs: true` and filter by `metadata.checkpoint_ns === "sub:<agent>:<call_id>"`. Possible but a meaningful piece of plumbing — defer until users say the post-finish appearance feels too late.
+
+**Trigger.** Subagent runs regularly take >10s and users want intermediate visibility; or HITL approval flows feel disorienting because the card hasn't shown progress before pausing.
+
+**Plan.** Enable `streamMode: ["values", "messages-tuple"]` with `subgraphs: true` in `useStream`. In `ActivityTimeline`, parse the namespaced message tuples and feed them to the matching open `SubagentCard` via a `liveMessages` prop keyed by `call_id`. Render token deltas inside a "live" section above the (eventually-persisted) transcript. On finish, the persisted transcript replaces the live buffer.
+
+**Schema hooks.** None required — purely a frontend addition.
+
 ### Semantic-search-then-delegate routing
 
 **Why deferred.** With ≤10 subagents, the supervisor's tool list is small enough that a mini-class model routes accurately. Building semantic search is non-trivial (embeddings, vector store, retrieval evaluation) and would inflate v1 scope without a current pain point.

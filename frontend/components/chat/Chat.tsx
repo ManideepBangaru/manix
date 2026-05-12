@@ -9,6 +9,13 @@ import { Icons } from "@/components/icons";
 import { Composer } from "./Composer";
 import { MessageBubble, type DisplayMessage, type SiblingNav } from "./MessageBubble";
 import { HitlApprovalCard, type ToolApprovalPayload } from "./HitlApprovalCard";
+import {
+  ActivityTimeline,
+  groupActivityByTurn,
+  indexTurnsByMessageId,
+  inProgressTurn,
+  type ActivityEvent,
+} from "./ActivityTimeline";
 
 interface Props {
   threadId?: string;
@@ -24,7 +31,10 @@ export function Chat({ threadId, threadTitle }: Props) {
   const [hasRendered, setHasRendered] = useState(false);
   const [activeThreadId, setActiveThreadId] = useState<string | undefined>(threadId);
 
-  const stream = useStream<{ messages: { type: string; content: string }[] }>({
+  const stream = useStream<{
+    messages: { type: string; content: string }[];
+    activity_log?: ActivityEvent[];
+  }>({
     apiUrl: env.apiUrl,
     assistantId: env.assistantId,
     threadId: activeThreadId,
@@ -67,6 +77,12 @@ export function Chat({ threadId, threadTitle }: Props) {
     () => normaliseMessages(stream.messages),
     [stream.messages],
   );
+
+  const activityLog = (stream.values as { activity_log?: ActivityEvent[] } | undefined)
+    ?.activity_log;
+  const turns = useMemo(() => groupActivityByTurn(activityLog), [activityLog]);
+  const turnByMessageId = useMemo(() => indexTurnsByMessageId(turns), [turns]);
+  const pendingTurn = inProgressTurn(turns);
 
   useEffect(() => {
     if (messages.length > 0) setHasRendered(true);
@@ -179,22 +195,28 @@ export function Chat({ threadId, threadTitle }: Props) {
             const isUser = m.role === "user";
             const raw = m.id ? rawById.get(m.id) : undefined;
             const siblings = isUser && raw ? buildSiblingNav(raw) : undefined;
+            const turnActivity = !isUser && m.id ? turnByMessageId.get(m.id) : undefined;
             return (
-              <MessageBubble
-                key={m.id ?? i}
-                msg={m}
-                onEdit={
-                  isUser && raw && activeThreadId
-                    ? (next) => handleEdit(raw, next)
-                    : undefined
-                }
-                siblings={siblings}
-                disableEdit={stream.isLoading || !!approval}
-              />
+              <div key={m.id ?? i}>
+                {turnActivity ? <ActivityTimeline turn={turnActivity} /> : null}
+                <MessageBubble
+                  msg={m}
+                  onEdit={
+                    isUser && raw && activeThreadId
+                      ? (next) => handleEdit(raw, next)
+                      : undefined
+                  }
+                  siblings={siblings}
+                  disableEdit={stream.isLoading || !!approval}
+                />
+              </div>
             );
           })}
 
           {approval ? <HitlApprovalCard payload={approval} onResume={resume} /> : null}
+          {pendingTurn && !approval ? (
+            <ActivityTimeline turn={pendingTurn} defaultOpen />
+          ) : null}
           {stream.isLoading && !approval && !showInitialSkeleton ? <AssistantTypingSkeleton /> : null}
 
           {stream.error ? (

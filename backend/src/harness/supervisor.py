@@ -1,9 +1,25 @@
-"""Build the per-user supervisor graph.
+"""Build the per-user supervisor graph (v1.1 — Router-Plan-Dispatch).
 
-The supervisor is a plain ``create_agent`` (not a deep-agent — it is a
-router, not a worker). It owns no domain knowledge; its tool list is
-generated dynamically from the current user's ``agent_configs`` rows, each
-wrapped via :mod:`subagent_as_tool` as a ``transfer_to_<name>`` tool.
+Replaces the v1.0 ReAct ``create_agent`` supervisor with an explicit
+``StateGraph`` that:
+
+  1. **router**   — classifies the user turn (chitchat | delegate) and
+                    plans the stages of subagent fan-out via structured output.
+  2. **chitchat** — answers small talk / meta questions directly. Terminal.
+  3. **stage_runner** — fans out the current stage as parallel ``Send``s to
+                        ``run_subagent``.
+  4. **run_subagent** — invokes one subagent under an isolated
+                        ``checkpoint_ns`` (see ``subagent_dispatch``). Its
+                        internal ``messages`` channel never lands in the
+                        supervisor's ``messages`` (this is what kills the
+                        duplicate-user-turn bubble in the UI).
+  5. **collect_stage** — after all parallel subagents in the stage land,
+                         either loops back to ``stage_runner`` (more stages)
+                         or proceeds to ``emit_final``.
+  6. **emit_final** — non-LLM. Appends one ``AIMessage`` to ``state.messages``,
+                      verbatim from the subagent(s). Single subagent ⇒ its
+                      content unchanged. Multiple ⇒ ``## <name>`` sections,
+                      no paraphrasing. This is what enforces "no re-polish".
 
 Memoised per ``(user_id, supervisor_settings.updated_at)`` with a short TTL.
 Editing supervisor settings or any agent config invalidates the cache.
@@ -12,24 +28,58 @@ Editing supervisor settings or any agent config invalidates the cache.
 from __future__ import annotations
 
 import asyncio
+import operator
 import time
+import uuid
 from dataclasses import dataclass
-from typing import Any
+from datetime import UTC, datetime
+from typing import Annotated, Any, TypedDict
 
-from langchain.agents import create_agent
 from langchain.chat_models import init_chat_model
+from langchain_core.messages import AIMessage, BaseMessage, SystemMessage
+from langchain_core.runnables import RunnableConfig
+from langgraph.graph import END, START, StateGraph
+from langgraph.graph.message import add_messages
+from langgraph.types import Send
 from sqlalchemy import text
 
 from harness.checkpoint import get_checkpointer
 from harness.config import get_settings
 from harness.db import connection
 from harness.logging_setup import get_logger
-from harness.subagent_as_tool import make_transfer_tool
-from harness.subagent_factory import build_subagent
+from harness.router_prompt import (
+    CHITCHAT_SYSTEM_PROMPT,
+    PlanLLM,
+    build_router_system_prompt,
+)
+from harness.subagent_dispatch import invoke_subagent
+from harness.subagent_factory import SubagentBuild, build_subagent
 
 log = get_logger(__name__)
 
 _TTL_SECONDS = 60
+
+
+# ---------------------------------------------------------------------------
+# Graph state
+# ---------------------------------------------------------------------------
+
+
+class _SupervisorState(TypedDict, total=False):
+    messages: Annotated[list[BaseMessage], add_messages]
+    plan: dict[str, Any] | None
+    stage_index: int
+    stage_results: Annotated[list[dict[str, Any]], operator.add]
+    activity_log: Annotated[list[dict[str, Any]], operator.add]
+
+
+def _now() -> str:
+    return datetime.now(UTC).isoformat()
+
+
+# ---------------------------------------------------------------------------
+# Cache
+# ---------------------------------------------------------------------------
 
 
 @dataclass
@@ -60,8 +110,10 @@ async def build_supervisor(user_id: str | None = None) -> Any:
         return cached.graph
 
     agent_ids = await _list_visible_agents(user_id)
-    builds = await asyncio.gather(*(build_subagent(aid) for aid in agent_ids))
-    transfer_tools = [make_transfer_tool(b) for b in builds]
+    builds: list[SubagentBuild] = list(
+        await asyncio.gather(*(build_subagent(aid) for aid in agent_ids))
+    )
+    registry: dict[str, SubagentBuild] = {b.name: b for b in builds}
 
     log.info(
         "supervisor.build",
@@ -74,30 +126,383 @@ async def build_supervisor(user_id: str | None = None) -> Any:
         model=settings["supervisor_model"],
         model_provider=_provider_for(settings["supervisor_model"]),
     )
+    router_model = model.with_structured_output(PlanLLM)
     checkpointer = await get_checkpointer()
 
-    graph = create_agent(
-        model=model,
-        tools=transfer_tools,
-        system_prompt=settings["routing_prompt"],
-        checkpointer=checkpointer,
+    router_system = build_router_system_prompt(
+        routing_prompt_extra=settings["routing_prompt"] or "",
+        registry=[(b.name, b.description) for b in builds],
     )
 
+    # -----------------------------------------------------------------------
+    # Nodes (closures over registry + models)
+    # -----------------------------------------------------------------------
+
+    async def router_node(state: _SupervisorState) -> dict[str, Any]:
+        history = state.get("messages") or []
+        # Pass the trailing window only — router does not need full history.
+        trailing = [m for m in history if not isinstance(m, SystemMessage)][-6:]
+        plan_llm: PlanLLM = await router_model.ainvoke(
+            [SystemMessage(content=router_system), *trailing]
+        )
+
+        # Validate agent names; fall back to chitchat if any are unknown.
+        fell_back = False
+        fallback_reason = ""
+        if plan_llm.mode == "delegate":
+            unknown: list[str] = []
+            for stage in plan_llm.stages:
+                for t in stage:
+                    if t.agent_name not in registry:
+                        unknown.append(t.agent_name)
+            if unknown or not plan_llm.stages:
+                log.warning(
+                    "router.unknown_agents_or_empty",
+                    unknown=unknown,
+                    stages=len(plan_llm.stages),
+                )
+                fell_back = True
+                fallback_reason = (
+                    f"router fell back to chitchat (unknown agents: {unknown})"
+                    if unknown
+                    else "router fell back to chitchat (empty plan)"
+                )
+
+        if fell_back:
+            plan_dict: dict[str, Any] = {
+                "mode": "chitchat",
+                "stages": [],
+                "rationale": plan_llm.rationale or fallback_reason,
+            }
+        else:
+            # Seal deterministic call_ids into the plan so HITL resume reuses
+            # the same checkpoint_ns and the subagent picks up from its
+            # checkpoint.
+            stages_with_ids = [
+                [
+                    {
+                        "agent_name": t.agent_name,
+                        "task": t.task,
+                        "call_id": uuid.uuid4().hex,
+                    }
+                    for t in stage
+                ]
+                for stage in plan_llm.stages
+            ]
+            plan_dict = {
+                "mode": plan_llm.mode,
+                "stages": stages_with_ids,
+                "rationale": plan_llm.rationale,
+            }
+
+        log.info(
+            "router.plan",
+            mode=plan_dict["mode"],
+            stage_count=len(plan_dict["stages"]),
+            task_count=sum(len(s) for s in plan_dict["stages"]),
+            rationale=plan_dict["rationale"],
+        )
+
+        activity_evt: dict[str, Any] = {
+            "kind": "router_decided",
+            "ts": _now(),
+            "mode": plan_dict["mode"],
+            "rationale": plan_dict["rationale"],
+            "stages": plan_dict["stages"],
+        }
+        return {
+            "plan": plan_dict,
+            "stage_index": 0,
+            "stage_results": [],
+            "activity_log": [activity_evt],
+        }
+
+    async def chitchat_node(state: _SupervisorState) -> dict[str, Any]:
+        history = state.get("messages") or []
+        trailing = [m for m in history if not isinstance(m, SystemMessage)][-8:]
+        reply = await model.ainvoke(
+            [SystemMessage(content=CHITCHAT_SYSTEM_PROMPT), *trailing]
+        )
+        content = getattr(reply, "content", str(reply))
+        if not isinstance(content, str):
+            content = str(content)
+        msg_id = f"sup-chitchat-{uuid.uuid4().hex}"
+        ai = AIMessage(
+            id=msg_id,
+            content=content,
+            additional_kwargs={"source": "supervisor_chitchat"},
+        )
+        return {
+            "messages": [ai],
+            "activity_log": [
+                {
+                    "kind": "chitchat_replied",
+                    "ts": _now(),
+                    "message_id": msg_id,
+                    "mode": "chitchat",
+                }
+            ],
+        }
+
+    def stage_runner_node(state: _SupervisorState) -> dict[str, Any]:
+        # Pure routing node — emits Sends via conditional edge below. Records
+        # the stage-started marker so the UI can show "Stage N · running"
+        # as soon as the supervisor enters it.
+        idx = state.get("stage_index", 0)
+        return {
+            "activity_log": [
+                {"kind": "stage_started", "ts": _now(), "stage_index": idx}
+            ]
+        }
+
+    def fan_out(state: _SupervisorState) -> list[Send]:
+        plan = state.get("plan") or {}
+        idx = state.get("stage_index", 0)
+        stages = plan.get("stages", [])
+        if idx >= len(stages):
+            # No more stages — collect_stage will route to emit_final.
+            return [Send("collect_stage", {})]
+        stage = stages[idx]
+        sends: list[Send] = []
+        for t in stage:
+            sends.append(
+                Send(
+                    "run_subagent",
+                    {
+                        "_task_spec": t,
+                        "_stage": idx,
+                    },
+                )
+            )
+        return sends
+
+    async def run_subagent_node(payload: dict[str, Any]) -> dict[str, Any]:
+        spec = payload["_task_spec"]
+        stage_idx: int = payload["_stage"]
+        agent_name: str = spec["agent_name"]
+        task: str = spec["task"]
+        call_id: str = spec["call_id"]
+
+        build = registry.get(agent_name)
+        started_evt = {
+            "kind": "subagent_started",
+            "ts": _now(),
+            "stage": stage_idx,
+            "call_id": call_id,
+            "agent_name": agent_name,
+            "agent_id": build.id if build else "",
+            "task": task,
+        }
+
+        if build is None:
+            # Should never happen — router validates — but stay defensive.
+            log.error("subagent.missing_at_dispatch", agent=agent_name)
+            finished_evt = {
+                "kind": "subagent_finished",
+                "ts": _now(),
+                "stage": stage_idx,
+                "call_id": call_id,
+                "agent_name": agent_name,
+                "agent_id": "",
+                "content": f"(specialist '{agent_name}' is unavailable)",
+                "transcript": [],
+                "transcript_truncated": False,
+                "duration_ms": 0,
+            }
+            return {
+                "stage_results": [
+                    {
+                        "agent_name": agent_name,
+                        "agent_id": "",
+                        "content": f"(specialist '{agent_name}' is unavailable)",
+                        "call_id": call_id,
+                        "stage": stage_idx,
+                    }
+                ],
+                "activity_log": [started_evt, finished_evt],
+            }
+
+        from langgraph.config import get_config
+
+        parent_cfg: RunnableConfig = get_config() or {}  # type: ignore[assignment]
+        t0 = time.monotonic()
+        result = await invoke_subagent(
+            build=build, task=task, parent_cfg=parent_cfg, call_id=call_id
+        )
+        duration_ms = int((time.monotonic() - t0) * 1000)
+        result["stage"] = stage_idx
+
+        finished_evt = {
+            "kind": "subagent_finished",
+            "ts": _now(),
+            "stage": stage_idx,
+            "call_id": call_id,
+            "agent_name": result["agent_name"],
+            "agent_id": result.get("agent_id", ""),
+            "content": result["content"],
+            "transcript": result.get("transcript", []),
+            "transcript_truncated": bool(result.get("transcript_truncated")),
+            "duration_ms": duration_ms,
+        }
+        return {
+            "stage_results": [result],
+            "activity_log": [started_evt, finished_evt],
+        }
+
+    def collect_stage_node(state: _SupervisorState) -> dict[str, Any]:
+        # Bump the stage index. Routing decision is made by the conditional edge.
+        idx = state.get("stage_index", 0)
+        return {
+            "stage_index": idx + 1,
+            "activity_log": [
+                {"kind": "stage_finished", "ts": _now(), "stage_index": idx}
+            ],
+        }
+
+    def collect_router(state: _SupervisorState) -> str:
+        plan = state.get("plan") or {}
+        stages = plan.get("stages", [])
+        idx = state.get("stage_index", 0)
+        if idx < len(stages):
+            return "stage_runner"
+        return "emit_final"
+
+    def emit_final_node(state: _SupervisorState) -> dict[str, Any]:
+        results = list(state.get("stage_results") or [])
+        # Order by (stage, call dispatch order). Sends within a stage land in
+        # whatever order they complete; sort by stage then by original index
+        # in the plan to keep output deterministic.
+        plan = state.get("plan") or {}
+        order_key: dict[str, tuple[int, int]] = {}
+        for s_idx, stage in enumerate(plan.get("stages", [])):
+            for t_idx, t in enumerate(stage):
+                order_key[t["call_id"]] = (s_idx, t_idx)
+        results.sort(key=lambda r: order_key.get(r["call_id"], (r.get("stage", 0), 0)))
+
+        msg_id = f"sup-final-{uuid.uuid4().hex}"
+        if not results:
+            ai = AIMessage(
+                id=msg_id,
+                content="(no specialist produced a response)",
+                additional_kwargs={"source": "supervisor_empty"},
+            )
+            return {
+                "messages": [ai],
+                "activity_log": [
+                    {
+                        "kind": "final_emitted",
+                        "ts": _now(),
+                        "message_id": msg_id,
+                        "mode": "delegate",
+                        "source_agents": [],
+                    }
+                ],
+            }
+        if len(results) == 1:
+            r = results[0]
+            ai = AIMessage(
+                id=msg_id,
+                content=r["content"],
+                additional_kwargs={
+                    "source": "subagent_passthrough",
+                    "source_agent": r["agent_name"],
+                    "source_agent_id": r.get("agent_id"),
+                },
+            )
+            return {
+                "messages": [ai],
+                "activity_log": [
+                    {
+                        "kind": "final_emitted",
+                        "ts": _now(),
+                        "message_id": msg_id,
+                        "mode": "delegate",
+                        "source_agents": [r["agent_name"]],
+                    }
+                ],
+            }
+        sections = [f"## {r['agent_name']}\n{r['content']}" for r in results]
+        source_agents = [r["agent_name"] for r in results]
+        ai = AIMessage(
+            id=msg_id,
+            content="\n\n".join(sections),
+            additional_kwargs={
+                "source": "subagent_passthrough_multi",
+                "source_agents": source_agents,
+            },
+        )
+        return {
+            "messages": [ai],
+            "activity_log": [
+                {
+                    "kind": "final_emitted",
+                    "ts": _now(),
+                    "message_id": msg_id,
+                    "mode": "delegate",
+                    "source_agents": source_agents,
+                }
+            ],
+        }
+
+    # -----------------------------------------------------------------------
+    # Assemble graph
+    # -----------------------------------------------------------------------
+
+    g: StateGraph = StateGraph(_SupervisorState)
+    g.add_node("router", router_node)
+    g.add_node("chitchat", chitchat_node)
+    g.add_node("stage_runner", stage_runner_node)
+    g.add_node("run_subagent", run_subagent_node)
+    g.add_node("collect_stage", collect_stage_node)
+    g.add_node("emit_final", emit_final_node)
+
+    g.add_edge(START, "router")
+    g.add_conditional_edges(
+        "router",
+        lambda s: (
+            "chitchat" if (s.get("plan") or {}).get("mode") == "chitchat" else "stage_runner"
+        ),
+        {"chitchat": "chitchat", "stage_runner": "stage_runner"},
+    )
+    g.add_conditional_edges(
+        "stage_runner",
+        fan_out,
+        ["run_subagent", "collect_stage"],
+    )
+    g.add_edge("run_subagent", "collect_stage")
+    g.add_conditional_edges(
+        "collect_stage",
+        collect_router,
+        {"stage_runner": "stage_runner", "emit_final": "emit_final"},
+    )
+    g.add_edge("chitchat", END)
+    g.add_edge("emit_final", END)
+
+    compiled = g.compile(checkpointer=checkpointer)
+
     # Static LangSmith tags + metadata for the supervisor's outer trace. The
-    # supervisor's project is set via the ``LANGSMITH_PROJECT`` env var (default
-    # ``harness-{owner}-supervisor`` from config). Subagent invocations override
-    # the project per-call inside ``make_transfer_tool``.
-    graph = graph.with_config(
-        tags=["supervisor", f"owner:{user_id}", f"model:{settings['supervisor_model']}"],
+    # supervisor's project is set via the ``LANGSMITH_PROJECT`` env var.
+    # Subagent invocations override the project per-call inside
+    # ``invoke_subagent``.
+    compiled = compiled.with_config(
+        tags=[
+            "supervisor",
+            "supervisor:v1.1",
+            f"owner:{user_id}",
+            f"model:{settings['supervisor_model']}",
+        ],
         metadata={
             "is_supervisor": True,
+            "supervisor_version": "1.1",
             "owner_id": user_id,
             "supervisor_model": settings["supervisor_model"],
         },
     )
 
-    _cache[user_id] = _CacheEntry(graph=graph, settings_stamp=stamp, expires_at=now + _TTL_SECONDS)
-    return graph
+    _cache[user_id] = _CacheEntry(
+        graph=compiled, settings_stamp=stamp, expires_at=now + _TTL_SECONDS
+    )
+    return compiled
 
 
 def invalidate_supervisor(user_id: str | None = None) -> None:
@@ -181,3 +586,11 @@ def _provider_for(model_name: str) -> str:
     if name.startswith(("ollama", "llama", "qwen", "mistral")):
         return "ollama"
     return "anthropic"
+
+
+# Re-export legacy name so external callers (if any) keep importing.
+__all__ = [
+    "build_supervisor",
+    "invalidate_supervisor",
+    "make_supervisor_graph",
+]
