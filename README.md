@@ -6,12 +6,49 @@ system prompt, skills, MCP servers, and tools — all from a NextJS frontend.
 A single supervisor agent fronts every conversation and routes to one or more
 of your subagents based on the query.
 
-**Status:** v1.0 design locked, scaffolded end-to-end. Single-user (solo
-mode); multi-tenant schema in place so flipping it later is additive.
+**Status:** **v1.3 shipped** on `build-v0.3` — router-plan-dispatch
+supervisor with parallel/sequential stage fan-out, persisted subagent
+transcripts, and an activity log surfaced in the chat UI. Single-user
+(solo mode); multi-tenant schema in place so flipping it later is additive.
 
-For the full design, read `ARCHITECTURE.md`. For postponed scope, read
-`DEFERRED.md`. Don't implement anything in `DEFERRED.md` without explicit
-intent.
+For the full design + design changelog, read `ARCHITECTURE.md`. For
+postponed scope, read `DEFERRED.md`. Don't implement anything in
+`DEFERRED.md` without explicit intent.
+
+### Current status / next phase
+
+**Shipped (v1.0 → v1.3):**
+- v1.0 — initial scaffold, supervisor + deepagent subagents, HITL,
+  PostgresSaver, control plane, NextJS admin + chat
+- v1.1 — router-plan supervisor: structured `PlanLLM` (sequential ×
+  parallel stages), `Send`-based fan-out, direct `invoke_subagent`
+  dispatch (no `transfer_to_*` tool indirection), isolated
+  `checkpoint_ns = sub:<agent>:<call_id>` per subagent run
+- v1.2 — persisted subagent transcripts in the activity log (transcript
+  capped at 120 msgs / 4k chars per msg)
+- v1.3 — activity timeline UI: per-turn grouping (router_decided →
+  final_emitted), in-progress shimmer, expandable SubagentCards with
+  tool-call visibility
+- Lock-config-per-thread snapshot + drift warning is live (the full
+  historical replay table is still deferred — see `DEFERRED.md`)
+
+**Next phase (v1.5 — see `DEFERRED.md` for plans + triggers):**
+- Typed inter-stage data channel (stage B reads stage A's real output,
+  not the router-inlined expected shape)
+- Live token-by-token streaming inside running subagent cards
+- Semantic-search-then-delegate routing (`find_agent` + `transfer_to_agent`)
+- `@agent-name` direct addressing as an escape hatch
+- User-configurable sub-sub-agents (today: fixed `research-agent`,
+  `summarizer`)
+- Inline "Test" panel on the agent-config form
+- Strict lock-config-per-thread: `agent_config_versions` history table
+  + historical replay (snapshot+warn already shipped)
+- HITL via LangChain v1 `HumanInTheLoopMiddleware` (today: custom
+  per-tool interrupt wrapper)
+
+**Deferred to v2 / future:** per-step subagent drill-down for time
+travel, real persistence/memory layer (LangGraph `Store`), NextAuth +
+subscriptions, pluggable secret backend, cloud deploy.
 
 ---
 
@@ -196,12 +233,19 @@ Default supervisor: `claude-haiku-4-5-20251001`. Override per-user from the
 browser ──useStream──▶ LangGraph Server ──▶ Postgres (threads + checkpoints)
                        │                 ──▶ Redis    (run-stream pub/sub)
                        │
-                       ├── supervisor (create_agent, plain router)
-                       │     └─ tools = transfer_to_<name>(task) per subagent
+                       ├── supervisor graph (6 nodes)
+                       │     router_node ─ chitchat_node
+                       │                 └ stage_runner ─Send─▶ run_subagent (×N parallel)
+                       │                                          │
+                       │                                          └ collect_stage ─▶ next stage
+                       │                                                            └ emit_final
+                       │     router emits PlanLLM { stages: list[list[TaskSpec]] }
+                       │     each run_subagent runs under checkpoint_ns=sub:<name>:<call_id>
                        │
                        ├── subagents (create_deep_agent, one per agent_config)
-                       │     └─ tools = builtins + MCP + discoverable skills
-                       │     └─ subagents = fixed: research-agent, summarizer
+                       │     └─ tools = builtins + MCP + always/discoverable skills
+                       │     └─ sub-sub-agents = fixed: research-agent, summarizer
+                       │     └─ HITL: custom interrupt() wrapper per tool
                        │
                        └── /agents /skills /mcps /threads /settings (Starlette)
 ```
@@ -281,9 +325,9 @@ header matches `HARNESS_OWNER_ID` (default `me`). The frontend sends it
 automatically; if you're poking with `curl`, set it.
 
 **Supervisor refuses to call my agent.** Check `subagent_enabled = TRUE` and
-the agent's `description` is informative — the supervisor routes off the
-description in the `transfer_to_<name>` tool. Improve the description, or
-override the routing prompt in `/settings`.
+the agent's `description` is informative — the router LLM picks stages off
+the agent name + description list it's given in its prompt. Improve the
+description, or override the routing prompt in `/settings`.
 
 **HITL card never appears.** `require_tool_approval` must be true on the
 agent (not the supervisor). Toggle it from the agent edit page.

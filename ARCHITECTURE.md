@@ -1,8 +1,8 @@
-# Personal Agent Harness — Architecture v1.0
+# Personal Agent Harness — Architecture
 
-**Status:** Locked. Ready for implementation.
+**Status:** v1.0 design locked; **shipped through v1.2** (Router-Plan-Dispatch supervisor + Activity Timeline) on branch `build-v0.3`. Subsequent design changes are tracked in the **Design changelog** at the bottom of this file.
 **Audience:** future you, future Claude, any engineer joining the project.
-**Companion docs:** `CLAUDE.md` (terse facts + conventions), `DEFERRED.md` (postponed scope).
+**Companion docs:** `CLAUDE.md` (terse facts + conventions), `DEFERRED.md` (postponed scope), `README.md` (current status + next-phase summary).
 
 ---
 

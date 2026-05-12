@@ -10,6 +10,19 @@ This file tracks scope intentionally postponed from v1.0. Each item has:
 
 ---
 
+## Current shipped baseline
+
+We are past v1.0. Treat the items below as deferred *from this baseline*, not from the original scaffold:
+
+- **v1.0** — initial scaffold (supervisor + deepagent subagents + HITL + PostgresSaver + control plane + chat UI).
+- **v1.1 (shipped)** — Router-Plan-Dispatch supervisor: structured `PlanLLM { stages: list[list[TaskSpec]] }`, parallel fan-out via `Send` edges, direct `invoke_subagent` dispatch with isolated `checkpoint_ns=sub:<name>:<call_id>`. Entries below that reference "v1.1 supports sequential multi-stage delegation" mean *this is already shipped*.
+- **v1.2 (shipped)** — Activity Timeline: `activity_log` channel + persisted subagent transcripts (capped 120 msgs / 4 KB each) + frontend `ActivityTimeline.tsx` / `SubagentCard.tsx`. Entries below referencing "v1.2 ships persisted subagent transcripts" mean *this is already shipped*.
+- **Lock-config-per-thread (partially shipped)** — version snapshot + drift warning is live; full historical replay is still in this file (see v1.5 section below).
+
+Anything below that does *not* contradict the above is still deferred.
+
+---
+
 ## v1.5 — Routing & Discovery
 
 ### Typed inter-stage data channel

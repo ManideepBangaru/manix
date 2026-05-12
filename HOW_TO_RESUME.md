@@ -1,148 +1,87 @@
-# How to Resume This Project in Claude Code
+# How to Resume Working on Manix
 
-This is your runbook for moving from "design done in claude.ai" to "implementation in Claude Code" without losing context.
+This is the runbook for coming back to this project after time away. It is **not** the original "I just finished design, how do I start implementing" handoff — that handoff is done. The codebase is real and the design has moved on from v1.0.
 
----
-
-## What you have
-
-Four files in this handoff packet:
-
-| File | Purpose | Who reads it |
-|---|---|---|
-| `CLAUDE.md` | Terse project memory — preferences, conventions, locked decisions | **Claude Code auto-loads this from project root.** Also you. |
-| `ARCHITECTURE.md` | Full v1.0 design with diagrams, rationale, state schemas, data model, wiring patterns | Claude (when implementing). You (when refreshing memory). |
-| `DEFERRED.md` | Every postponed item with reasoning, triggers, and partial plans | Claude (so it doesn't accidentally implement these). You (when feature requests come up). |
-| `HOW_TO_RESUME.md` | This file | You. |
-
-Together these capture **everything** decided in the design conversation. There is no implicit context held only in the chat — it's all written down.
-
----
-
-## Step-by-step: starting Claude Code
-
-### 1. Create the project directory
-
-```bash
-mkdir -p ~/projects/agent-harness
-cd ~/projects/agent-harness
-git init
-```
-
-### 2. Drop the four handoff files into the root
-
-```
-~/projects/agent-harness/
-├─ CLAUDE.md
-├─ ARCHITECTURE.md
-├─ DEFERRED.md
-└─ HOW_TO_RESUME.md
-```
-
-### 3. (Recommended) Initial commit so the docs are versioned
-
-```bash
-git add CLAUDE.md ARCHITECTURE.md DEFERRED.md HOW_TO_RESUME.md
-git commit -m "docs: v1.0 design handoff from claude.ai design session"
-```
-
-### 4. Open Claude Code in this directory
-
-```bash
-cd ~/projects/agent-harness
-claude
-```
-
-Claude Code will automatically load `CLAUDE.md` as project memory — you'll see it acknowledged in the first response. `ARCHITECTURE.md` and `DEFERRED.md` are sitting there ready to be read but won't auto-load.
-
-### 5. Paste this kickoff prompt
-
-Copy the block below verbatim into Claude Code's first message:
-
-```
-We're resuming a project whose v1.0 design is locked. CLAUDE.md should already be loaded as project memory.
-
-Before writing any code:
-1. Read ARCHITECTURE.md in full (it has the topology, data model, wiring patterns, time travel + HITL approach, frontend structure — all the why behind the what in CLAUDE.md).
-2. Read DEFERRED.md so you know what NOT to implement.
-3. Confirm back to me: (a) the locked supervisor model and the lock-config-per-thread rule (so I know you read the right docs), (b) any ambiguity you found that you'd like clarified before implementation, (c) the order you'll generate files in (matching ARCHITECTURE.md's "Implementation plan" section).
-
-Once I confirm, generate the full project tree as real, runnable files. Use uv for Python deps, pnpm for frontend. Default supervisor model: claude-haiku-4-5-20251001. Stack: LangGraph + deepagents + PostgresSaver + NextJS App Router + agent-chat-ui + Docker Compose.
-
-If during implementation you find a reason to deviate from the locked design, stop and surface it as a tweak/refactor/rebuild classification per the production-architect skill conventions in CLAUDE.md. Do not silently change locked decisions.
-
-Begin by reading the architecture documents.
-```
-
-### 6. Verify Claude Code understood the handoff
-
-A correctly-resumed Claude Code response will:
-
-- ✅ Acknowledge the v1.0 lock status
-- ✅ Quote back the supervisor model: `claude-haiku-4-5-20251001`
-- ✅ Quote back the lock-config-per-thread rule (snapshot `agent_config_version` at first message)
-- ✅ List the implementation order (matching ARCHITECTURE.md's "Implementation plan")
-- ✅ NOT propose implementing anything from `DEFERRED.md`
-- ✅ Ask you to confirm before generating files
-
-If any of those are missing or wrong, **stop and re-prompt** rather than letting it run. Most likely fix: tell it to "re-read ARCHITECTURE.md and DEFERRED.md, you missed [X]."
-
-### 7. Greenlight implementation
-
-Once Claude Code reads back the design correctly, reply with:
-
-```
-Confirmed. Proceed with implementation in the order you listed. Generate files completely — no stubs, no TODOs except where the design explicitly requires owner action (env var population). After each major component (backend core, control plane, frontend chat surface, frontend admin, infra), pause for me to review before moving on.
-```
-
-The "pause after each major component" pattern keeps the change reviewable. A 35-file dump is hard to audit; four ~10-file batches with an OK from you between each is much safer.
-
----
-
-## What context does *not* get carried over
-
-Be aware: Claude Code does **not** see:
-- Our chat history on claude.ai
-- The earlier v0.1 → v0.2 → v1.0 evolution of the design
-- The discarded alternatives (single configurable graph, separate FastAPI, etc.)
-
-That's fine — the locked design is what matters, and ARCHITECTURE.md captures the rationale. If Claude Code asks "why this and not that?" the answer is in the **Component selection** table or **Risks & known limitations** section. You usually won't need to re-explain.
-
-If Claude Code proposes something that contradicts a locked decision, point it back at the relevant ARCHITECTURE.md section (or CLAUDE.md "What NOT to do") rather than re-arguing from scratch.
-
----
-
-## After implementation: keeping the design current
-
-CLAUDE.md and ARCHITECTURE.md are living documents. As you accept changes post-v1.0:
-
-- **Tweak** (≤2 components, no schema change): apply, append a one-line entry to a `## Design changelog` section at the bottom of `ARCHITECTURE.md`.
-- **Refactor** (3–5 components, additive schema change): pause, plan, get your nod, update affected sections of `ARCHITECTURE.md` (and `CLAUDE.md` if the changed thing is a locked decision).
-- **Rebuild** (architectural style flip, non-additive schema change): explicit "this is a rebuild" call, restart from Phase a, archive the old design.
-
-Claude Code (loaded via `CLAUDE.md`) is told to follow this discipline — but it's worth knowing yourself.
-
----
-
-## If something feels off
-
-If at any point during implementation Claude Code feels like it's drifting from the design (silently swapping libraries, ignoring `uv` for `pip`, generating partial files, etc.):
-
-1. Stop it
-2. Quote the relevant section of `CLAUDE.md` or `ARCHITECTURE.md`
-3. Ask it to redo the step in compliance
-
-The design has been locked deliberately. Drift is not a feature.
+For the **previous** version of this doc (the pre-implementation handoff that walked you through dropping `CLAUDE.md` / `ARCHITECTURE.md` / `DEFERRED.md` into a fresh repo and bootstrapping Claude Code from scratch), see git history: `git log --diff-filter=D -- HOW_TO_RESUME.md` and the commit that introduced it.
 
 ---
 
 ## TL;DR
 
-1. Create folder, drop the 4 files, init git
-2. Open Claude Code in folder
-3. Paste the kickoff prompt
-4. Verify Claude Code's read-back is accurate
-5. Greenlight implementation in batches
-6. Keep ARCHITECTURE.md updated as the source of truth
+1. **Read the headers, not the whole books.** `README.md` "Current status / next phase" is the snapshot. `ARCHITECTURE.md`'s **Design changelog** at the bottom is the diff log. `DEFERRED.md` is the to-do.
+2. **Spin it up.** `cp .env.example .env`, fill `LANGSMITH_API_KEY` + `ANTHROPIC_API_KEY`, then `docker compose up --build`. Frontend on :3000, backend on :2024.
+3. **Pick a next-phase item** from `README.md` → "Next phase (v1.5)" or `DEFERRED.md`. Each deferred item has a `Plan` section with concrete starting steps and schema hooks.
+4. **Follow the architectural workflow** — see `CLAUDE.md` "Architectural workflow expectations". Classify the change as **tweak / refactor / rebuild** before implementing, and append to `ARCHITECTURE.md`'s Design changelog when done.
 
-You're not losing context — it's all in the docs.
+---
+
+## What's actually built (as of `build-v0.3`)
+
+| Layer | State |
+|---|---|
+| Backend orchestration | Router-Plan-Dispatch supervisor (6-node LangGraph: `router → chitchat \| (stage_runner → run_subagent ×N → collect_stage)* → emit_final`). Parallel fan-out via `Send` edges. |
+| Subagent runtime | `create_deep_agent` per agent config. Direct dispatch via `invoke_subagent` (no `transfer_to_*` tool indirection). Each run isolated under `checkpoint_ns=sub:<name>:<call_id>`. |
+| Activity log | `activity_log` channel on `SupervisorState`. Events: `router_decided`, `stage_started`, `subagent_started/finished` (transcript capped 120 msgs / 4 KB each), `final_emitted`, `chitchat_replied`. |
+| Frontend chat | `ActivityTimeline.tsx` + `SubagentCard.tsx` render the timeline under each assistant turn. Live in-progress shimmer, expandable transcripts with tool calls visible. |
+| HITL | Custom per-tool wrapper in `subagent_factory.py` (`interrupt({type:"tool_approval", …})`). Frontend `HitlApprovalCard.tsx` reads the payload directly. Approve / reject / edit-args. |
+| Time travel | `useStream({ fetchStateHistory: {limit: 200} })`. Edit-a-user-message forks from `firstSeenState.parent_checkpoint`. Supervisor-message-boundary granularity only. |
+| Lock-config-per-thread | Partially shipped: thread snapshots `agent_config_version` at first dispatch and logs a drift warning. Historical replay table (full strict enforcement) is still in `DEFERRED.md`. |
+| Control plane | Starlette routes mounted via `langgraph.json#http`: `/agents`, `/skills`, `/mcps`, `/threads`, `/settings`, `/providers`. |
+| Persistence | `AsyncPostgresSaver` shared by supervisor + every subagent. Migrations under `backend/migrations/`. |
+| Observability | LangSmith wired from day one (`LANGSMITH_TRACING=true`), structlog JSON logs. |
+| Deploy | Docker Compose (Postgres 16 + Redis 7 + LangGraph production runtime image + frontend). |
+
+---
+
+## What's next (the v1.5 backlog)
+
+Pulled from `DEFERRED.md` — full reasoning, triggers, plans, and schema hooks live there.
+
+| Item | Why it's next | Starting point |
+|---|---|---|
+| Typed inter-stage data channel | Stage B currently gets the *expected* output shape, not stage A's real reply. Brittle past 2 stages. | Add `stage_outputs: dict[int, list[SubResult]]` slot on `SupervisorState`; `stage_runner` renders A's content into B's task before dispatch. |
+| Live token streaming in running cards | Today the transcript only appears post-finish. >10s subagent runs feel opaque. | `streamMode: ["values", "messages-tuple"]` + `subgraphs: true`; filter by `metadata.checkpoint_ns === "sub:<agent>:<call_id>"` in `ActivityTimeline`. |
+| Semantic-search routing | Naive list-all registry breaks once subagent count > ~10. | `find_agent(query) → top-3` + `transfer_to_agent(id, task)` tools on the supervisor; `pgvector` + `agent_configs.embedding`. |
+| `@agent-name` direct addressing | Escape hatch when the router routes wrong. | Frontend parses `@name`; passes `force_agent` in run config; router bypasses LLM if set. |
+| User-configurable sub-sub-agents | Today only fixed `research-agent` + `summarizer`. | `sub_subagents` table; agent-config form gains a tab; pass through to `create_deep_agent(subagents=[...])`. |
+| Inline "Test" panel on agent form | Save-switch-test-switch-back loop is annoying. | `POST /agents/test` builds a transient deepagent and runs one user message, no persistence. |
+| Strict lock-config-per-thread | Snapshot + warn is shipped; replay is not. | `agent_config_versions` history table; refactor `_load_agent_full(agent_id)` → `(agent_id, version)`. |
+| HITL via `HumanInTheLoopMiddleware` | LangChain v1 ships this natively now. | Swap custom wrapper for `middleware=[HumanInTheLoopMiddleware(interrupt_on=…)]`; map `HITLRequest` → existing frontend payload (or update `HitlApprovalCard.tsx`). |
+
+Beyond v1.5 (v2 / future): per-step subagent drill-down for time travel, real persistence/memory layer (LangGraph `Store`), NextAuth + subscriptions, pluggable secret backend, cloud deploy. See `DEFERRED.md`.
+
+---
+
+## Where to look in the code
+
+```
+backend/src/harness/
+  supervisor.py            # the 6-node graph — router_node, stage_runner_node, run_subagent_node, emit_final_node, etc.
+  router_prompt.py         # the PlanLLM-shaped routing prompt
+  subagent_dispatch.py     # invoke_subagent() — checkpoint_ns isolation, transcript capture, version snapshot
+  subagent_factory.py      # build_subagent() — create_deep_agent + per-tool HITL wrapper
+  skill_loader.py          # SKILL.md folder reader + always/discoverable load modes
+  control_plane/           # Starlette routes for /agents /skills /mcps /threads /settings
+  bootstrap.py             # lifespan: migrations, PostgresSaver.setup, app wiring
+  tools/                   # builtin catalog + fixed sub-sub-agents (research-agent, summarizer)
+
+frontend/components/chat/
+  Chat.tsx                 # useStream wiring, branching, edit-to-fork
+  ActivityTimeline.tsx     # groups activity_log events by AIMessage id (per-turn timeline)
+  SubagentCard.tsx         # one card per dispatched subagent; in-progress shimmer; expandable transcript
+  HitlApprovalCard.tsx     # approve / reject / edit-args UI for tool_approval interrupts
+  MessageBubble.tsx
+  Composer.tsx
+```
+
+---
+
+## If you change the design
+
+Follow the workflow in `CLAUDE.md` → "Architectural workflow expectations":
+
+- **Tweak** (≤2 components, no schema change): apply, append a one-line entry to the **Design changelog** at the bottom of `ARCHITECTURE.md`.
+- **Refactor** (3–5 components, additive schema change): pause, plan with What/Why/How + Mermaid, get sign-off, update affected sections of `ARCHITECTURE.md` and the changelog.
+- **Rebuild** (architectural style flip or non-additive schema change): explicit "this is a rebuild" call, restart from design phase, archive the old version.
+
+When implementing a deferred item, also update `DEFERRED.md` (remove the item or mark it "in progress / shipped in vX.Y").
