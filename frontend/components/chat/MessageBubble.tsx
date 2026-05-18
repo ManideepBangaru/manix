@@ -9,9 +9,6 @@ export interface DisplayMessage {
   id?: string;
   role: "user" | "assistant" | "system" | "tool";
   content: string;
-  toolName?: string;
-  toolArgs?: unknown;
-  toolCallId?: string;
 }
 
 export interface SiblingNav {
@@ -29,12 +26,7 @@ interface Props {
 }
 
 export function MessageBubble({ msg, onEdit, siblings, disableEdit }: Props) {
-  if (msg.role === "tool") {
-    return <ToolResultRow content={msg.content} toolName={msg.toolName} />;
-  }
-  if (msg.toolName && msg.role === "assistant") {
-    return <ToolCallRow toolName={msg.toolName} args={msg.toolArgs} />;
-  }
+  if (msg.role === "tool" || msg.role === "system") return null;
   const isUser = msg.role === "user";
   if (isUser) {
     return (
@@ -190,66 +182,6 @@ function AssistantBubble({ content }: { content: string }) {
         </div>
       </div>
     </article>
-  );
-}
-
-// ── tool rows ───────────────────────────────────────────────────────────────
-
-function ToolCallRow({ toolName, args }: { toolName: string; args: unknown }) {
-  const [open, setOpen] = useState(false);
-  return (
-    <div style={{ padding: "4px 0", maxWidth: 880, margin: "0 auto", width: "100%" }}>
-      <button onClick={() => setOpen(!open)} style={S.toolRow}>
-        <span style={{ display: "inline-flex", alignItems: "center", gap: 8, minWidth: 0 }}>
-          <Icons.Dot size={7} color="var(--warn)" />
-          <Icons.Tool size={13} style={{ color: "var(--fg-subtle)" }} />
-          <span className="mono" style={{ fontSize: 12.5, color: "var(--fg)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{toolName}</span>
-          <span style={{ color: "var(--fg-subtle)", fontSize: 12 }}>· calling</span>
-        </span>
-        <span style={{ display: "inline-flex", alignItems: "center", gap: 10 }}>
-          <span style={{ transform: open ? "rotate(90deg)" : "none", transition: "transform .15s", color: "var(--fg-subtle)" }}>
-            <Icons.Chevron size={13} />
-          </span>
-        </span>
-      </button>
-      {open ? (
-        <div style={S.toolBody} className="fade-in">
-          <div style={S.toolSection}>
-            <div style={S.toolSectionLabel}>arguments</div>
-            <pre style={S.toolPre}>{JSON.stringify(args ?? {}, null, 2)}</pre>
-          </div>
-        </div>
-      ) : null}
-    </div>
-  );
-}
-
-function ToolResultRow({ content, toolName }: { content: string; toolName?: string }) {
-  const [open, setOpen] = useState(false);
-  return (
-    <div style={{ padding: "4px 0", maxWidth: 880, margin: "0 auto", width: "100%" }}>
-      <button onClick={() => setOpen(!open)} style={S.toolRow}>
-        <span style={{ display: "inline-flex", alignItems: "center", gap: 8, minWidth: 0 }}>
-          <Icons.Dot size={7} color="var(--ok)" />
-          <Icons.Tool size={13} style={{ color: "var(--fg-subtle)" }} />
-          <span className="mono" style={{ fontSize: 12.5, color: "var(--fg)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{toolName ?? "(unnamed)"}</span>
-          <span style={{ color: "var(--fg-subtle)", fontSize: 12 }}>· result</span>
-        </span>
-        <span style={{ display: "inline-flex", alignItems: "center", gap: 10 }}>
-          <span style={{ transform: open ? "rotate(90deg)" : "none", transition: "transform .15s", color: "var(--fg-subtle)" }}>
-            <Icons.Chevron size={13} />
-          </span>
-        </span>
-      </button>
-      {open ? (
-        <div style={S.toolBody} className="fade-in">
-          <div style={S.toolSection}>
-            <div style={S.toolSectionLabel}>result</div>
-            <pre style={S.toolPre}>{content}</pre>
-          </div>
-        </div>
-      ) : null}
-    </div>
   );
 }
 
