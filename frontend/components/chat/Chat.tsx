@@ -9,6 +9,9 @@ import { Icons } from "@/components/icons";
 import { Composer } from "./Composer";
 import { MessageBubble, type DisplayMessage, type SiblingNav } from "./MessageBubble";
 import { HitlApprovalCard, type ToolApprovalPayload } from "./HitlApprovalCard";
+import { ActivityPanel } from "./ActivityPanel";
+import { useActivityStream } from "./useActivityStream";
+import type { ActivityLogEntry } from "./activityReducer";
 
 interface Props {
   threadId?: string;
@@ -29,8 +32,14 @@ export function Chat({ threadId, threadTitle }: Props) {
   // Resolved thread title (from thread metadata). Renders into the header with a fade.
   const [resolvedTitle, setResolvedTitle] = useState<string | null>(threadTitle ?? null);
 
+  // Activity stream — owns its own custom-event accumulator. The hook
+  // returns a stable `pushCustomEvent` callback we forward via a ref so the
+  // `useStream` constructor only needs to capture a stable shim.
+  const pushCustomEventRef = useRef<(data: unknown) => void>(() => {});
+
   const stream = useStream<{
     messages: { type: string; content: string }[];
+    activity_log?: ActivityLogEntry[];
   }>({
     apiUrl: env.apiUrl,
     assistantId: env.assistantId,
@@ -46,7 +55,18 @@ export function Chat({ threadId, threadTitle }: Props) {
       setActiveThreadId(id);
       maybeTitle(id);
     },
+    onCustomEvent: (data) => {
+      pushCustomEventRef.current(data);
+    },
   });
+
+  const activityLog = (stream.values as { activity_log?: ActivityLogEntry[] } | undefined)?.activity_log;
+  const activity = useActivityStream(activityLog, stream.isLoading);
+  // Write the ref inside an effect so we don't mutate during render — keeps
+  // React 19 concurrent rendering / strict-mode double-invoke clean.
+  useEffect(() => {
+    pushCustomEventRef.current = activity.pushCustomEvent;
+  }, [activity.pushCustomEvent]);
 
   function maybeTitle(id: string | undefined) {
     if (!id) return;
@@ -124,6 +144,7 @@ export function Chat({ threadId, threadTitle }: Props) {
       {
         config: { configurable: { owner_id: env.ownerId } },
         metadata: { owner_id: env.ownerId },
+        streamMode: ["values", "messages", "updates", "custom"],
         optimisticValues: (prev) => ({
           ...prev,
           messages: [...(prev.messages ?? []), { type: "human", content: text }],
@@ -138,7 +159,10 @@ export function Chat({ threadId, threadTitle }: Props) {
   }
 
   function resume(decision: unknown) {
-    stream.submit(undefined, { command: { resume: decision } });
+    stream.submit(undefined, {
+      command: { resume: decision },
+      streamMode: ["values", "messages", "updates", "custom"],
+    });
   }
 
   function handleEdit(rawMsg: unknown, newContent: string) {
@@ -157,6 +181,7 @@ export function Chat({ threadId, threadTitle }: Props) {
         checkpoint,
         config: { configurable: { owner_id: env.ownerId } },
         metadata: { owner_id: env.ownerId },
+        streamMode: ["values", "messages", "updates", "custom"],
         optimisticValues: (prev) => {
           const list = (prev?.messages ?? []) as Array<{ id?: string; type: string; content: string }>;
           if (!orig.id) return prev;
@@ -228,10 +253,13 @@ export function Chat({ threadId, threadTitle }: Props) {
 
           {messages.map((m, i) => {
             const isUser = m.role === "user";
+            const isAssistant = m.role === "assistant";
             const raw = m.id ? rawById.get(m.id) : undefined;
             const siblings = isUser && raw ? buildSiblingNav(raw) : undefined;
+            const timeline = isAssistant ? activity.getByMessageId(m.id) : undefined;
             return (
               <div key={m.id ?? i}>
+                {timeline ? <ActivityPanel timeline={timeline} /> : null}
                 <MessageBubble
                   msg={m}
                   onEdit={
@@ -247,7 +275,19 @@ export function Chat({ threadId, threadTitle }: Props) {
           })}
 
           {approval ? <HitlApprovalCard payload={approval} onResume={resume} /> : null}
-          {stream.isLoading && !approval && !showInitialSkeleton ? <AssistantTypingSkeleton /> : null}
+          {/* In-flight activity panel: shown while the supervisor is mid-run
+              and its final AIMessage hasn't landed yet. The post-completion
+              panel renders inline above its assistant bubble in the loop above. */}
+          {stream.isLoading && !approval && activity.inFlight ? (
+            <ActivityPanel timeline={activity.inFlight} forceActive />
+          ) : null}
+          {/* Fallback skeleton for the brief window before router_decided lands. */}
+          {stream.isLoading &&
+          !approval &&
+          !activity.inFlight &&
+          !showInitialSkeleton ? (
+            <AssistantTypingSkeleton />
+          ) : null}
 
           {stream.error ? (
             <div style={S.errorBox}>
