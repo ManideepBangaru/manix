@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useMemo, useState, type CSSProperties } from "react";
+import { useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import { Icons } from "@/components/icons";
 import type { ActivityTimeline, SubagentRow, ToolChip } from "./activityReducer";
 
@@ -187,10 +187,53 @@ function SubagentRowView({ row, live }: { row: SubagentRow; live: boolean }) {
         </div>
       ) : null}
       {row.livePreview ? (
-        <div style={S.preview} aria-label="Live working preview">
-          <pre style={S.previewPre}>{row.livePreview}{isRunning ? <span style={S.caret}>▍</span> : null}</pre>
-        </div>
+        <PreviewBox text={row.livePreview} isRunning={isRunning} />
       ) : null}
+    </div>
+  );
+}
+
+/**
+ * Fixed-height, internally-scrolling text viewer for the subagent's
+ * accumulated thinking. While the subagent is actively running we keep the
+ * scroll pinned to the bottom so new tokens stay visible — unless the user
+ * has manually scrolled up, in which case we respect their position.
+ */
+function PreviewBox({ text, isRunning }: { text: string; isRunning: boolean }) {
+  const ref = useRef<HTMLDivElement | null>(null);
+  const stickyRef = useRef<boolean>(true);
+
+  // Track whether the user has scrolled away from the bottom. If they have,
+  // stop auto-scrolling so we don't fight them.
+  function handleScroll() {
+    const el = ref.current;
+    if (!el) return;
+    const distanceFromBottom = el.scrollHeight - el.clientHeight - el.scrollTop;
+    stickyRef.current = distanceFromBottom < 24;
+  }
+
+  // After each content update, if we're sticky, scroll to bottom.
+  useEffect(() => {
+    if (!isRunning) return;
+    if (!stickyRef.current) return;
+    const el = ref.current;
+    if (!el) return;
+    el.scrollTop = el.scrollHeight;
+  }, [text, isRunning]);
+
+  return (
+    <div
+      ref={ref}
+      onScroll={handleScroll}
+      style={S.preview}
+      aria-label="Model thoughts"
+      role="log"
+      aria-live="polite"
+    >
+      <pre style={S.previewPre}>
+        {text}
+        {isRunning ? <span style={S.caret}>▍</span> : null}
+      </pre>
     </div>
   );
 }
@@ -449,9 +492,12 @@ const S: Record<string, CSSProperties> = {
     background: "var(--bg-sunken)",
     border: "1px solid var(--border-soft)",
     borderRadius: "var(--radius)",
-    maxHeight: 120,
-    overflow: "hidden",
+    height: 200,
+    overflowY: "auto",
+    overflowX: "hidden",
     position: "relative",
+    scrollbarWidth: "thin",
+    scrollbarColor: "var(--border) transparent",
   },
   previewPre: {
     margin: 0,

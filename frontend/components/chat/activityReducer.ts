@@ -128,7 +128,12 @@ export interface SubagentRow {
   startedAt: number; // ms epoch
   finishedAt: number | null;
   durationMs: number | null;
-  livePreview: string; // last ~280 chars of accumulated subagent_chunk deltas
+  /**
+   * Full accumulated thinking text from `subagent_chunk` deltas (run-time)
+   * or `subagent_finished.content` (cold load). Rendered inside a
+   * fixed-height, internally-scrolling box in the panel.
+   */
+  livePreview: string;
   tools: ToolChip[];
   finalContent: string | null;
 }
@@ -147,7 +152,6 @@ export interface ActivityTimeline {
 
 export const IN_FLIGHT = "__in_flight__";
 
-const LIVE_PREVIEW_TAIL = 280;
 const ARGS_PREVIEW_MAX = 80;
 
 // ---------------------------------------------------------------------------
@@ -242,10 +246,10 @@ export function reduceActivity(
           existing.finishedAt = parseTs(entry.ts);
           existing.durationMs = entry.duration_ms;
           existing.finalContent = entry.content;
-          // On cold load, hydrate live preview from persisted transcript so
+          // On cold load, hydrate live preview from persisted content so
           // re-renders match the run-time experience.
           if (!existing.livePreview && entry.content) {
-            existing.livePreview = tail(entry.content, LIVE_PREVIEW_TAIL);
+            existing.livePreview = entry.content;
           }
           // Persisted transcript carries tool calls too — project them in if
           // the live overlay didn't catch them (cold load case).
@@ -292,9 +296,9 @@ export function reduceActivity(
         const row = liveTurn.subagentsByCallId.get(ev.call_id)!;
         // Only refresh live preview while the row is still running. Once the
         // subagent_finished entry has set finalContent, we prefer the
-        // canonical content's tail.
+        // canonical content.
         if (row.status === "running") {
-          row.livePreview = tail(next, LIVE_PREVIEW_TAIL);
+          row.livePreview = next;
         }
       } else if (ev.kind === "subagent_tool_call") {
         const row = liveTurn.subagentsByCallId.get(ev.call_id);
@@ -345,11 +349,6 @@ function parseTs(ts: string): number {
   // Backend emits ISO 8601 with timezone (UTC). Date.parse handles it.
   const n = Date.parse(ts);
   return Number.isFinite(n) ? n : Date.now();
-}
-
-function tail(s: string, n: number): string {
-  if (s.length <= n) return s;
-  return "…" + s.slice(s.length - n + 1);
 }
 
 function previewArgs(args: unknown): string {
