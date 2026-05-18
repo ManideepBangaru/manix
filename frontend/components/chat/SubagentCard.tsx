@@ -1,7 +1,20 @@
 "use client";
 
-import { useState, type CSSProperties } from "react";
+import { useEffect, useRef, useState, type CSSProperties } from "react";
 import { Icons } from "@/components/icons";
+
+export interface LiveToolCall {
+  id?: string;
+  name: string;
+  args?: unknown;
+}
+
+export interface LiveSubagentState {
+  callId: string;
+  agentName: string;
+  thoughts: string;
+  toolCalls: LiveToolCall[];
+}
 
 export interface TranscriptMessage {
   role: string;
@@ -29,11 +42,23 @@ export interface SubagentRun {
 interface Props {
   run: SubagentRun;
   defaultOpen?: boolean;
+  /** Live streaming state — present while subagent is mid-flight. */
+  live?: LiveSubagentState;
 }
 
-export function SubagentCard({ run, defaultOpen }: Props) {
+export function SubagentCard({ run, defaultOpen, live }: Props) {
   const [open, setOpen] = useState<boolean>(!!defaultOpen);
   const isRunning = run.status === "running";
+  const hasLive = !!live && (live.thoughts.length > 0 || live.toolCalls.length > 0);
+
+  // Auto-scroll the live thoughts to the bottom as new tokens stream in so
+  // the user always sees the latest reasoning. Disabled once the run completes.
+  const liveScrollRef = useRef<HTMLDivElement | null>(null);
+  useEffect(() => {
+    if (!isRunning || !liveScrollRef.current) return;
+    const el = liveScrollRef.current;
+    el.scrollTop = el.scrollHeight;
+  }, [isRunning, live?.thoughts, live?.toolCalls.length]);
 
   return (
     <div style={S.card}>
@@ -66,12 +91,34 @@ export function SubagentCard({ run, defaultOpen }: Props) {
 
           {isRunning ? (
             <div style={S.section}>
-              <div style={S.sectionLabel}>working…</div>
-              <div style={S.shimmerRows}>
-                <div className="shimmer" style={{ height: 8, width: "60%", marginBottom: 6 }} />
-                <div className="shimmer" style={{ height: 8, width: "45%", marginBottom: 6 }} />
-                <div className="shimmer" style={{ height: 8, width: "35%" }} />
-              </div>
+              <div style={S.sectionLabel}>{hasLive ? "thinking" : "working…"}</div>
+              {hasLive ? (
+                <div ref={liveScrollRef} style={S.liveBox}>
+                  {live!.toolCalls.map((tc, i) => (
+                    <div key={tc.id ?? `${tc.name}-${i}`} style={S.liveToolCall}>
+                      <Icons.Tool size={11} style={{ color: "var(--warn)" }} />
+                      <span className="mono" style={{ fontSize: 11.5, color: "var(--fg)" }}>
+                        {tc.name}
+                      </span>
+                      <span style={{ color: "var(--fg-subtle)", fontSize: 11 }}>
+                        tool call
+                      </span>
+                    </div>
+                  ))}
+                  {live!.thoughts ? (
+                    <div style={S.liveThoughts}>
+                      {live!.thoughts}
+                      <span style={S.caret} aria-hidden />
+                    </div>
+                  ) : null}
+                </div>
+              ) : (
+                <div style={S.shimmerRows}>
+                  <div className="shimmer" style={{ height: 8, width: "60%", marginBottom: 6 }} />
+                  <div className="shimmer" style={{ height: 8, width: "45%", marginBottom: 6 }} />
+                  <div className="shimmer" style={{ height: 8, width: "35%" }} />
+                </div>
+              )}
             </div>
           ) : null}
 
@@ -217,6 +264,41 @@ const S: Record<string, CSSProperties> = {
     wordBreak: "break-word",
   },
   shimmerRows: { padding: "4px 0" },
+  liveBox: {
+    display: "flex",
+    flexDirection: "column",
+    gap: 6,
+    maxHeight: 220,
+    overflowY: "auto",
+    padding: "6px 10px",
+    background: "var(--bg-elev)",
+    border: "1px solid var(--border-soft)",
+    borderRadius: "var(--radius)",
+  },
+  liveToolCall: {
+    display: "inline-flex",
+    alignItems: "center",
+    gap: 6,
+    fontSize: 11.5,
+    color: "var(--fg-muted)",
+  },
+  liveThoughts: {
+    fontSize: 12.5,
+    color: "var(--fg)",
+    whiteSpace: "pre-wrap",
+    wordBreak: "break-word",
+    lineHeight: 1.55,
+  },
+  caret: {
+    display: "inline-block",
+    width: 6,
+    height: 12,
+    marginLeft: 2,
+    verticalAlign: "text-bottom",
+    background: "var(--accent)",
+    opacity: 0.7,
+    animation: "pulse 1.1s ease-in-out infinite",
+  },
   transcript: { display: "flex", flexDirection: "column", gap: 8 },
   trAi: {
     padding: "8px 10px",

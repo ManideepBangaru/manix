@@ -1,8 +1,11 @@
 "use client";
 
-import { useState, type CSSProperties } from "react";
+import { useEffect, useRef, useState, type CSSProperties } from "react";
 import { Icons } from "@/components/icons";
-import { SubagentCard, type SubagentRun } from "./SubagentCard";
+import { SubagentCard, type SubagentRun, type LiveSubagentState } from "./SubagentCard";
+
+export type { LiveSubagentState };
+export type LiveByCallId = Map<string, LiveSubagentState>;
 
 // ─── Activity event shapes (match backend models.py) ────────────────────────
 
@@ -169,25 +172,35 @@ interface Props {
   turn: TurnActivity;
   /** When true, opens with the router decision visible and any running cards expanded. */
   defaultOpen?: boolean;
+  /** Live per-call streaming state keyed by call_id (token deltas + tool calls). */
+  liveByCallId?: LiveByCallId;
 }
 
-export function ActivityTimeline({ turn, defaultOpen }: Props) {
+export function ActivityTimeline({ turn, defaultOpen, liveByCallId }: Props) {
   const [open, setOpen] = useState<boolean>(!!defaultOpen);
+  const userTouchedRef = useRef(false);
+  // Follow defaultOpen until the user manually toggles. Lets the parent open
+  // the timeline while the model is "thinking" and collapse it once the
+  // final answer starts streaming, without fighting user intent.
+  useEffect(() => {
+    if (!userTouchedRef.current) setOpen(!!defaultOpen);
+  }, [defaultOpen]);
   const router = turn.routerDecided;
-  if (!router && turn.runs.length === 0) return null;
+  const isEmpty = !router && turn.runs.length === 0;
 
   const mode = turn.mode ?? router?.mode ?? "chitchat";
   const taskCount = router?.stages.reduce((acc, s) => acc + s.length, 0) ?? turn.runs.length;
   const stageCount = router?.stages.length ?? 0;
 
-  const summary =
-    mode === "chitchat"
+  const summary = isEmpty
+    ? "Thinking…"
+    : mode === "chitchat"
       ? "Answered directly"
       : `Delegated · ${stageCount} stage${stageCount === 1 ? "" : "s"} · ${taskCount} agent${taskCount === 1 ? "" : "s"}`;
 
   return (
     <div style={S.wrapper}>
-      <button onClick={() => setOpen((v) => !v)} style={S.header} aria-expanded={open}>
+      <button onClick={() => { userTouchedRef.current = true; setOpen((v) => !v); }} style={S.header} aria-expanded={open}>
         <span style={{ display: "inline-flex", alignItems: "center", gap: 8, minWidth: 0 }}>
           <Icons.Sparkle size={12} style={{ color: "var(--accent)" }} />
           <span style={{ fontSize: 12, fontWeight: 500, color: "var(--fg-muted)" }}>
@@ -230,14 +243,23 @@ export function ActivityTimeline({ turn, defaultOpen }: Props) {
                     </div>
                   ) : null}
                   {stageRuns.map((run) => (
-                    <SubagentCard key={run.callId} run={run} defaultOpen={run.status === "running"} />
+                    <SubagentCard
+                      key={run.callId}
+                      run={run}
+                      defaultOpen={run.status === "running"}
+                      live={liveByCallId?.get(run.callId)}
+                    />
                   ))}
                 </div>
               ))}
             </div>
           ) : null}
 
-          {mode === "chitchat" && turn.runs.length === 0 ? (
+          {isEmpty ? (
+            <div style={{ fontSize: 12, color: "var(--fg-subtle)", padding: "2px 4px" }}>
+              Working out how to handle this…
+            </div>
+          ) : mode === "chitchat" && turn.runs.length === 0 ? (
             <div style={{ fontSize: 12, color: "var(--fg-subtle)", padding: "2px 4px" }}>
               No specialist needed for this turn.
             </div>

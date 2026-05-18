@@ -35,6 +35,11 @@ from langsmith import tracing_context
 from harness.logging_setup import get_logger
 from harness.subagent_factory import SubagentBuild
 
+try:  # writer is only available inside a LangGraph node context
+    from langgraph.config import get_stream_writer as _get_stream_writer
+except Exception:  # pragma: no cover - defensive for older langgraph
+    _get_stream_writer = None  # type: ignore[assignment]
+
 # Per-subagent-call transcript caps. We only need enough for users to see
 # *how* the subagent answered; the full record lives in LangSmith.
 _TRANSCRIPT_MAX_MESSAGES = 120
@@ -189,11 +194,36 @@ async def invoke_subagent(
         metadata["thread_id"] = str(thread_id)
         tags.append(f"thread:{thread_id}")
 
+    # Stream-drive the subagent so we can emit live "thinking" deltas via the
+    # parent's StreamWriter. The final state is taken from the last "values"
+    # payload — behaviourally equivalent to ainvoke for downstream consumers.
+    writer = None
+    if _get_stream_writer is not None:
+        try:
+            writer = _get_stream_writer()
+        except Exception:  # pragma: no cover - not inside a node context
+            writer = None
+
+    seen_tool_call_ids: set[str] = set()
+    final_state: dict[str, Any] = {}
+
     with tracing_context(project_name=project, tags=tags, metadata=metadata):
-        result: dict[str, Any] = await build.graph.ainvoke(
+        astream_iter: Any = build.graph.astream(
             {"messages": [HumanMessage(content=task)]},
             config=child_cfg,
+            stream_mode=["messages", "values"],
         )
+        async for event in astream_iter:
+            mode: Any
+            payload: Any
+            mode, payload = event
+            if mode == "messages":
+                _emit_message_chunk(writer, payload, build, call_id, seen_tool_call_ids)
+            elif mode == "values" and isinstance(payload, dict):
+                # Last "values" payload wins — that's the terminal state.
+                final_state = payload
+
+    result: dict[str, Any] = final_state or {}
 
     msgs: list[BaseMessage] = result.get("messages", []) or []
     if not msgs:
@@ -214,6 +244,95 @@ async def invoke_subagent(
         "transcript": transcript,
         "transcript_truncated": truncated,
     }
+
+
+# ---------------------------------------------------------------------------
+# Live-stream emission
+# ---------------------------------------------------------------------------
+
+
+def _chunk_text(content: Any) -> str:
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts: list[str] = []
+        for p_any in content:  # type: ignore[reportUnknownVariableType]
+            p: Any = p_any
+            if isinstance(p, str):
+                parts.append(p)
+            elif isinstance(p, dict):
+                t: Any = p.get("text")
+                if isinstance(t, str):
+                    parts.append(t)
+        return "".join(parts)
+    return ""
+
+
+def _emit_message_chunk(
+    writer: Any,
+    payload: Any,
+    build: SubagentBuild,
+    call_id: str,
+    seen_tool_call_ids: set[str],
+) -> None:
+    """Translate a (chunk, metadata) tuple from astream into custom events.
+
+    Only emits while a writer is available (i.e. we're inside a parent node
+    whose stream the user is listening to). When invoked outside that context
+    we still iterate the stream — we just don't broadcast deltas.
+    """
+    if writer is None or not isinstance(payload, tuple) or len(payload) < 1:
+        return
+    chunk: Any = payload[0]
+    md_raw: Any = payload[1] if len(payload) > 1 else None
+    metadata: dict[str, Any] = md_raw if isinstance(md_raw, dict) else {}
+
+    delta: str = _chunk_text(getattr(chunk, "content", ""))
+    if delta:
+        try:
+            writer(
+                {
+                    "kind": "subagent_chunk",
+                    "call_id": call_id,
+                    "agent_name": build.name,
+                    "agent_id": build.id,
+                    "delta": delta,
+                    "node": metadata.get("langgraph_node"),
+                }
+            )
+        except Exception:  # pragma: no cover - writer must never break the run
+            pass
+
+    raw_calls: Any = getattr(chunk, "tool_calls", None) or []
+    if not isinstance(raw_calls, list):
+        return
+    for tc_any in raw_calls:
+        if not isinstance(tc_any, dict):
+            continue
+        tc: dict[str, Any] = tc_any
+        name = tc.get("name")
+        if not name or not isinstance(name, str):
+            continue
+        tc_id_raw = tc.get("id")
+        tc_id: str | None = tc_id_raw if isinstance(tc_id_raw, str) else None
+        if tc_id and tc_id in seen_tool_call_ids:
+            continue
+        if tc_id:
+            seen_tool_call_ids.add(tc_id)
+        try:
+            writer(
+                {
+                    "kind": "subagent_tool_call",
+                    "call_id": call_id,
+                    "agent_name": build.name,
+                    "agent_id": build.id,
+                    "tool_call_id": tc_id,
+                    "tool_name": name,
+                    "args": tc.get("args"),
+                }
+            )
+        except Exception:  # pragma: no cover
+            pass
 
 
 # ---------------------------------------------------------------------------

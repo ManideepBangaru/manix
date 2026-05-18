@@ -15,7 +15,30 @@ import {
   indexTurnsByMessageId,
   inProgressTurn,
   type ActivityEvent,
+  type LiveByCallId,
+  type LiveSubagentState,
+  type TurnActivity,
 } from "./ActivityTimeline";
+
+// Custom-event shapes emitted by backend/src/harness/subagent_dispatch.py.
+type LiveEvent =
+  | {
+      kind: "subagent_chunk";
+      call_id: string;
+      agent_name: string;
+      agent_id?: string;
+      delta: string;
+      node?: string;
+    }
+  | {
+      kind: "subagent_tool_call";
+      call_id: string;
+      agent_name: string;
+      agent_id?: string;
+      tool_call_id?: string;
+      tool_name: string;
+      args?: unknown;
+    };
 
 interface Props {
   threadId?: string;
@@ -36,6 +59,55 @@ export function Chat({ threadId, threadTitle }: Props) {
   // Resolved thread title (from thread metadata). Renders into the header with a fade.
   const [resolvedTitle, setResolvedTitle] = useState<string | null>(threadTitle ?? null);
 
+  // Live per-subagent state driven by custom stream events. Ephemeral: not
+  // persisted in checkpoints, so it resets on page refresh — the durable
+  // record is `subagent_finished.transcript`.
+  const [liveByCallId, setLiveByCallId] = useState<LiveByCallId>(new Map());
+  // Buffer + rAF flush so high-rate token deltas don't trigger a re-render
+  // per chunk.
+  const liveBufferRef = useRef<Map<string, LiveSubagentState>>(new Map());
+  const liveFlushScheduledRef = useRef(false);
+
+  function scheduleLiveFlush() {
+    if (liveFlushScheduledRef.current) return;
+    liveFlushScheduledRef.current = true;
+    requestAnimationFrame(() => {
+      liveFlushScheduledRef.current = false;
+      setLiveByCallId(new Map(liveBufferRef.current));
+    });
+  }
+
+  function applyLiveEvent(ev: LiveEvent) {
+    const prev = liveBufferRef.current.get(ev.call_id) ?? {
+      callId: ev.call_id,
+      agentName: ev.agent_name,
+      thoughts: "",
+      toolCalls: [],
+    };
+    if (ev.kind === "subagent_chunk") {
+      const next: LiveSubagentState = {
+        ...prev,
+        agentName: ev.agent_name,
+        thoughts: prev.thoughts + (ev.delta ?? ""),
+      };
+      liveBufferRef.current.set(ev.call_id, next);
+    } else if (ev.kind === "subagent_tool_call") {
+      // Dedupe by tool_call_id — backend already guards but be defensive.
+      const existing = prev.toolCalls.find((t) => t.id && t.id === ev.tool_call_id);
+      if (existing) return;
+      const next: LiveSubagentState = {
+        ...prev,
+        agentName: ev.agent_name,
+        toolCalls: [
+          ...prev.toolCalls,
+          { id: ev.tool_call_id, name: ev.tool_name, args: ev.args },
+        ],
+      };
+      liveBufferRef.current.set(ev.call_id, next);
+    }
+    scheduleLiveFlush();
+  }
+
   const stream = useStream<{
     messages: { type: string; content: string }[];
     activity_log?: ActivityEvent[];
@@ -45,6 +117,13 @@ export function Chat({ threadId, threadTitle }: Props) {
     threadId: activeThreadId,
     fetchStateHistory: { limit: 200 },
     defaultHeaders: { "X-Harness-User": env.ownerId },
+    onCustomEvent: (data) => {
+      const ev = data as LiveEvent | undefined;
+      if (!ev || typeof ev !== "object" || !("kind" in ev)) return;
+      if (ev.kind === "subagent_chunk" || ev.kind === "subagent_tool_call") {
+        applyLiveEvent(ev);
+      }
+    },
     onThreadId: (id) => {
       if (!threadId && id && typeof window !== "undefined") {
         window.history.replaceState(null, "", `/chat/${id}`);
@@ -117,7 +196,12 @@ export function Chat({ threadId, threadTitle }: Props) {
     ?.activity_log;
   const turns = useMemo(() => groupActivityByTurn(activityLog), [activityLog]);
   const turnByMessageId = useMemo(() => indexTurnsByMessageId(turns), [turns]);
-  const pendingTurn = inProgressTurn(turns);
+  const realPendingTurn = inProgressTurn(turns);
+  // Show a placeholder "Thinking…" timeline the moment the request is in
+  // flight, even before the first activity event arrives, so the user sees
+  // model thoughts in place of a bare loading spinner.
+  const pendingTurn = realPendingTurn
+    ?? (stream.isLoading ? ({ runs: [], inProgress: true } as TurnActivity) : null);
 
   useEffect(() => {
     if (messages.length > 0) setHasRendered(true);
@@ -229,6 +313,20 @@ export function Chat({ threadId, threadTitle }: Props) {
 
   const showEmpty = !showInitialSkeleton && messages.length === 0 && !stream.isLoading && !approval;
 
+  // Index where the in-progress turn timeline should be anchored. We pin it
+  // above the last assistant message so it stays in place when that message's
+  // id eventually binds to the turn (otherwise the timeline visibly jumps).
+  let attachPendingAtIdx = -1;
+  if (pendingTurn && !approval) {
+    const pendingAlreadyBound =
+      !!pendingTurn.messageId && turnByMessageId.has(pendingTurn.messageId);
+    if (!pendingAlreadyBound) {
+      for (let i = messages.length - 1; i >= 0; i--) {
+        if (messages[i].role !== "user") { attachPendingAtIdx = i; break; }
+      }
+    }
+  }
+
   return (
     <div style={S.shell}>
       <div style={S.scroll}>
@@ -245,9 +343,18 @@ export function Chat({ threadId, threadTitle }: Props) {
             const raw = m.id ? rawById.get(m.id) : undefined;
             const siblings = isUser && raw ? buildSiblingNav(raw) : undefined;
             const turnActivity = !isUser && m.id ? turnByMessageId.get(m.id) : undefined;
+            // Anchor the in-progress turn above the last assistant message so
+            // it doesn't "jump" upward once the message id finalises.
+            const attachedPending =
+              i === attachPendingAtIdx && !turnActivity ? pendingTurn : null;
+            // Collapse the activity timeline as soon as the assistant message
+            // it sits above has begun streaming text — that's the "ready to
+            // output" signal the user wants.
+            const pendingShouldExpand = attachedPending ? m.content.length === 0 : false;
             return (
               <div key={m.id ?? i}>
-                {turnActivity ? <ActivityTimeline turn={turnActivity} /> : null}
+                {turnActivity ? <ActivityTimeline turn={turnActivity} liveByCallId={liveByCallId} /> : null}
+                {attachedPending ? <ActivityTimeline turn={attachedPending} defaultOpen={pendingShouldExpand} liveByCallId={liveByCallId} /> : null}
                 <MessageBubble
                   msg={m}
                   onEdit={
@@ -263,10 +370,10 @@ export function Chat({ threadId, threadTitle }: Props) {
           })}
 
           {approval ? <HitlApprovalCard payload={approval} onResume={resume} /> : null}
-          {pendingTurn && !approval ? (
-            <ActivityTimeline turn={pendingTurn} defaultOpen />
+          {pendingTurn && !approval && attachPendingAtIdx === -1 ? (
+            <ActivityTimeline turn={pendingTurn} defaultOpen liveByCallId={liveByCallId} />
           ) : null}
-          {stream.isLoading && !approval && !showInitialSkeleton ? <AssistantTypingSkeleton /> : null}
+          {stream.isLoading && !approval && !showInitialSkeleton && !pendingTurn ? <AssistantTypingSkeleton /> : null}
 
           {stream.error ? (
             <div style={S.errorBox}>
