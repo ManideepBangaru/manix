@@ -231,12 +231,12 @@ This applies to any future change to the v1.0 design.
 
 ### Issue tracker
 
-GitHub Issues in `ManideepBangaru/manix`, managed via the `gh` CLI. See `docs/agents/issue-tracker.md`.
+GitHub Issues on `ManideepBangaru/manix` via the `gh` CLI. See `docs/agents/issue-tracker.md`.
 
 ### Triage labels
 
-Canonical defaults (`needs-triage`, `needs-info`, `ready-for-agent`, `ready-for-human`, `wontfix`). See `docs/agents/triage-labels.md`.
+Default canonical vocabulary (`needs-triage`, `needs-info`, `ready-for-agent`, `ready-for-human`, `wontfix`). See `docs/agents/triage-labels.md`.
 
 ### Domain docs
 
-Single-context: `CONTEXT.md` and `docs/adr/` at the repo root. See `docs/agents/domain.md`.
+Single-context layout — `CONTEXT.md` and `docs/adr/` at the repo root. See `docs/agents/domain.md`.
