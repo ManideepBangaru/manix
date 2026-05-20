@@ -87,6 +87,27 @@ export type ActivityLogEntry =
   | ChitchatRepliedEntry
   | FinalEmittedEntry;
 
+/**
+ * Live mirror of the `subagent_started` activity_log entry, emitted via the
+ * custom-event channel so the frontend sees it the moment the subagent is
+ * dispatched — not when `run_subagent_node` returns (which is after the
+ * subagent has already finished). Without this, every `subagent_chunk` for a
+ * fresh row would be dropped because the row hadn't been created yet.
+ *
+ * The durable activity_log still carries the canonical `subagent_started`
+ * entry for cold-load / time-travel. The reducer treats whichever signal
+ * arrives first as the row creator; the other is a no-op.
+ */
+export type SubagentStartedEvent = {
+  kind: "subagent_started";
+  call_id: string;
+  agent_name: string;
+  agent_id: string;
+  task: string;
+  stage: number;
+  ts: string;
+};
+
 export type SubagentChunkEvent = {
   kind: "subagent_chunk";
   call_id: string;
@@ -106,7 +127,10 @@ export type SubagentToolCallEvent = {
   args: unknown;
 };
 
-export type CustomEvent = SubagentChunkEvent | SubagentToolCallEvent;
+export type CustomEvent =
+  | SubagentStartedEvent
+  | SubagentChunkEvent
+  | SubagentToolCallEvent;
 
 // ---------------------------------------------------------------------------
 // Output shapes (consumed by <ActivityPanel/>).
@@ -288,6 +312,31 @@ export function reduceActivity(
   const liveTurn = turns.find((t) => t.status === "active");
   if (liveTurn) {
     for (const ev of events) {
+      if (ev.kind === "subagent_started") {
+        // The live mirror of the activity_log entry. If the durable log has
+        // already created this row (cold-load or late reduce), skip. Otherwise
+        // create the row so subsequent `subagent_chunk` events have somewhere
+        // to land — without this, the supervisor's node-return barrier means
+        // the row only exists after the subagent has finished.
+        if (liveTurn.subagentsByCallId.has(ev.call_id)) continue;
+        const row: SubagentRow = {
+          callId: ev.call_id,
+          stage: ev.stage,
+          agentName: ev.agent_name,
+          agentId: ev.agent_id,
+          task: ev.task,
+          status: "running",
+          startedAt: parseTs(ev.ts),
+          finishedAt: null,
+          durationMs: null,
+          livePreview: "",
+          tools: [],
+          finalContent: null,
+        };
+        liveTurn.subagentOrder.push(ev.call_id);
+        liveTurn.subagentsByCallId.set(ev.call_id, row);
+        continue;
+      }
       if (ev.kind === "subagent_chunk") {
         if (!liveTurn.subagentsByCallId.has(ev.call_id)) continue;
         const prev = liveTurn.liveBuffers.get(ev.call_id) ?? "";

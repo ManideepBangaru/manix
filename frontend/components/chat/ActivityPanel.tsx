@@ -8,6 +8,15 @@ interface Props {
   timeline: ActivityTimeline;
   /** Forces the panel into the "active" state regardless of the timeline. */
   forceActive?: boolean;
+  /**
+   * When true, the panel mounts expanded (body open) without entering the
+   * "active" running visuals. Used to keep the *latest* completed turn open
+   * for narrative continuity — see CONTEXT.md "Sticky-expanded for the latest
+   * turn". User can still collapse via the chevron; once they do, their
+   * choice is respected. When defaultOpen flips false (a new turn started),
+   * the panel auto-collapses unless the user explicitly opened it.
+   */
+  defaultOpen?: boolean;
 }
 
 /**
@@ -24,12 +33,17 @@ interface Props {
  * `contain: layout style` so its internal reflows don't propagate up the
  * transcript. Every list child carries a stable `(call_id, kind)` key.
  */
-export function ActivityPanel({ timeline, forceActive }: Props) {
+export function ActivityPanel({ timeline, forceActive, defaultOpen }: Props) {
   // Local UI state: while the run is live OR forceActive, panel is open and
-  // user can't override (avoids mid-stream collapse jitter). After completion
-  // we default to collapsed and let the user re-expand.
+  // user can't override (avoids mid-stream collapse jitter). Post-completion,
+  // the expansion follows `defaultOpen` unless the user has explicitly
+  // toggled — once they click the chevron, their choice wins.
   const isLive = forceActive || timeline.status === "active";
-  const [userOpen, setUserOpen] = useState(false);
+  // null = "user hasn't toggled yet; follow defaultOpen". Boolean = "user
+  // toggled; respect their choice". This way, defaultOpen flipping false
+  // (new turn arrives → this panel is no longer latest) collapses the panel
+  // for users who never interacted, while preserving an explicit open/close.
+  const [userToggled, setUserToggled] = useState<boolean | null>(null);
 
   // Collapse-on-mount priming. When the panel mounts already in `collapsed`
   // state and the timeline finished within the last ~1.2s, we briefly hold
@@ -58,7 +72,8 @@ export function ActivityPanel({ timeline, forceActive }: Props) {
     };
   }, [primed]);
 
-  const expanded = isLive || userOpen || primed;
+  const followsDefault = userToggled === null ? !!defaultOpen : userToggled;
+  const expanded = isLive || primed || followsDefault;
 
   // Live elapsed timer — ticks only while live, paused once collapsed.
   const elapsedMs = useElapsed(timeline.startedAt, isLive ? null : timeline.finishedAt);
@@ -93,7 +108,7 @@ export function ActivityPanel({ timeline, forceActive }: Props) {
     >
       <button
         type="button"
-        onClick={() => !isLive && setUserOpen((v) => !v)}
+        onClick={() => !isLive && setUserToggled(!expanded)}
         disabled={isLive}
         aria-expanded={expanded}
         aria-controls={`activity-body-${timeline.turnId}`}
