@@ -262,6 +262,18 @@ export function Chat({ threadId, threadTitle }: Props) {
 
   const showEmpty = !showInitialSkeleton && messages.length === 0 && !stream.isLoading && !approval;
 
+  // The latest assistant turn's Activity Panel stays sticky-expanded for
+  // narrative continuity (see CONTEXT.md "Sticky-expanded for the latest
+  // turn"). Older turns collapse to pills. When a new assistant turn lands,
+  // the previously-latest panel naturally auto-collapses because its
+  // defaultOpen flips false and the user hasn't explicitly toggled it.
+  const latestAssistantId = useMemo(() => {
+    for (let i = messages.length - 1; i >= 0; i--) {
+      if (messages[i].role === "assistant" && messages[i].id) return messages[i].id;
+    }
+    return undefined;
+  }, [messages]);
+
   return (
     <div style={S.shell}>
       <div style={S.scroll}>
@@ -285,7 +297,12 @@ export function Chat({ threadId, threadTitle }: Props) {
             const isStreamingAsst = isLastAsst && stream.isLoading;
             return (
               <div key={m.id ?? i}>
-                {timeline ? <ActivityPanel timeline={timeline} /> : null}
+                {timeline ? (
+                  <ActivityPanel
+                    timeline={timeline}
+                    defaultOpen={isAssistant && m.id === latestAssistantId}
+                  />
+                ) : null}
                 <MessageBubble
                   msg={m}
                   onEdit={

@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useMemo, useRef, useState } from "react";
 import {
   IN_FLIGHT,
   reduceActivity,
@@ -85,24 +85,20 @@ export function useActivityStream(
     };
   }, []);
 
-  // When the run finishes (isLoading flips false → true means a new run is
-  // starting; the events from the prior in-flight turn are now redundant
-  // because `subagent_finished.transcript` is the source of truth).
-  const prevLoadingRef = useRef(isLoading);
-  useEffect(() => {
-    const prev = prevLoadingRef.current;
-    prevLoadingRef.current = isLoading;
-    // On the trailing edge of isLoading (true → false) keep the events; the
-    // reducer's collapsed-turn branch ignores them anyway, but discarding
-    // here saves memory. Hold off one tick so any final events still in
-    // flight settle.
-    if (prev && !isLoading) {
-      setTimeout(() => {
-        eventsRef.current = [];
-        setEventsVersion((v) => v + 1);
-      }, FLUSH_INTERVAL_MS + 50);
-    }
-  }, [isLoading]);
+  // NOTE: we deliberately do NOT clear `eventsRef` on the trailing edge of
+  // `isLoading`. Doing so loses chunks that arrived for a `call_id` whose
+  // `subagent_started` activity_log entry was still in transit at the moment
+  // the run completed — the reducer drops chunks whose row doesn't yet exist,
+  // and relies on later reduces (when the log catches up) to replay the
+  // buffered events. Premature clearing leaves `livePreview` empty whenever
+  // `subagent_finished.content` is also missing or delayed, which produces
+  // the "panel expands but no thoughts stream" failure mode.
+  //
+  // Memory cost: bounded by realistic session length (each chunk is a few
+  // dozen bytes; even a chatty multi-turn session is a few MB). Acceptable
+  // for v1. If long-lived sessions become an issue, prune events whose
+  // `call_id` appears in a completed `subagent_finished` entry with a
+  // non-empty `content` — but only then, not on `isLoading` flip.
 
   // Coerce log entries defensively — stream.values.activity_log is typed
   // as unknown[] in practice because the supervisor state schema isn't
@@ -137,6 +133,27 @@ export function useActivityStream(
 function coerceCustomEvent(data: unknown): ActivityCustomEvent | null {
   if (!data || typeof data !== "object") return null;
   const o = data as Record<string, unknown>;
+  if (o.kind === "subagent_started") {
+    if (
+      typeof o.call_id === "string" &&
+      typeof o.agent_name === "string" &&
+      typeof o.agent_id === "string" &&
+      typeof o.task === "string" &&
+      typeof o.stage === "number" &&
+      typeof o.ts === "string"
+    ) {
+      return {
+        kind: "subagent_started",
+        call_id: o.call_id,
+        agent_name: o.agent_name,
+        agent_id: o.agent_id,
+        task: o.task,
+        stage: o.stage,
+        ts: o.ts,
+      };
+    }
+    return null;
+  }
   if (o.kind === "subagent_chunk") {
     if (
       typeof o.call_id === "string" &&

@@ -325,6 +325,24 @@ async def build_supervisor(user_id: str | None = None) -> Any:
         from langgraph.config import get_config
 
         parent_cfg: RunnableConfig = get_config() or {}  # type: ignore[assignment]
+
+        # Emit `subagent_started` to the live custom-event channel BEFORE
+        # invoking the subagent. The activity_log entry (returned at node
+        # exit) is the durable source of truth for cold load / time travel,
+        # but it only flushes when the node returns — which is *after* the
+        # subagent finishes. Without this live signal, the frontend reducer
+        # has no row to attach `subagent_chunk` deltas to during the run, so
+        # every chunk gets dropped and "model thoughts" only appear post hoc
+        # via the subagent_finished.content backfill.
+        try:
+            from langgraph.config import get_stream_writer
+
+            writer = get_stream_writer()
+            if writer is not None:
+                writer(started_evt)
+        except Exception:  # pragma: no cover - not inside a streaming context
+            pass
+
         t0 = time.monotonic()
         result = await invoke_subagent(
             build=build, task=task, parent_cfg=parent_cfg, call_id=call_id
