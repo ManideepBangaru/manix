@@ -35,15 +35,19 @@ Anything below that does *not* contradict the above is still deferred.
 
 **Schema hooks.** None required — `Plan` / `SubResult` shapes already round-trip via state.
 
-### Live token streaming inside running subagent cards
+### ~~Live token streaming inside running subagent cards~~ — withdrawn
 
-**Why deferred.** Supervisor v1.2 ships persisted subagent transcripts that appear when each subagent finishes — already a big jump over v1.1's opaque "thinking…" state. Adding *live token-by-token* streaming inside a running card requires the frontend to subscribe to `messages-tuple` stream mode with `subgraphs: true` and filter by `metadata.checkpoint_ns === "sub:<agent>:<call_id>"`. Possible but a meaningful piece of plumbing — defer until users say the post-finish appearance feels too late.
+**Status.** Withdrawn by [ADR-0001](docs/adr/0001-subagent-panel-narrates-how-not-what.md). The direction was reversed: instead of plumbing live answer-tokens into the panel, subagent chat models are now tagged `nostream` so their tokens are explicitly omitted from `stream_mode="messages"`. The panel narrates the *how* (agents, stages, tool calls, timing), not the *what* (the answer). Reasoning-block streaming is the v1.5 replacement — see "Reasoning Stream" below.
 
-**Trigger.** Subagent runs regularly take >10s and users want intermediate visibility; or HITL approval flows feel disorienting because the card hasn't shown progress before pausing.
+### Reasoning Stream — per-agent opt-in extended thinking
 
-**Plan.** Enable `streamMode: ["values", "messages-tuple"]` with `subgraphs: true` in `useStream`. In `ActivityTimeline`, parse the namespaced message tuples and feed them to the matching open `SubagentCard` via a `liveMessages` prop keyed by `call_id`. Render token deltas inside a "live" section above the (eventually-persisted) transcript. On finish, the persisted transcript replaces the live buffer.
+**Why deferred.** ADR-0001 makes the Activity Panel status-only by default. For subagents whose work is mostly model-internal (not many tool calls), the panel can feel quiet during long runs. Surfacing the model's *reasoning* (Anthropic extended-thinking blocks, OpenAI reasoning summaries — both exposed by LangChain as `content_blocks` of type `"reasoning"`) is the principled way to add liveness without re-introducing answer-text duplication. Deferred because (a) it requires per-agent opt-in (real schema + UI), (b) most subagent models don't support it, (c) it adds latency and token cost, and (d) the v1.0 fix doesn't need it.
 
-**Schema hooks.** None required — purely a frontend addition.
+**Trigger.** Any of: dogfooding shows the panel feels too quiet for non-tool-heavy subagents; users explicitly ask to see why an agent took 30s before answering; an agent's poor decisions can only be debugged by seeing its reasoning.
+
+**Plan.** Add `reasoning_enabled bool` and `reasoning_budget int?` columns to `agent_configs`. In `subagent_factory.py`, when `reasoning_enabled`, configure the model with provider-appropriate flags (e.g. `thinking={"type": "enabled", "budget_tokens": reasoning_budget}` for Anthropic) **before** applying the `nostream` tag. Extend `_emit_message_chunk` in `subagent_dispatch.py` to detect `content_blocks` of type `"reasoning"` on streamed chunks and emit a new `subagent_reasoning_chunk` event (call_id, delta, node) via the custom-event channel. Frontend reducer adds a `reasoningPreview: string` field to `SubagentRow`; `ActivityPanel` renders it inside the existing per-row container under the tool chips, with natural-growth cap matching the previously-defined ~360px rule (re-introduce the rule in CONTEXT.md when this ships). Agent-form UI gets a toggle + budget slider gated by provider capability detection.
+
+**Schema hooks.** None — additive columns on `agent_configs` only. ADR-0001 enforces that this is the *only* sanctioned path back to streaming text in the panel.
 
 ### Semantic-search-then-delegate routing
 
