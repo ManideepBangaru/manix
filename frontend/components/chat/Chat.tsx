@@ -240,30 +240,49 @@ export function Chat({ threadId, threadTitle }: Props) {
           {showInitialSkeleton ? <ThreadLoadingSkeleton /> : null}
           {showEmpty ? <EmptyHero /> : null}
 
-          {messages.map((m, i) => {
-            const isUser = m.role === "user";
-            const raw = m.id ? rawById.get(m.id) : undefined;
-            const siblings = isUser && raw ? buildSiblingNav(raw) : undefined;
-            const turnActivity = !isUser && m.id ? turnByMessageId.get(m.id) : undefined;
-            return (
-              <div key={m.id ?? i}>
-                {turnActivity ? <ActivityTimeline turn={turnActivity} /> : null}
-                <MessageBubble
-                  msg={m}
-                  onEdit={
-                    isUser && raw && activeThreadId
-                      ? (next) => handleEdit(raw, next)
-                      : undefined
-                  }
-                  siblings={siblings}
-                  disableEdit={stream.isLoading || !!approval}
-                />
-              </div>
-            );
-          })}
+          {(() => {
+            // Index of the first assistant-ish message after the last user message
+            // that doesn't yet have a finalized turn binding. That's where the
+            // pending turn belongs (above the streaming bubble) so its position
+            // doesn't jump when the turn finalizes.
+            let pendingAnchorIdx = -1;
+            if (pendingTurn && !approval) {
+              for (let i = messages.length - 1; i >= 0; i--) {
+                const m = messages[i];
+                if (m.role === "user") break;
+                const bound = m.id ? turnByMessageId.get(m.id) : undefined;
+                if (!bound) pendingAnchorIdx = i;
+              }
+            }
+            return messages.map((m, i) => {
+              const isUser = m.role === "user";
+              const raw = m.id ? rawById.get(m.id) : undefined;
+              const siblings = isUser && raw ? buildSiblingNav(raw) : undefined;
+              const turnActivity = !isUser && m.id ? turnByMessageId.get(m.id) : undefined;
+              const showPendingHere = i === pendingAnchorIdx;
+              return (
+                <div key={m.id ?? i}>
+                  {turnActivity ? <ActivityTimeline turn={turnActivity} /> : null}
+                  {showPendingHere ? <ActivityTimeline turn={pendingTurn!} defaultOpen /> : null}
+                  <MessageBubble
+                    msg={m}
+                    onEdit={
+                      isUser && raw && activeThreadId
+                        ? (next) => handleEdit(raw, next)
+                        : undefined
+                    }
+                    siblings={siblings}
+                    disableEdit={stream.isLoading || !!approval}
+                  />
+                </div>
+              );
+            });
+          })()}
 
           {approval ? <HitlApprovalCard payload={approval} onResume={resume} /> : null}
-          {pendingTurn && !approval ? (
+          {pendingTurn && !approval && !messages.some(
+            (m) => m.role !== "user" && (!m.id || !turnByMessageId.get(m.id)),
+          ) ? (
             <ActivityTimeline turn={pendingTurn} defaultOpen />
           ) : null}
           {stream.isLoading && !approval && !showInitialSkeleton ? <AssistantTypingSkeleton /> : null}
