@@ -36,7 +36,7 @@ from datetime import UTC, datetime
 from typing import Annotated, Any, TypedDict
 
 from langchain.chat_models import init_chat_model
-from langchain_core.messages import AIMessage, BaseMessage, SystemMessage
+from langchain_core.messages import AIMessage, BaseMessage, BaseMessageChunk, SystemMessage
 from langchain_core.runnables import RunnableConfig
 from langgraph.graph import END, START, StateGraph
 from langgraph.graph.message import add_messages
@@ -220,13 +220,40 @@ async def build_supervisor(user_id: str | None = None) -> Any:
     async def chitchat_node(state: _SupervisorState) -> dict[str, Any]:
         history = state.get("messages") or []
         trailing = [m for m in history if not isinstance(m, SystemMessage)][-8:]
-        reply = await model.ainvoke(
+        # Stream the reply via ``astream`` so the frontend receives per-chunk
+        # ``AIMessageChunk`` deltas through LangGraph's ``messages`` stream
+        # mode. We aggregate the chunks (chunk + chunk yields a chunk whose
+        # ``id`` is preserved from the first), then return one ``AIMessage``
+        # whose id matches what the client already assembled — so the SDK
+        # reconciles the streamed in-progress message with the canonical
+        # state message cleanly instead of treating them as two messages.
+        aggregated: BaseMessageChunk | None = None
+        stream_iter: Any = model.astream(
             [SystemMessage(content=CHITCHAT_SYSTEM_PROMPT), *trailing]
         )
-        content = getattr(reply, "content", str(reply))
-        if not isinstance(content, str):
-            content = str(content)
-        msg_id = f"sup-chitchat-{uuid.uuid4().hex}"
+        async for chunk in stream_iter:
+            piece: BaseMessageChunk = chunk
+            aggregated = piece if aggregated is None else aggregated + piece
+        if aggregated is not None:
+            content_raw: Any = aggregated.content
+            if isinstance(content_raw, str):
+                content: str = content_raw
+            elif isinstance(content_raw, list):
+                parts: list[str] = []
+                for block in content_raw:
+                    if isinstance(block, dict):
+                        text_val: Any = block.get("text")
+                        if isinstance(text_val, str):
+                            parts.append(text_val)
+                    elif isinstance(block, str):
+                        parts.append(block)
+                content = "".join(parts)
+            else:
+                content = str(content_raw) if content_raw is not None else ""
+            msg_id: str = aggregated.id or f"sup-chitchat-{uuid.uuid4().hex}"
+        else:
+            content = ""
+            msg_id = f"sup-chitchat-{uuid.uuid4().hex}"
         ai = AIMessage(
             id=msg_id,
             content=content,
@@ -331,9 +358,9 @@ async def build_supervisor(user_id: str | None = None) -> Any:
         # exit) is the durable source of truth for cold load / time travel,
         # but it only flushes when the node returns — which is *after* the
         # subagent finishes. Without this live signal, the frontend reducer
-        # has no row to attach `subagent_chunk` deltas to during the run, so
-        # every chunk gets dropped and "model thoughts" only appear post hoc
-        # via the subagent_finished.content backfill.
+        # has no row to attach `subagent_tool_call` events to during the run,
+        # so tool chips would only appear post hoc via the
+        # subagent_finished.transcript backfill.
         try:
             from langgraph.config import get_stream_writer
 

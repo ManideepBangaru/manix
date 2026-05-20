@@ -265,7 +265,19 @@ async def _compile(cfg: dict[str, Any]) -> Any:
         instructions = f"{instructions}\n\n{bundle.instruction_appendix}".strip()
 
     # 5. Build the deepagent
+    # `nostream` tag keeps subagent answer tokens out of the outer messages
+    # stream so they don't double up with the supervisor's emit_final bubble.
+    # See docs/adr/0001-subagent-panel-narrates-how-not-what.md.
+    #
+    # We set ``tags`` on the BaseChatModel directly rather than wrapping with
+    # ``.with_config(tags=...)``: deepagents' ``resolve_model`` only treats
+    # bare BaseChatModel instances as already-resolved, and would otherwise
+    # try to re-init the RunnableBinding wrapper as a string spec.
     model = _build_model(cfg["provider"], cfg["model"], cfg["model_params"] or {})
+    existing_tags: list[str] = list(getattr(model, "tags", None) or [])
+    if "nostream" not in existing_tags:
+        existing_tags.append("nostream")
+    model.tags = existing_tags  # type: ignore[assignment]
 
     # Per-invocation persistence (LangChain default for tool-wrapped subagents):
     # omit the checkpointer so the subagent inherits the supervisor's at runtime.
