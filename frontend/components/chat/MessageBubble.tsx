@@ -190,9 +190,8 @@ function AssistantBubble({
           <strong style={{ color: "var(--fg-muted)", fontWeight: 500 }}>Assistant</strong>
         </div>
         <div style={S.asstBubble}>
-          <div className="markdown">
+          <div className={showCaret ? "markdown markdown-streaming" : "markdown"}>
             <ReactMarkdown remarkPlugins={[remarkGfm]}>{rendered || ""}</ReactMarkdown>
-            {showCaret ? <span style={S.streamCaret} aria-hidden>▍</span> : null}
           </div>
         </div>
       </div>
@@ -272,13 +271,6 @@ const S: Record<string, CSSProperties> = {
     width: 16, height: 16, borderRadius: 5,
     background: "var(--accent-soft)", color: "var(--accent)",
     display: "grid", placeItems: "center",
-  },
-  streamCaret: {
-    display: "inline-block",
-    marginLeft: 2,
-    color: "var(--accent)",
-    animation: "pulse 1.1s ease-in-out infinite",
-    transform: "translateY(2px)",
   },
   iconBtnXS: {
     width: 24, height: 24, borderRadius: 6, color: "var(--fg-subtle)",

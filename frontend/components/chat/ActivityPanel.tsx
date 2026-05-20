@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
+import { useEffect, useMemo, useState, type CSSProperties } from "react";
 import { Icons } from "@/components/icons";
 import type { ActivityTimeline, SubagentRow, ToolChip } from "./activityReducer";
 
@@ -20,10 +20,14 @@ interface Props {
 }
 
 /**
- * Per-turn activity panel. Renders one of two shapes:
+ * Per-turn activity panel for **delegate-mode** turns. Chitchat turns are
+ * not narrated — the supervisor's single LLM call doesn't warrant a panel,
+ * and Chat.tsx gates rendering on ``timeline.mode === "delegate"``.
  *
- *   - **Active**: expanded body with rationale, subagent rows, live preview.
- *     Status header shows a pulsing dot + "Thinking…".
+ * Renders one of two shapes:
+ *   - **Active**: expanded body with rationale, subagent rows, tool chips,
+ *     elapsed timer. Status header shows a pulsing dot + "Thinking…".
+ *     Per ADR-0001 the panel narrates *how*, not *what*: no answer text.
  *
  *   - **Collapsed**: a single header row used as a pill. Click to re-expand
  *     into the active layout (post-completion review).
@@ -32,12 +36,13 @@ interface Props {
  * height-agnostic, no measured FLIP) and the panel root has
  * `contain: layout style` so its internal reflows don't propagate up the
  * transcript. Every list child carries a stable `(call_id, kind)` key.
+ *
+ * The panel mounts ONCE per turn (Chat.tsx pre-allocates a pending slot
+ * the moment ``router_decided`` lands with ``mode === "delegate"``) and
+ * stays put — no fade-in animation on the root, because there is no
+ * subsequent re-mount to defend against.
  */
 export function ActivityPanel({ timeline, forceActive, defaultOpen }: Props) {
-  // Local UI state: while the run is live OR forceActive, panel is open and
-  // user can't override (avoids mid-stream collapse jitter). Post-completion,
-  // the expansion follows `defaultOpen` unless the user has explicitly
-  // toggled — once they click the chevron, their choice wins.
   const isLive = forceActive || timeline.status === "active";
   // null = "user hasn't toggled yet; follow defaultOpen". Boolean = "user
   // toggled; respect their choice". This way, defaultOpen flipping false
@@ -45,48 +50,15 @@ export function ActivityPanel({ timeline, forceActive, defaultOpen }: Props) {
   // for users who never interacted, while preserving an explicit open/close.
   const [userToggled, setUserToggled] = useState<boolean | null>(null);
 
-  // Collapse-on-mount priming. When the panel mounts already in `collapsed`
-  // state and the timeline finished within the last ~1.2s, we briefly hold
-  // it open on first paint then flip closed — so the CSS grid-rows
-  // transition has a previous state to animate FROM. Without this, mounting
-  // straight into `0fr` produces no animation (the in-flight instance was a
-  // different React node that just unmounted). Once the animation completes,
-  // `primed` stops mattering.
-  const [primed, setPrimed] = useState<boolean>(() => {
-    if (isLive) return false;
-    const age = Date.now() - (timeline.finishedAt ?? 0);
-    return age >= 0 && age < 1200;
-  });
-  useEffect(() => {
-    if (!primed) return;
-    // Flip on the next paint frame so the browser observes the 1fr → 0fr
-    // transition. requestAnimationFrame fires before the next paint, so we
-    // need a double-rAF to guarantee a paint of the expanded state first.
-    let raf2 = 0;
-    const raf1 = window.requestAnimationFrame(() => {
-      raf2 = window.requestAnimationFrame(() => setPrimed(false));
-    });
-    return () => {
-      window.cancelAnimationFrame(raf1);
-      if (raf2) window.cancelAnimationFrame(raf2);
-    };
-  }, [primed]);
-
   const followsDefault = userToggled === null ? !!defaultOpen : userToggled;
-  const expanded = isLive || primed || followsDefault;
+  const expanded = isLive || followsDefault;
 
   // Live elapsed timer — ticks only while live, paused once collapsed.
   const elapsedMs = useElapsed(timeline.startedAt, isLive ? null : timeline.finishedAt);
   const elapsedLabel = formatElapsed(elapsedMs);
 
-  // Header label adapts to phase.
-  const headerLabel = isLive
-    ? timeline.mode === "chitchat"
-      ? "Responding…"
-      : "Thinking…"
-    : timeline.mode === "chitchat"
-      ? `Responded in ${elapsedLabel}`
-      : `Thought for ${elapsedLabel}`;
+  // Header label — delegate-only; chitchat never reaches this component.
+  const headerLabel = isLive ? "Thinking…" : `Thought for ${elapsedLabel}`;
 
   const meta = useMemo(() => {
     const parts: string[] = [];
@@ -99,9 +71,17 @@ export function ActivityPanel({ timeline, forceActive, defaultOpen }: Props) {
     return parts.join(" · ");
   }, [timeline.agentCount, timeline.toolCount]);
 
+  // Fade in only when this panel is mounting into an in-flight turn — that
+  // is, the first time a user sees this turn's panel appear after sending.
+  // Historical panels on cold-load already ride the parent transcript's
+  // `.fade-in`, so layering another animation on them would double-fade.
+  // CSS animations only fire on element entry, so this className is captured
+  // on first mount and the subsequent live→collapsed transition (just a class
+  // removal) doesn't replay it.
+  const shouldFadeIn = isLive;
   return (
     <div
-      className="fade-in"
+      className={shouldFadeIn ? "fade-in" : undefined}
       style={S.root}
       data-status={isLive ? "active" : "collapsed"}
       aria-label="Assistant activity"
@@ -149,9 +129,6 @@ export function ActivityPanel({ timeline, forceActive, defaultOpen }: Props) {
                 <Icons.Sparkle size={12} />
                 <span>{timeline.rationale}</span>
               </div>
-            ) : null}
-            {timeline.subagents.length === 0 && timeline.mode === "chitchat" ? (
-              <div style={S.chitchatNote}>Answering directly without delegating.</div>
             ) : null}
             {timeline.subagents.map((row) => (
               <SubagentRowView
@@ -201,54 +178,6 @@ function SubagentRowView({ row, live }: { row: SubagentRow; live: boolean }) {
           ))}
         </div>
       ) : null}
-      {row.livePreview ? (
-        <PreviewBox text={row.livePreview} isRunning={isRunning} />
-      ) : null}
-    </div>
-  );
-}
-
-/**
- * Fixed-height, internally-scrolling text viewer for the subagent's
- * accumulated thinking. While the subagent is actively running we keep the
- * scroll pinned to the bottom so new tokens stay visible — unless the user
- * has manually scrolled up, in which case we respect their position.
- */
-function PreviewBox({ text, isRunning }: { text: string; isRunning: boolean }) {
-  const ref = useRef<HTMLDivElement | null>(null);
-  const stickyRef = useRef<boolean>(true);
-
-  // Track whether the user has scrolled away from the bottom. If they have,
-  // stop auto-scrolling so we don't fight them.
-  function handleScroll() {
-    const el = ref.current;
-    if (!el) return;
-    const distanceFromBottom = el.scrollHeight - el.clientHeight - el.scrollTop;
-    stickyRef.current = distanceFromBottom < 24;
-  }
-
-  // After each content update, if we're sticky, scroll to bottom.
-  useEffect(() => {
-    if (!isRunning) return;
-    if (!stickyRef.current) return;
-    const el = ref.current;
-    if (!el) return;
-    el.scrollTop = el.scrollHeight;
-  }, [text, isRunning]);
-
-  return (
-    <div
-      ref={ref}
-      onScroll={handleScroll}
-      style={S.preview}
-      aria-label="Model thoughts"
-      role="log"
-      aria-live="polite"
-    >
-      <pre style={S.previewPre}>
-        {text}
-        {isRunning ? <span style={S.caret}>▍</span> : null}
-      </pre>
     </div>
   );
 }
@@ -410,10 +339,6 @@ const S: Record<string, CSSProperties> = {
     lineHeight: 1.45,
     fontStyle: "italic",
   },
-  chitchatNote: {
-    color: "var(--fg-subtle)",
-    fontSize: 12.5,
-  },
   subagent: {
     display: "flex",
     flexDirection: "column",
@@ -500,36 +425,6 @@ const S: Record<string, CSSProperties> = {
     overflow: "hidden",
     textOverflow: "ellipsis",
     minWidth: 0,
-  },
-  preview: {
-    marginTop: 2,
-    padding: "8px 10px",
-    background: "var(--bg-sunken)",
-    border: "1px solid var(--border-soft)",
-    borderRadius: "var(--radius)",
-    maxHeight: 200,
-    minHeight: 0,
-    overflowY: "auto",
-    overflowX: "hidden",
-    position: "relative",
-    scrollbarWidth: "thin",
-    scrollbarColor: "var(--border) transparent",
-    transition: "max-height 180ms ease",
-  },
-  previewPre: {
-    margin: 0,
-    fontFamily: "var(--font-mono)",
-    fontSize: 11.5,
-    lineHeight: 1.5,
-    color: "var(--fg-muted)",
-    whiteSpace: "pre-wrap",
-    wordBreak: "break-word",
-  },
-  caret: {
-    display: "inline-block",
-    marginLeft: 2,
-    color: "var(--accent)",
-    animation: "pulse 1.1s ease-in-out infinite",
   },
   dot: {
     width: 18,

@@ -11,7 +11,7 @@ import { MessageBubble, type DisplayMessage, type SiblingNav } from "./MessageBu
 import { HitlApprovalCard, type ToolApprovalPayload } from "./HitlApprovalCard";
 import { ActivityPanel } from "./ActivityPanel";
 import { useActivityStream } from "./useActivityStream";
-import type { ActivityLogEntry } from "./activityReducer";
+import type { ActivityLogEntry, ActivityTimeline } from "./activityReducer";
 
 interface Props {
   threadId?: string;
@@ -120,10 +120,71 @@ export function Chat({ threadId, threadTitle }: Props) {
     };
   }, [threadId, threadTitle]);
 
-  const messages: DisplayMessage[] = useMemo(
+  const realMessages: DisplayMessage[] = useMemo(
     () => normaliseMessages(stream.messages),
     [stream.messages],
   );
+
+  // Synthesize a pending assistant slot ONLY for delegate-mode in-flight
+  // turns. Chitchat streams its reply through ``messages`` mode (astream),
+  // so the SDK's own messages array provides the slot naturally. For
+  // delegate, ``emit_final`` lands the AIMessage atomically at run-end, so
+  // we need a stable DOM anchor that the ActivityPanel can sit above
+  // throughout the run — without it, the panel's mount position would
+  // shift when the assistant bubble appears, replaying its fade. Keying
+  // the pending id off the turn id (not a uuid) ensures the slot is
+  // stable across re-renders and re-keyed cleanly when the real message
+  // arrives (see slotKeysRef logic below).
+  const pendingSlotId = useMemo(() => {
+    const inFlight = activity.inFlight;
+    if (!inFlight) return null;
+    if (inFlight.mode !== "delegate") return null;
+    const lastIsAssistant =
+      realMessages.length > 0 &&
+      realMessages[realMessages.length - 1].role === "assistant";
+    if (lastIsAssistant) return null;
+    return `__pending_${inFlight.turnId}__`;
+  }, [activity.inFlight, realMessages]);
+
+  const messages: DisplayMessage[] = useMemo(() => {
+    if (!pendingSlotId) return realMessages;
+    return [
+      ...realMessages,
+      { id: pendingSlotId, role: "assistant", content: "" },
+    ];
+  }, [realMessages, pendingSlotId]);
+
+  // Stable per-slot React keys for the transcript. The LangGraph SDK may
+  // swap a streaming message's id for its persisted id mid- or end-of-run,
+  // and the supervisor's normaliseMessages filter can briefly drop a message
+  // (empty content, router-JSON shape) before re-including it. Either of
+  // those will flip the wrapping <div>'s React key if we naively use
+  // `m.id ?? i`, and React then unmounts the entire live subtree —
+  // re-fading the Activity Panel, restarting the typewriter, flashing the
+  // caret, and jumping layout. We instead assign each message a fixed slot
+  // key the first time we ever see it at a given position, and reuse that
+  // key for the lifetime of this thread view. Cleared on thread switch.
+  const slotKeysRef = useRef<string[]>([]);
+  const slotCounterRef = useRef(0);
+  const slotThreadRef = useRef<string | null | undefined>(undefined);
+  if (slotThreadRef.current !== threadId) {
+    slotThreadRef.current = threadId;
+    slotKeysRef.current = [];
+    slotCounterRef.current = 0;
+  }
+  while (slotKeysRef.current.length < messages.length) {
+    slotKeysRef.current.push(`slot-${slotCounterRef.current++}`);
+  }
+
+  // Last-seen timeline per slot. The reducer re-keys the timeline from
+  // IN_FLIGHT to `final_emitted.message_id` the instant the run finishes,
+  // while the SDK updates `stream.messages[i].id` in a separate render. For
+  // one tick `activity.getByMessageId(m.id)` and `activity.inFlight` can both
+  // be undefined — the conditional `{timeline ? <ActivityPanel/> : null}`
+  // then unmounts the panel and remounts it the next render, replaying
+  // fade-in and shifting the bubble. Caching the last observed timeline by
+  // slot keeps `timeline` non-null across that gap.
+  const lastTimelineBySlotRef = useRef<Map<string, ActivityTimeline>>(new Map());
 
   useEffect(() => {
     if (messages.length > 0) setHasRendered(true);
@@ -277,7 +338,13 @@ export function Chat({ threadId, threadTitle }: Props) {
   return (
     <div style={S.shell}>
       <div style={S.scroll}>
-        <div key={activeThreadId ?? "new"} className="fade-in" style={S.inner}>
+        {/* Key on the URL-level `threadId` prop, NOT `activeThreadId`. The
+            SDK assigns an `activeThreadId` mid-run for brand-new chats, and
+            keying on that would re-mount the whole transcript at that moment
+            — re-playing fade-in on every message, restarting the typewriter,
+            shifting layout. Prop-level keying changes only on actual route
+            navigation, which is when we *do* want the fade. */}
+        <div key={threadId ?? "new"} className="fade-in" style={S.inner}>
           {threadId ? (
             <ThreadHeader title={resolvedTitle} messageCount={messages.length} />
           ) : null}
@@ -288,51 +355,81 @@ export function Chat({ threadId, threadTitle }: Props) {
           {messages.map((m, i) => {
             const isUser = m.role === "user";
             const isAssistant = m.role === "assistant";
-            const raw = m.id ? rawById.get(m.id) : undefined;
+            const isPending = m.id === pendingSlotId;
+            const raw = m.id && !isPending ? rawById.get(m.id) : undefined;
             const siblings = isUser && raw ? buildSiblingNav(raw) : undefined;
-            const timeline = isAssistant ? activity.getByMessageId(m.id) : undefined;
+            const keyedTimeline = isAssistant && !isPending ? activity.getByMessageId(m.id) : undefined;
             const isFreshAsst =
-              isAssistant && !!m.id && !seenAtLoadRef.current.has(m.id);
+              isAssistant && !isPending && !!m.id && !seenAtLoadRef.current.has(m.id);
             const isLastAsst = isAssistant && i === messages.length - 1;
-            const isStreamingAsst = isLastAsst && stream.isLoading;
+            // For chitchat under astream the streaming bubble carries real
+            // content; for delegate, ``emit_final`` lands the AIMessage
+            // atomically (stream.isLoading flips false in the same render),
+            // so isStreamingAsst is structurally false for delegate replies.
+            // That's fine — the typewriter takes over on `isFresh`.
+            const isStreamingAsst = isLastAsst && stream.isLoading && !isPending;
+            const reactKey = slotKeysRef.current[i] ?? `fallback-${i}`;
+            const liveTimeline =
+              keyedTimeline ?? (isLastAsst ? activity.inFlight : undefined);
+            // Pin the latest non-null timeline by slot, then read back from
+            // the cache. Closes the one-render race window where both
+            // `keyedTimeline` and `activity.inFlight` are momentarily
+            // undefined.
+            if (liveTimeline) {
+              lastTimelineBySlotRef.current.set(reactKey, liveTimeline);
+            }
+            const timeline =
+              liveTimeline ?? lastTimelineBySlotRef.current.get(reactKey);
+            // Activity Panel narrates the multi-agent system. Chitchat is
+            // a single supervisor LLM call with nothing to narrate — render
+            // panels only for delegate-mode turns.
+            const showPanel =
+              isAssistant && !!timeline && timeline.mode === "delegate";
+            const panelIsLive = !keyedTimeline && isLastAsst && stream.isLoading;
             return (
-              <div key={m.id ?? i}>
-                {timeline ? (
+              <div key={reactKey}>
+                {showPanel && timeline ? (
                   <ActivityPanel
                     timeline={timeline}
-                    defaultOpen={isAssistant && m.id === latestAssistantId}
+                    forceActive={panelIsLive}
+                    defaultOpen={!isPending && m.id === latestAssistantId}
                   />
                 ) : null}
-                <MessageBubble
-                  msg={m}
-                  onEdit={
-                    isUser && raw && activeThreadId
-                      ? (next) => handleEdit(raw, next)
-                      : undefined
-                  }
-                  siblings={siblings}
-                  disableEdit={stream.isLoading || !!approval}
-                  isFresh={isFreshAsst}
-                  isStreaming={isStreamingAsst}
-                />
+                {isPending ? null : (
+                  <MessageBubble
+                    msg={m}
+                    onEdit={
+                      isUser && raw && activeThreadId
+                        ? (next) => handleEdit(raw, next)
+                        : undefined
+                    }
+                    siblings={siblings}
+                    disableEdit={stream.isLoading || !!approval}
+                    isFresh={isFreshAsst}
+                    isStreaming={isStreamingAsst}
+                  />
+                )}
               </div>
             );
           })}
 
           {approval ? <HitlApprovalCard payload={approval} onResume={resume} /> : null}
-          {/* In-flight activity panel: shown while the supervisor is mid-run
-              and its final AIMessage hasn't landed yet. The post-completion
-              panel renders inline above its assistant bubble in the loop above. */}
-          {stream.isLoading && !approval && activity.inFlight ? (
-            <ActivityPanel timeline={activity.inFlight} forceActive />
-          ) : null}
-          {/* Fallback skeleton for the brief window before router_decided lands. */}
-          {stream.isLoading &&
-          !approval &&
-          !activity.inFlight &&
-          !showInitialSkeleton ? (
-            <AssistantTypingSkeleton />
-          ) : null}
+          {/* Typing dots: shown after every user submit while the supervisor
+              is between "received the message" and "has something to render"
+              (either an ActivityPanel + pending slot for delegate, or a
+              streaming AIMessageChunk for chitchat). Gating on "last message
+              role is user" guarantees this fires for every turn, not only
+              the first. */}
+          {showInitialSkeleton ? null : (
+            <TypingIndicatorSlot
+              active={
+                stream.isLoading &&
+                !approval &&
+                messages.length > 0 &&
+                messages[messages.length - 1].role === "user"
+              }
+            />
+          )}
 
           {stream.error ? (
             <div style={S.errorBox}>
@@ -416,24 +513,66 @@ function EmptyHero() {
   );
 }
 
-function AssistantTypingSkeleton() {
+/**
+ * Wrapper around AssistantTypingDots. Unmounts the moment `active` flips
+ * false — the panel or streaming bubble that replaces the dots already
+ * fades itself in, so there's no value in keeping the dots around for an
+ * exit transition (it just reads as lag once content has started rendering).
+ */
+function TypingIndicatorSlot({ active }: { active: boolean }) {
+  if (!active) return null;
+  return <AssistantTypingDots />;
+}
+
+/**
+ * Lightweight "assistant is typing" indicator: three staggered pulsing dots
+ * in a chip the same shape as a real assistant bubble. Fires on every turn
+ * (not just the first) while the supervisor is between user submit and
+ * either router_decided (delegate path → ActivityPanel takes over) or the
+ * first AIMessageChunk landing (chitchat path → streaming bubble takes over).
+ */
+function AssistantTypingDots() {
   return (
-    <div style={{ padding: "10px 0" }} aria-live="polite" aria-label="Assistant is responding">
-      <div style={{
-        maxWidth: "82%",
-        padding: "14px 16px",
-        background: "var(--bg-elev)",
-        border: "1px solid var(--border-soft)",
-        borderRadius: "calc(var(--radius-lg) + 4px)",
-        borderTopLeftRadius: 6,
-      }}>
-        <div className="shimmer" style={{ height: 10, width: "70%", marginBottom: 8 }} />
-        <div className="shimmer" style={{ height: 10, width: "55%", marginBottom: 8 }} />
-        <div className="shimmer" style={{ height: 10, width: "40%" }} />
+    <div
+      className="fade-in"
+      style={ST.row}
+      aria-live="polite"
+      aria-label="Assistant is responding"
+    >
+      <div style={ST.chip}>
+        <span style={{ ...ST.dot, animationDelay: "0ms" }} />
+        <span style={{ ...ST.dot, animationDelay: "150ms" }} />
+        <span style={{ ...ST.dot, animationDelay: "300ms" }} />
       </div>
     </div>
   );
 }
+
+const ST: Record<string, CSSProperties> = {
+  row: {
+    display: "flex",
+    justifyContent: "flex-start",
+    padding: "10px 0",
+  },
+  chip: {
+    display: "inline-flex",
+    alignItems: "center",
+    gap: 5,
+    padding: "10px 14px",
+    background: "var(--bg-elev)",
+    border: "1px solid var(--border-soft)",
+    borderRadius: "calc(var(--radius-lg) + 4px)",
+    borderTopLeftRadius: 6,
+  },
+  dot: {
+    width: 6,
+    height: 6,
+    borderRadius: 999,
+    background: "var(--fg-muted)",
+    display: "inline-block",
+    animation: "typingDot 1.2s ease-in-out infinite",
+  },
+};
 
 function ThreadLoadingSkeleton() {
   const rows: Array<{ side: "right" | "left"; widths: string[] }> = [

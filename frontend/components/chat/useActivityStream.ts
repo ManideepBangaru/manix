@@ -20,9 +20,9 @@ import {
  *     buffer is implicitly closed by `final_emitted`; nothing extra to do.
  *
  * Anti-jitter:
- *   - Live `subagent_chunk` deltas are coalesced via rAF, not per-event
+ *   - Live custom events are coalesced via a short setTimeout, not per-event
  *     `setState`. The hook exposes a stable `pushCustomEvent(ev)` the caller
- *     wires straight into `onCustomEvent` — the rAF batching is internal.
+ *     wires straight into `onCustomEvent` — the batching is internal.
  *   - The map identity stays stable across re-renders unless events
  *     actually changed: shallow-comparing the previous output map is too
  *     much work, so we use the reducer's input arrays as memo keys.
@@ -53,7 +53,7 @@ export interface UseActivityStreamResult {
   pushCustomEvent: (data: unknown) => void;
 }
 
-const FLUSH_INTERVAL_MS = 50; // ~20fps for chunk batching — enough to feel live, cheap enough that React isn't doing per-token reconciliation
+const FLUSH_INTERVAL_MS = 50; // ~20fps event batching — enough to feel live, cheap enough that React isn't doing per-event reconciliation
 
 export function useActivityStream(
   activityLog: ActivityLogEntry[] | undefined,
@@ -86,19 +86,11 @@ export function useActivityStream(
   }, []);
 
   // NOTE: we deliberately do NOT clear `eventsRef` on the trailing edge of
-  // `isLoading`. Doing so loses chunks that arrived for a `call_id` whose
-  // `subagent_started` activity_log entry was still in transit at the moment
-  // the run completed — the reducer drops chunks whose row doesn't yet exist,
-  // and relies on later reduces (when the log catches up) to replay the
-  // buffered events. Premature clearing leaves `livePreview` empty whenever
-  // `subagent_finished.content` is also missing or delayed, which produces
-  // the "panel expands but no thoughts stream" failure mode.
-  //
-  // Memory cost: bounded by realistic session length (each chunk is a few
-  // dozen bytes; even a chatty multi-turn session is a few MB). Acceptable
-  // for v1. If long-lived sessions become an issue, prune events whose
-  // `call_id` appears in a completed `subagent_finished` entry with a
-  // non-empty `content` — but only then, not on `isLoading` flip.
+  // `isLoading`. Doing so would lose tool-call chips whose `subagent_started`
+  // activity_log entry was still in transit at the moment the run completed —
+  // the reducer drops tool-call events whose row doesn't yet exist, and relies
+  // on later reduces (when the log catches up) to replay the buffered events.
+  // Memory cost is bounded for v1 session lengths.
 
   // Coerce log entries defensively — stream.values.activity_log is typed
   // as unknown[] in practice because the supervisor state schema isn't
@@ -155,21 +147,8 @@ function coerceCustomEvent(data: unknown): ActivityCustomEvent | null {
     return null;
   }
   if (o.kind === "subagent_chunk") {
-    if (
-      typeof o.call_id === "string" &&
-      typeof o.agent_name === "string" &&
-      typeof o.agent_id === "string" &&
-      typeof o.delta === "string"
-    ) {
-      return {
-        kind: "subagent_chunk",
-        call_id: o.call_id,
-        agent_name: o.agent_name,
-        agent_id: o.agent_id,
-        delta: o.delta,
-        node: typeof o.node === "string" ? o.node : null,
-      };
-    }
+    // ADR-0001: subagent text deltas are no longer emitted by the backend and
+    // intentionally not surfaced if a stale stream replays them.
     return null;
   }
   if (o.kind === "subagent_tool_call") {

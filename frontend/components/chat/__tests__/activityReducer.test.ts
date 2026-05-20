@@ -64,10 +64,11 @@ describe("reduceActivity", () => {
     expect(t!.mode).toBe("delegate");
     expect(t!.agentCount).toBe(1);
     expect(t!.toolCount).toBe(1);
-    expect(t!.subagents[0].finalContent).toBe("Here is the answer about X.");
+    // ADR-0001: panel narrates *how*, not *what* — no answer text on the row.
+    // Cold-load symmetry: tool chips project from the persisted transcript.
+    expect(t!.subagents[0].status).toBe("complete");
+    expect(t!.subagents[0].durationMs).toBe(4980);
     expect(t!.subagents[0].tools[0].toolName).toBe("web_search");
-    // Cold-load: live preview hydrates from persisted content.
-    expect(t!.subagents[0].livePreview.length).toBeGreaterThan(0);
   });
 
   it("keeps the in-flight turn under IN_FLIGHT until final_emitted lands", () => {
@@ -95,7 +96,7 @@ describe("reduceActivity", () => {
     expect(timelines.get(IN_FLIGHT)!.subagents[0].status).toBe("running");
   });
 
-  it("merges live custom events into the in-flight subagent row", () => {
+  it("merges live tool-call events into the in-flight subagent row and dedupes", () => {
     const log: ActivityLogEntry[] = [
       {
         kind: "router_decided",
@@ -115,20 +116,22 @@ describe("reduceActivity", () => {
       },
     ];
     const events: CustomEvent[] = [
-      { kind: "subagent_chunk", call_id: "c1", agent_name: "a", agent_id: "a-id", delta: "Hello ", node: "agent" },
-      { kind: "subagent_chunk", call_id: "c1", agent_name: "a", agent_id: "a-id", delta: "world!", node: "agent" },
       { kind: "subagent_tool_call", call_id: "c1", agent_name: "a", agent_id: "a-id", tool_call_id: "tc-1", tool_name: "web_search", args: { q: "hi" } },
       // Duplicate tool_call_id should be deduped.
       { kind: "subagent_tool_call", call_id: "c1", agent_name: "a", agent_id: "a-id", tool_call_id: "tc-1", tool_name: "web_search", args: { q: "hi" } },
     ];
     const timelines = reduceActivity(log, events);
     const row = timelines.get(IN_FLIGHT)!.subagents[0];
-    expect(row.livePreview).toContain("Hello world!");
     expect(row.tools).toHaveLength(1);
     expect(row.tools[0].argsPreview).toContain("hi");
   });
 
-  it("renders a chitchat turn with no subagents", () => {
+  // NOTE: chitchat timelines are produced by the reducer but **not rendered**
+  // by <ActivityPanel/> — Chat.tsx gates panel rendering on `mode === "delegate"`.
+  // This test verifies the reducer's data shape remains correct so cold-load
+  // semantics and downstream consumers (LangSmith export, debug tooling) keep
+  // working uniformly across modes.
+  it("produces a chitchat-mode timeline with no subagents", () => {
     const log: ActivityLogEntry[] = [
       {
         kind: "router_decided",
@@ -191,9 +194,9 @@ describe("reduceActivity", () => {
       { kind: "subagent_started", ts: ts(10), stage: 0, call_id: "c1", agent_name: "a", agent_id: "a-id", task: "t" },
     ];
     const events: CustomEvent[] = [
-      { kind: "subagent_chunk", call_id: "ghost", agent_name: "x", agent_id: "x", delta: "ignored", node: null },
+      { kind: "subagent_tool_call", call_id: "ghost", agent_name: "x", agent_id: "x", tool_call_id: "ignored", tool_name: "noop", args: null },
     ];
     const row = reduceActivity(log, events).get(IN_FLIGHT)!.subagents[0];
-    expect(row.livePreview).toBe("");
+    expect(row.tools).toHaveLength(0);
   });
 });
