@@ -129,6 +129,28 @@ export function Chat({ threadId, threadTitle }: Props) {
     if (messages.length > 0) setHasRendered(true);
   }, [messages.length]);
 
+  // Track which assistant message IDs existed at mount / when the thread was
+  // first loaded, so the typewriter only fires on freshly-streamed messages —
+  // never when re-opening a thread or switching threads.
+  const seenAtLoadRef = useRef<Set<string>>(new Set());
+  const lastThreadRef = useRef<string | null>(null);
+  useEffect(() => {
+    const t = threadId ?? null;
+    if (t !== lastThreadRef.current) {
+      lastThreadRef.current = t;
+      seenAtLoadRef.current = new Set(
+        messages.filter((m) => m.role === "assistant" && m.id).map((m) => m.id as string),
+      );
+      return;
+    }
+    // Same thread, seed once when messages first arrive (e.g. cold thread load).
+    if (seenAtLoadRef.current.size === 0 && messages.length > 0) {
+      seenAtLoadRef.current = new Set(
+        messages.filter((m) => m.role === "assistant" && m.id).map((m) => m.id as string),
+      );
+    }
+  }, [threadId, messages]);
+
   const interruptValue = (stream as unknown as { interrupt?: { value?: unknown } }).interrupt?.value;
   const approval = isToolApproval(interruptValue) ? interruptValue : null;
 
@@ -257,6 +279,10 @@ export function Chat({ threadId, threadTitle }: Props) {
             const raw = m.id ? rawById.get(m.id) : undefined;
             const siblings = isUser && raw ? buildSiblingNav(raw) : undefined;
             const timeline = isAssistant ? activity.getByMessageId(m.id) : undefined;
+            const isFreshAsst =
+              isAssistant && !!m.id && !seenAtLoadRef.current.has(m.id);
+            const isLastAsst = isAssistant && i === messages.length - 1;
+            const isStreamingAsst = isLastAsst && stream.isLoading;
             return (
               <div key={m.id ?? i}>
                 {timeline ? <ActivityPanel timeline={timeline} /> : null}
@@ -269,6 +295,8 @@ export function Chat({ threadId, threadTitle }: Props) {
                   }
                   siblings={siblings}
                   disableEdit={stream.isLoading || !!approval}
+                  isFresh={isFreshAsst}
+                  isStreaming={isStreamingAsst}
                 />
               </div>
             );

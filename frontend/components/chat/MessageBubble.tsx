@@ -23,9 +23,13 @@ interface Props {
   onEdit?: (newContent: string) => Promise<void> | void;
   siblings?: SiblingNav;
   disableEdit?: boolean;
+  /** When true, reveal the assistant content with a typewriter effect. */
+  isFresh?: boolean;
+  /** When true, the upstream run is still streaming this message — disable typewriter and just show content. */
+  isStreaming?: boolean;
 }
 
-export function MessageBubble({ msg, onEdit, siblings, disableEdit }: Props) {
+export function MessageBubble({ msg, onEdit, siblings, disableEdit, isFresh, isStreaming }: Props) {
   if (msg.role === "tool" || msg.role === "system") return null;
   const isUser = msg.role === "user";
   if (isUser) {
@@ -38,7 +42,7 @@ export function MessageBubble({ msg, onEdit, siblings, disableEdit }: Props) {
       />
     );
   }
-  return <AssistantBubble content={msg.content} />;
+  return <AssistantBubble content={msg.content} isFresh={!!isFresh} isStreaming={!!isStreaming} />;
 }
 
 // ── user bubble (right-aligned) ──────────────────────────────────────────────
@@ -167,7 +171,17 @@ function BranchNav({ b }: { b: SiblingNav }) {
 
 // ── assistant bubble (left-aligned) ──────────────────────────────────────────
 
-function AssistantBubble({ content }: { content: string }) {
+function AssistantBubble({
+  content,
+  isFresh,
+  isStreaming,
+}: {
+  content: string;
+  isFresh: boolean;
+  isStreaming: boolean;
+}) {
+  const rendered = useTypewriter(content, isFresh && !isStreaming);
+  const showCaret = isStreaming || rendered.length < content.length;
   return (
     <article style={S.rowAsst}>
       <div style={{ display: "flex", flexDirection: "column", gap: 6, maxWidth: "82%" }}>
@@ -177,12 +191,55 @@ function AssistantBubble({ content }: { content: string }) {
         </div>
         <div style={S.asstBubble}>
           <div className="markdown">
-            <ReactMarkdown remarkPlugins={[remarkGfm]}>{content || ""}</ReactMarkdown>
+            <ReactMarkdown remarkPlugins={[remarkGfm]}>{rendered || ""}</ReactMarkdown>
+            {showCaret ? <span style={S.streamCaret} aria-hidden>▍</span> : null}
           </div>
         </div>
       </div>
     </article>
   );
+}
+
+/**
+ * Reveal `content` progressively when `enabled` is true; otherwise return the
+ * full string immediately. Driven by setInterval at ~60fps, advancing a fixed
+ * character budget per tick so longer responses don't outpace the user's
+ * reading speed. Resets cleanly if `content` changes mid-animation
+ * (defensive — happens when the supervisor rewrites the message).
+ */
+function useTypewriter(content: string, enabled: boolean): string {
+  const [out, setOut] = useState<string>(() => (enabled ? "" : content));
+  const idxRef = useRef<number>(enabled ? 0 : content.length);
+  const sourceRef = useRef<string>(content);
+
+  useEffect(() => {
+    if (!enabled) {
+      idxRef.current = content.length;
+      sourceRef.current = content;
+      setOut(content);
+      return;
+    }
+    if (sourceRef.current !== content) {
+      // Content changed mid-stream — restart from current position so we
+      // never go backwards but always catch the new tail.
+      sourceRef.current = content;
+      if (idxRef.current > content.length) idxRef.current = content.length;
+    }
+    if (idxRef.current >= content.length) {
+      setOut(content);
+      return;
+    }
+    const STEP_CHARS = 4;       // chars per tick
+    const TICK_MS = 16;         // ~60fps; combined ≈ 250 chars/sec
+    const id = window.setInterval(() => {
+      idxRef.current = Math.min(content.length, idxRef.current + STEP_CHARS);
+      setOut(content.slice(0, idxRef.current));
+      if (idxRef.current >= content.length) window.clearInterval(id);
+    }, TICK_MS);
+    return () => window.clearInterval(id);
+  }, [content, enabled]);
+
+  return out;
 }
 
 function autosize(el: HTMLTextAreaElement) {
@@ -215,6 +272,13 @@ const S: Record<string, CSSProperties> = {
     width: 16, height: 16, borderRadius: 5,
     background: "var(--accent-soft)", color: "var(--accent)",
     display: "grid", placeItems: "center",
+  },
+  streamCaret: {
+    display: "inline-block",
+    marginLeft: 2,
+    color: "var(--accent)",
+    animation: "pulse 1.1s ease-in-out infinite",
+    transform: "translateY(2px)",
   },
   iconBtnXS: {
     width: 24, height: 24, borderRadius: 6, color: "var(--fg-subtle)",
