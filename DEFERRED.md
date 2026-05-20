@@ -10,7 +10,40 @@ This file tracks scope intentionally postponed from v1.0. Each item has:
 
 ---
 
+## Current shipped baseline
+
+We are past v1.0. Treat the items below as deferred *from this baseline*, not from the original scaffold:
+
+- **v1.0** — initial scaffold (supervisor + deepagent subagents + HITL + PostgresSaver + control plane + chat UI).
+- **v1.1 (shipped)** — Router-Plan-Dispatch supervisor: structured `PlanLLM { stages: list[list[TaskSpec]] }`, parallel fan-out via `Send` edges, direct `invoke_subagent` dispatch with isolated `checkpoint_ns=sub:<name>:<call_id>`. Entries below that reference "v1.1 supports sequential multi-stage delegation" mean *this is already shipped*.
+- **v1.2 (shipped)** — Activity Timeline: `activity_log` channel + persisted subagent transcripts (capped 120 msgs / 4 KB each) + frontend `ActivityTimeline.tsx` / `SubagentCard.tsx`. Entries below referencing "v1.2 ships persisted subagent transcripts" mean *this is already shipped*.
+- **Lock-config-per-thread (partially shipped)** — version snapshot + drift warning is live; full historical replay is still in this file (see v1.5 section below).
+
+Anything below that does *not* contradict the above is still deferred.
+
+---
+
 ## v1.5 — Routing & Discovery
+
+### Typed inter-stage data channel
+
+**Why deferred.** Supervisor v1.1 supports sequential multi-stage delegation, but stage B receives its dependency on stage A's output only via the router LLM **inlining** what A is expected to produce into B's `task` string. This works for small 2-stage chains and avoids a typed handoff format and a synthesis LLM call, but is brittle for long chains and loses the actual output (B gets the *expected* shape, not A's real reply).
+
+**Trigger.** Any of: chains regularly reach 3+ stages; routing eval shows B-side answers diverge from what A actually produced; users explicitly request "use *that* output, verbatim".
+
+**Plan.** Add a `stage_outputs: dict[int, list[SubResult]]` state slot. `stage_runner` for stage N reads `stage_outputs[0..N-1]` and either (a) renders A's actual content into B's task before dispatch, or (b) introduces typed placeholders in the task spec (`{{stage_0.movie_agent}}`) resolved server-side. Option (a) is simpler and stays in the router's mental model.
+
+**Schema hooks.** None required — `Plan` / `SubResult` shapes already round-trip via state.
+
+### Live token streaming inside running subagent cards
+
+**Why deferred.** Supervisor v1.2 ships persisted subagent transcripts that appear when each subagent finishes — already a big jump over v1.1's opaque "thinking…" state. Adding *live token-by-token* streaming inside a running card requires the frontend to subscribe to `messages-tuple` stream mode with `subgraphs: true` and filter by `metadata.checkpoint_ns === "sub:<agent>:<call_id>"`. Possible but a meaningful piece of plumbing — defer until users say the post-finish appearance feels too late.
+
+**Trigger.** Subagent runs regularly take >10s and users want intermediate visibility; or HITL approval flows feel disorienting because the card hasn't shown progress before pausing.
+
+**Plan.** Enable `streamMode: ["values", "messages-tuple"]` with `subgraphs: true` in `useStream`. In `ActivityTimeline`, parse the namespaced message tuples and feed them to the matching open `SubagentCard` via a `liveMessages` prop keyed by `call_id`. Render token deltas inside a "live" section above the (eventually-persisted) transcript. On finish, the persisted transcript replaces the live buffer.
+
+**Schema hooks.** None required — purely a frontend addition.
 
 ### Semantic-search-then-delegate routing
 

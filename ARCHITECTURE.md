@@ -1,8 +1,8 @@
-# Personal Agent Harness — Architecture v1.0
+# Personal Agent Harness — Architecture
 
-**Status:** Locked. Ready for implementation.
+**Status:** v1.0 design locked; **shipped through v1.2** (Router-Plan-Dispatch supervisor + Activity Timeline) on branch `build-v0.3`. Subsequent design changes are tracked in the **Design changelog** at the bottom of this file.
 **Audience:** future you, future Claude, any engineer joining the project.
-**Companion docs:** `CLAUDE.md` (terse facts + conventions), `DEFERRED.md` (postponed scope).
+**Companion docs:** `CLAUDE.md` (terse facts + conventions), `DEFERRED.md` (postponed scope), `README.md` (current status + next-phase summary).
 
 ---
 
@@ -539,3 +539,50 @@ GET    /providers                   # list of supported providers + their models
 **Impact.** Renamed import + parameter (`prompt` → `system_prompt`). HITL wrapper, checkpointer plumbing, parallel/sequential tool-call semantics, and `transfer_to_*` pattern are unchanged. Pin floors tightened to 1.x with semver caps.
 
 **Classification.** Tweak — no topology change; one call site touched.
+
+### 2026-05-12 — Supervisor v1.1: Router-Plan-Dispatch
+
+**Change.** Supervisor replaced from `langchain.agents.create_agent` (ReAct loop with `transfer_to_<name>` tools) to an explicit `langgraph.StateGraph` with six nodes: `router` → (`chitchat` | `stage_runner` → `run_subagent` ⇉ `collect_stage` → … → `emit_final`). Subagents are no longer exposed as supervisor tools; they're dispatched directly via `harness.subagent_dispatch.invoke_subagent` under an isolated `checkpoint_ns = sub:<agent>:<call_id>`.
+
+**Why.** Two user-observed bugs in v1.0:
+
+1. *Supervisor re-polished subagent responses.* The ReAct loop ran an extra LLM turn after the `transfer_to_<name>` tool returned, rewriting the specialist's answer. The new `emit_final` node is non-LLM and emits the subagent's content verbatim (single subagent: passthrough; multi: `## <name>` sections, no paraphrasing).
+2. *Duplicate "user" bubble appeared in the chat thread.* In v1.0 the subagent was invoked with `{"messages": [HumanMessage(task)]}` on the parent's `thread_id` with default `checkpoint_ns=""` → the subagent's internal Human turn was written into the same `messages` channel the UI streams. Setting a distinct `checkpoint_ns` per call isolates the subagent's message channel; only `chitchat` and `emit_final` ever append to the supervisor `messages`.
+
+Also adds a `chitchat` node so the supervisor can answer greetings/meta questions without forcing delegation, and preserves parallel + sequential multi-subagent execution via typed `stages` (outer list = sequential; inner list = parallel via `Send`).
+
+**Impact.**
+
+- `backend/src/harness/supervisor.py` rebuilt (public API `build_supervisor` / `make_supervisor_graph` unchanged).
+- `backend/src/harness/subagent_as_tool.py` removed; logic moved to new `backend/src/harness/subagent_dispatch.py`.
+- New `backend/src/harness/router_prompt.py` (`PlanLLM` / `TaskSpecLLM` Pydantic schemas + router/chitchat system prompts).
+- `harness.models.SupervisorState` updated to carry `plan` / `stage_index` / `stage_results`.
+- Locked invariants preserved: shared `PostgresSaver`, HITL `interrupt()` across the supervisor↔subagent boundary, lock-config-per-thread (version snapshot logic moved verbatim into `subagent_dispatch`), LangSmith per-agent project tagging, naive list-all registry build.
+- Time-travel UX improves — supervisor `messages` is now strictly Human / AI(final).
+
+**Classification.** Refactor — topology rewritten, but external API surface (`langgraph.json` graph factory, control plane, frontend SDK calls) is unchanged.
+
+**Deferred.** Typed inter-stage data channel (router currently inlines stage-A's expected output into stage-B's `task` string). See `DEFERRED.md`.
+
+### 2026-05-12 — Supervisor v1.2: Activity Timeline
+
+**Change.** Added an append-only `activity_log` channel to `SupervisorState`. Each node (`router`, `chitchat`, `stage_runner`, `run_subagent`, `collect_stage`, `emit_final`) writes structured `ActivityEvent` entries describing what it did. Subagents' final transcripts (their internal messages — tool calls, intermediate AI turns, results) are captured at the end of `invoke_subagent` and travel back inside the `subagent_finished` event, capped at 120 messages / 4 KB per message.
+
+Frontend gains `ActivityTimeline.tsx` + `SubagentCard.tsx`. Each assistant message renders a collapsible "Activity" card beneath it showing the router decision, every dispatched subagent (one card each), and on expand each subagent's transcript. The in-progress turn's timeline renders above the typing skeleton with the currently-running card open by default.
+
+**Why.** Make the team's reasoning visible. Users couldn't see *which* specialist answered, *why* the supervisor routed there, or *what* a specialist did internally before producing its final answer. With multi-agent fan-out (v1.1) this gap got worse — a multi-section answer gave no way to see what each specialist did in parallel. Persisting in supervisor state (not just live custom events) means reopening a thread still shows the timeline.
+
+**Impact.**
+
+- `backend/src/harness/models.py` — `SupervisorState` gains `activity_log` channel; new `ActivityEvent*` TypedDicts.
+- `backend/src/harness/supervisor.py` — every node emits `activity_log` writes; final `AIMessage`s now carry explicit ids that activity events reference for turn pairing.
+- `backend/src/harness/subagent_dispatch.py` — `invoke_subagent` returns serialized transcript (capped) alongside content.
+- `frontend/components/chat/ActivityTimeline.tsx`, `frontend/components/chat/SubagentCard.tsx` — new.
+- `frontend/components/chat/Chat.tsx` — slices `activity_log` per turn (pairs by AIMessage id), renders timeline under each assistant turn + the live in-progress turn.
+- `frontend/app/globals.css` — `pulse` keyframes for the running-status dot.
+
+No DB migration. No new dependency. HITL, time travel, lock-config-per-thread, LangSmith — untouched.
+
+**Classification.** Tweak — additive state channel + frontend components; existing flows unchanged.
+
+**Deferred.** Live token-by-token streaming inside running subagent cards (would require subgraph-namespaced `messages-tuple` filtering on the frontend). Current behavior: subagent transcript appears the moment the subagent finishes; before that, the card shows a "thinking…" shimmer.

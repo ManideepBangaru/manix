@@ -144,9 +144,108 @@ class SupervisorSettings(BaseModel):
 # ---------------------------------------------------------------------------
 
 
-class SupervisorState(TypedDict):
+class SupervisorState(TypedDict, total=False):
+    """Supervisor v1.2 (Router-Plan-Dispatch + Activity Timeline) graph state.
+
+    - ``messages``: the only channel rendered as chat bubbles by the UI. Only
+      ``chitchat`` and ``emit_final`` append here. Subagent internals never
+      land here (they live under ``checkpoint_ns = sub:<agent>:<call_id>``).
+    - ``plan``: serialized router decision. ``stages`` is a list of stages
+      (sequential); each stage is a list of ``{agent_name, task, call_id}``
+      tasks (parallel within the stage). ``call_id`` is sealed at router
+      time so HITL resume reuses the same subagent checkpoint namespace.
+    - ``stage_index``: which stage is currently dispatching.
+    - ``stage_results``: accumulates ``{agent_name, agent_id, content,
+      call_id, stage, transcript}`` across all stages. Reducer = list
+      concat. Read by ``emit_final`` to build the verbatim passthrough.
+    - ``activity_log``: append-only structured timeline of how the team
+      answered each turn. Rendered as a collapsible card under each
+      assistant message. See ``ActivityEvent`` below.
+    """
+
     messages: Annotated[list[BaseMessage], add_messages]
-    pending_tool_calls: list[dict[str, Any]] | None
+    plan: dict[str, Any] | None
+    stage_index: int
+    stage_results: list[dict[str, Any]]
+    activity_log: list[dict[str, Any]]
+
+
+# ---------------------------------------------------------------------------
+# Activity log event shapes (rendered as collapsible cards in the chat UI)
+# ---------------------------------------------------------------------------
+
+
+class SerializedMessage(TypedDict, total=False):
+    """Minimal message shape the activity timeline UI consumes.
+
+    A LangChain ``BaseMessage`` projected down to what the frontend renders.
+    Anything richer (additional_kwargs, response_metadata, usage_metadata)
+    stays in the LangSmith trace.
+    """
+
+    role: Literal["human", "ai", "tool", "system"]
+    content: str
+    name: str | None
+    tool_calls: list[dict[str, Any]] | None
+    tool_call_id: str | None
+
+
+class ActivityEventRouterDecided(TypedDict):
+    kind: Literal["router_decided"]
+    ts: str  # iso8601
+    mode: Literal["chitchat", "delegate"]
+    rationale: str
+    stages: list[list[dict[str, Any]]]  # mirrors plan.stages
+
+
+class ActivityEventStageStarted(TypedDict):
+    kind: Literal["stage_started"]
+    ts: str
+    stage_index: int
+
+
+class ActivityEventSubagentStarted(TypedDict):
+    kind: Literal["subagent_started"]
+    ts: str
+    stage: int
+    call_id: str
+    agent_name: str
+    agent_id: str
+    task: str
+
+
+class ActivityEventSubagentFinished(TypedDict, total=False):
+    kind: Literal["subagent_finished"]
+    ts: str
+    stage: int
+    call_id: str
+    agent_name: str
+    agent_id: str
+    content: str
+    transcript: list[SerializedMessage]
+    transcript_truncated: bool
+    duration_ms: int
+
+
+class ActivityEventStageFinished(TypedDict):
+    kind: Literal["stage_finished"]
+    ts: str
+    stage_index: int
+
+
+class ActivityEventFinalEmitted(TypedDict):
+    kind: Literal["final_emitted"]
+    ts: str
+    message_id: str
+    mode: Literal["delegate"]
+    source_agents: list[str]
+
+
+class ActivityEventChitchatReplied(TypedDict):
+    kind: Literal["chitchat_replied"]
+    ts: str
+    message_id: str
+    mode: Literal["chitchat"]
 
 
 class SupervisorConfigurable(TypedDict, total=False):
