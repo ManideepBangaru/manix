@@ -26,6 +26,8 @@ from harness.models import (
     AgentConfigUpdate,
     AgentMcpServerCreate,
     AgentSkillAssignment,
+    SubSubagentCreate,
+    SubSubagentPatch,
     TestAgentRequest,
 )
 from harness.subagent_factory import (
@@ -335,6 +337,182 @@ def _jsonb(value: object) -> str:
     return json.dumps(value)
 
 
+async def _bump_agent_version_if_exists(aid: str, conn: Any) -> bool:
+    """Increment ``agent_configs.version`` for sub-resource mutations.
+
+    Returns True if a row was updated, False if the agent doesn't exist (so
+    the caller can 404). Mirrors the pattern at ``update_agent``, extracted
+    so sub-sub-agent mutations bump version consistently.
+    """
+    result = await conn.execute(
+        text(
+            "UPDATE agent_configs SET version = version + 1 "
+            "WHERE id = :id RETURNING id"
+        ),
+        {"id": aid},
+    )
+    return result.first() is not None
+
+
+# ---- Sub-sub-agents --------------------------------------------------------
+
+
+async def list_sub_subagents(request: Request) -> Response:
+    aid = request.path_params["id"]
+    async with connection() as conn:
+        rows = (
+            await conn.execute(
+                text(
+                    "SELECT name, description, system_prompt, tools "
+                    "FROM agent_sub_subagents WHERE agent_id = :id ORDER BY name"
+                ),
+                {"id": aid},
+            )
+        ).mappings().all()
+    return ok(
+        [
+            {
+                "name": r["name"],
+                "description": r["description"],
+                "system_prompt": r["system_prompt"],
+                "tools": list(r["tools"] or []),
+            }
+            for r in rows
+        ]
+    )
+
+
+async def add_sub_subagent(request: Request) -> Response:
+    aid = request.path_params["id"]
+    parsed = await parse_body(request, SubSubagentCreate)
+    if isinstance(parsed, JSONResponse):
+        return parsed
+    body: SubSubagentCreate = parsed  # type: ignore[assignment]
+    user_id = current_user_id(request)
+
+    async with transaction() as conn:
+        owner = (
+            await conn.execute(
+                text("SELECT owner_id FROM agent_configs WHERE id = :id"),
+                {"id": aid},
+            )
+        ).first()
+        if owner is None:
+            return err("not found", 404)
+        if owner[0] != user_id:
+            return err("forbidden", 403)
+
+        await conn.execute(
+            text(
+                """
+                INSERT INTO agent_sub_subagents (agent_id, name, description, system_prompt, tools)
+                VALUES (:a, :n, :d, :p, CAST(:t AS jsonb))
+                ON CONFLICT (agent_id, name) DO UPDATE
+                  SET description = EXCLUDED.description,
+                      system_prompt = EXCLUDED.system_prompt,
+                      tools = EXCLUDED.tools
+                """
+            ),
+            {
+                "a": aid,
+                "n": body.name,
+                "d": body.description,
+                "p": body.system_prompt,
+                "t": _jsonb(body.tools),
+            },
+        )
+        await _bump_agent_version_if_exists(aid, conn)
+    invalidate_subagent(aid)
+    return ok(
+        {
+            "agent_id": aid,
+            "name": body.name,
+            "description": body.description,
+            "system_prompt": body.system_prompt,
+            "tools": body.tools,
+        },
+        201,
+    )
+
+
+async def update_sub_subagent(request: Request) -> Response:
+    aid = request.path_params["id"]
+    name = request.path_params["name"]
+    parsed = await parse_body(request, SubSubagentPatch)
+    if isinstance(parsed, JSONResponse):
+        return parsed
+    body: SubSubagentPatch = parsed  # type: ignore[assignment]
+    user_id = current_user_id(request)
+
+    fields = body.model_dump(exclude_unset=True)
+    if not fields:
+        return err("no fields to update", 400)
+
+    sets: list[str] = []
+    params: dict[str, object] = {"a": aid, "n": name}
+    for k, v in fields.items():
+        if k == "tools":
+            sets.append("tools = CAST(:tools AS jsonb)")
+            params["tools"] = _jsonb(v)
+        else:
+            sets.append(f"{k} = :{k}")
+            params[k] = v
+
+    async with transaction() as conn:
+        owner = (
+            await conn.execute(
+                text("SELECT owner_id FROM agent_configs WHERE id = :id"),
+                {"id": aid},
+            )
+        ).first()
+        if owner is None:
+            return err("not found", 404)
+        if owner[0] != user_id:
+            return err("forbidden", 403)
+
+        result = await conn.execute(
+            text(
+                f"UPDATE agent_sub_subagents SET {', '.join(sets)} "
+                "WHERE agent_id = :a AND name = :n RETURNING name"
+            ),
+            params,
+        )
+        if result.first() is None:
+            return err("sub-subagent not found", 404)
+        await _bump_agent_version_if_exists(aid, conn)
+    invalidate_subagent(aid)
+    return ok({"agent_id": aid, "name": name})
+
+
+async def delete_sub_subagent(request: Request) -> Response:
+    aid = request.path_params["id"]
+    name = request.path_params["name"]
+    user_id = current_user_id(request)
+    async with transaction() as conn:
+        owner = (
+            await conn.execute(
+                text("SELECT owner_id FROM agent_configs WHERE id = :id"),
+                {"id": aid},
+            )
+        ).first()
+        if owner is None:
+            return err("not found", 404)
+        if owner[0] != user_id:
+            return err("forbidden", 403)
+
+        result = await conn.execute(
+            text(
+                "DELETE FROM agent_sub_subagents WHERE agent_id = :a AND name = :n"
+            ),
+            {"a": aid, "n": name},
+        )
+        if result.rowcount == 0:
+            return err("sub-subagent not found", 404)
+        await _bump_agent_version_if_exists(aid, conn)
+    invalidate_subagent(aid)
+    return ok({"deleted": name})
+
+
 # ---- Test panel ------------------------------------------------------------
 
 
@@ -375,6 +553,7 @@ async def test_agent(request: Request) -> Response:
         cfg["skills"] = saved["skills"]
         cfg["mcps"] = saved["mcps"]
         cfg["builtins"] = saved["builtins"]
+        cfg["sub_subagents"] = saved.get("sub_subagents", [])
 
     started = time.monotonic()
     try:
@@ -427,4 +606,8 @@ routes: list[Route] = [
     Route("/agents/{id}/tools", list_agent_tools, methods=["GET"]),
     Route("/agents/{id}/tools", attach_tool, methods=["POST"]),
     Route("/agents/{id}/tools/{tool_name}", detach_tool, methods=["DELETE"]),
+    Route("/agents/{id}/sub-subagents", list_sub_subagents, methods=["GET"]),
+    Route("/agents/{id}/sub-subagents", add_sub_subagent, methods=["POST"]),
+    Route("/agents/{id}/sub-subagents/{name}", update_sub_subagent, methods=["PATCH"]),
+    Route("/agents/{id}/sub-subagents/{name}", delete_sub_subagent, methods=["DELETE"]),
 ]

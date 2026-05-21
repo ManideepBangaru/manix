@@ -132,6 +132,34 @@ class AgentBuiltinTool(BaseModel):
     config: dict[str, Any] = Field(default_factory=dict)
 
 
+class SubSubagentCreate(BaseModel):
+    """User-defined deepagent helper attached to a parent agent.
+
+    Tool names must resolve through ``harness.tools.builtin.REGISTRY`` (web_search,
+    python_exec, http_get for v1.5). Unknown names are silently skipped at
+    compile time — see ``resolve_builtin_tools``.
+    """
+
+    name: str
+    description: str
+    system_prompt: str
+    tools: list[str] = Field(default_factory=list)
+
+
+class SubSubagentPatch(BaseModel):
+    description: str | None = None
+    system_prompt: str | None = None
+    tools: list[str] | None = None
+
+
+class SubSubagent(BaseModel):
+    agent_id: UUID
+    name: str
+    description: str
+    system_prompt: str
+    tools: list[str] = Field(default_factory=list)
+
+
 class TestAgentRequest(BaseModel):
     """Payload for POST /agents/test — runs an unsaved config in isolation.
 
