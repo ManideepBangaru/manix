@@ -160,6 +160,65 @@ def test_agent_crud_roundtrip(client: TestClient) -> None:
 
 
 # ---------------------------------------------------------------------------
+# /agents/{id}/sub-subagents — CRUD + version-bump invariant
+# ---------------------------------------------------------------------------
+
+
+def test_sub_subagent_crud_bumps_version(client: TestClient) -> None:
+    """Mutations on /agents/{id}/sub-subagents must bump the parent's version.
+
+    The lock-config-per-thread snapshot logic treats version bumps as the
+    signal that an agent's behaviour changed — sub-sub-agents are part of
+    that surface, so create/update/delete here must increment, matching the
+    contract that skills/MCPs/tools mutations also bump version.
+    """
+    r = client.post("/agents", json=_agent_payload(name="route-test-sub-subagent"))
+    assert r.status_code == 201, r.text
+    aid = r.json()["id"]
+    assert r.json()["version"] == 1
+
+    try:
+        r = client.get(f"/agents/{aid}/sub-subagents")
+        assert r.status_code == 200
+        assert r.json() == []
+
+        r = client.post(
+            f"/agents/{aid}/sub-subagents",
+            json={
+                "name": "letterboxd-helper",
+                "description": "Scrape Letterboxd.",
+                "system_prompt": "You scrape Letterboxd pages.",
+                "tools": ["web_search", "http_get"],
+            },
+        )
+        assert r.status_code == 201, r.text
+        assert r.json()["name"] == "letterboxd-helper"
+
+        r = client.get(f"/agents/{aid}")
+        assert r.json()["version"] == 2
+
+        r = client.get(f"/agents/{aid}/sub-subagents")
+        assert r.status_code == 200
+        assert len(r.json()) == 1
+        assert r.json()[0]["tools"] == ["web_search", "http_get"]
+
+        r = client.patch(
+            f"/agents/{aid}/sub-subagents/letterboxd-helper",
+            json={"description": "Updated."},
+        )
+        assert r.status_code == 200
+        r = client.get(f"/agents/{aid}")
+        assert r.json()["version"] == 3
+
+        r = client.delete(f"/agents/{aid}/sub-subagents/letterboxd-helper")
+        assert r.status_code == 200
+        r = client.get(f"/agents/{aid}")
+        assert r.json()["version"] == 4
+    finally:
+        client.delete(f"/agents/{aid}")
+
+
+# ---------------------------------------------------------------------------
 # /skills — list + full CRUD round-trip
 # ---------------------------------------------------------------------------
 
