@@ -11,6 +11,9 @@
 #              frontend env (NEXT_PUBLIC_API_URL=http://localhost:2024) works
 #              unchanged.
 #   frontend   Next.js 15 chat + admin
+#   memory-server  Standalone MCP memory server (apps/memory-server). Owns
+#                  Tiers 2–4 of the memory architecture. See
+#                  docs/adr/0001-memory-as-standalone-mcp-server.md.
 #
 # Why Redis?
 #   `langgraph dev` is in-mem only and does not need it. The production
@@ -20,10 +23,22 @@
 #
 # Ollama lives on the host; the backend reaches it via host.docker.internal.
 # On Linux see the `extra_hosts` block below.
+#
+# `name: manix` pins the compose project so worktrees (different folder
+# names) share the same containers, networks, and named volumes as the main
+# checkout. Without it, each worktree would spin up parallel postgres/redis
+# instances and fight for port 5432.
 # =============================================================================
+
+name: manix
 
 services:
   postgres:
+    # NOTE: Step 1 only needs the memory database; pgvector lands in Step 2
+    # when document_interactions arrives. Keep the stock alpine image until
+    # then — swapping to pgvector/pgvector:pg16 against the existing pgdata
+    # volume risks musl→glibc collation issues (see memory plan D8 for the
+    # final Step-2 shape).
     image: postgres:16-alpine
     environment:
       POSTGRES_USER: harness
@@ -33,6 +48,11 @@ services:
       - "5432:5432"
     volumes:
       - pgdata:/var/lib/postgresql/data
+      # Initdb scripts run only on a fresh volume. Creates the `memory`
+      # database alongside `harness` so a clean `docker compose up` is
+      # self-bootstrapping. For existing volumes, create the DB manually:
+      #   docker exec manix-postgres-1 psql -U harness -d harness -c "CREATE DATABASE memory"
+      - ./ops/postgres/postgres-init.sh:/docker-entrypoint-initdb.d/10-init-memory.sh:ro
     healthcheck:
       test: ["CMD", "pg_isready", "-U", "harness"]
       interval: 5s
@@ -87,6 +107,36 @@ services:
       timeout: 3s
       retries: 30
       start_period: 30s
+
+  memory-server:
+    # ADR-0001: standalone MCP server, separate process from the harness. Runs
+    # on :8765 (FastMCP streamable HTTP at /mcp). Bearer-auth from env; the
+    # owner_user_id is derived from the token, never from tool args.
+    build:
+      context: ./apps/memory-server
+      dockerfile: Dockerfile
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      MEMORY_DATABASE_URL: postgresql://harness:harness@postgres:5432/memory
+      MEMORY_SERVER_HOST: 0.0.0.0
+      MEMORY_SERVER_PORT: "8765"
+      MEMORY_SERVER_BEARER_TOKEN: ${MEMORY_SERVER_BEARER_TOKEN:-dev-token-change-me}
+      MEMORY_SERVER_OWNER_ID: ${HARNESS_OWNER_ID:-me}
+      # On startup the server ensures the `memory` DB exists, applies pending
+      # migrations, and seeds the example facts iff the owner has none yet.
+      # Set to `false` once you've curated your own facts via direct SQL or
+      # the (Step 6) extractor.
+      MEMORY_AUTOSEED_IF_EMPTY: ${MEMORY_AUTOSEED_IF_EMPTY:-true}
+    ports:
+      - "8765:8765"
+    healthcheck:
+      test: ["CMD-SHELL", "python -c \"import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://localhost:8765/healthz', timeout=2).status==200 else 1)\""]
+      interval: 5s
+      timeout: 3s
+      retries: 30
+      start_period: 15s
 
   frontend:
     build:
