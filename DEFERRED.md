@@ -10,7 +10,39 @@ This file tracks scope intentionally postponed from v1.0. Each item has:
 
 ---
 
+## Current shipped baseline
+
+We are past v1.0. Treat the items below as deferred *from this baseline*, not from the original scaffold:
+
+- **v1.0** — initial scaffold (supervisor + deepagent subagents + HITL + PostgresSaver + control plane + chat UI).
+- **v1.1 (shipped)** — Router-Plan-Dispatch supervisor: structured `PlanLLM { stages: list[list[TaskSpec]] }`, parallel fan-out via `Send` edges, direct `invoke_subagent` dispatch with isolated `checkpoint_ns=sub:<name>:<call_id>`. Entries below that reference "v1.1 supports sequential multi-stage delegation" mean *this is already shipped*.
+- **v1.2 (shipped)** — Activity Timeline: `activity_log` channel + persisted subagent transcripts (capped 120 msgs / 4 KB each) + frontend `ActivityTimeline.tsx` / `SubagentCard.tsx`. Entries below referencing "v1.2 ships persisted subagent transcripts" mean *this is already shipped*.
+- **v1.5 (shipped)** — Sharper Orchestration: (a) `POST /agents/test` + inline Test panel, (b) user-configurable sub-sub-agents (`agent_sub_subagents` table + per-agent UI tab), (c) typed inter-stage data channel (`stage_outputs` reducer + `depends_on_stages` on `TaskSpecLLM` + server-side splicing in `fan_out`).
+- **Lock-config-per-thread (partially shipped)** — version snapshot + drift warning is live; full historical replay is still in this file (see v1.5 section below).
+
+Anything below that does *not* contradict the above is still deferred.
+
+---
+
 ## v1.5 — Routing & Discovery
+
+### ~~Typed inter-stage data channel~~ — shipped 2026-05-21
+
+**Status.** Shipped. `_SupervisorState` gains `stage_outputs: Annotated[dict[int, list[dict]], _merge_stage_outputs]`. `TaskSpecLLM` gains `depends_on_stages: list[int]`. `fan_out` splices upstream outputs into a dependent task at dispatch (`_splice_dependencies`, 8 KB per-stage cap, `[truncated]` marker on overflow). Stage outputs are filtered to the current plan's call_ids so prior-turn results don't leak into new-turn dispatches.
+
+### ~~Live token streaming inside running subagent cards~~ — withdrawn
+
+**Status.** Withdrawn by [ADR-0001](docs/adr/0001-subagent-panel-narrates-how-not-what.md). The direction was reversed: instead of plumbing live answer-tokens into the panel, subagent chat models are now tagged `nostream` so their tokens are explicitly omitted from `stream_mode="messages"`. The panel narrates the *how* (agents, stages, tool calls, timing), not the *what* (the answer). Reasoning-block streaming is the v1.5 replacement — see "Reasoning Stream" below.
+
+### Reasoning Stream — per-agent opt-in extended thinking
+
+**Why deferred.** ADR-0001 makes the Activity Panel status-only by default. For subagents whose work is mostly model-internal (not many tool calls), the panel can feel quiet during long runs. Surfacing the model's *reasoning* (Anthropic extended-thinking blocks, OpenAI reasoning summaries — both exposed by LangChain as `content_blocks` of type `"reasoning"`) is the principled way to add liveness without re-introducing answer-text duplication. Deferred because (a) it requires per-agent opt-in (real schema + UI), (b) most subagent models don't support it, (c) it adds latency and token cost, and (d) the v1.0 fix doesn't need it.
+
+**Trigger.** Any of: dogfooding shows the panel feels too quiet for non-tool-heavy subagents; users explicitly ask to see why an agent took 30s before answering; an agent's poor decisions can only be debugged by seeing its reasoning.
+
+**Plan.** Add `reasoning_enabled bool` and `reasoning_budget int?` columns to `agent_configs`. In `subagent_factory.py`, when `reasoning_enabled`, configure the model with provider-appropriate flags (e.g. `thinking={"type": "enabled", "budget_tokens": reasoning_budget}` for Anthropic) **before** applying the `nostream` tag. Extend `_emit_message_chunk` in `subagent_dispatch.py` to detect `content_blocks` of type `"reasoning"` on streamed chunks and emit a new `subagent_reasoning_chunk` event (call_id, delta, node) via the custom-event channel. Frontend reducer adds a `reasoningPreview: string` field to `SubagentRow`; `ActivityPanel` renders it inside the existing per-row container under the tool chips, with natural-growth cap matching the previously-defined ~360px rule (re-introduce the rule in CONTEXT.md when this ships). Agent-form UI gets a toggle + budget slider gated by provider capability detection.
+
+**Schema hooks.** None — additive columns on `agent_configs` only. ADR-0001 enforces that this is the *only* sanctioned path back to streaming text in the panel.
 
 ### Semantic-search-then-delegate routing
 
@@ -40,25 +72,13 @@ Supervisor prompt is updated to "always call `find_agent` first if you're unsure
 
 ## v1.5 — Subagent Configuration
 
-### User-configurable sub-sub-agents
+### ~~User-configurable sub-sub-agents~~ — shipped 2026-05-21
 
-**Why deferred.** The deepagent `subagents` parameter takes a list of `{name, description, prompt, tools}` — exposing this in the agent-config form means a nested form-within-a-form, plus tool-picker scoped to sub-sub-agent context. It's a UX rabbit hole for v1. The fixed defaults (`research-agent`, `summarizer`) cover the common cases.
+**Status.** Shipped. New `agent_sub_subagents` table (PK `(agent_id, name)`, tools stored as JSONB list of builtin REGISTRY names, ON DELETE CASCADE to parent). CRUD endpoints under `/agents/{id}/sub-subagents` (POST/PATCH/DELETE bump parent's `agent_configs.version` and call `invalidate_subagent`, consistent with how `agent_skills`/`agent_mcp_servers` mutations behave). Frontend gets a `"sub-agents"` tab and a `SubSubagents.tsx` editor. Tool picker is scoped to builtin tools only for v1.5; MCP/skill scoping deferred until a real use case lands.
 
-**Trigger.** User wants a domain-specific helper for one of their agents (e.g., a "letterboxd-scraper" sub-sub-agent inside the movie-recommender). Or fixed defaults stop being enough.
+### ~~Inline "Test" panel in agent-config form~~ — shipped 2026-05-21
 
-**Plan.** Add a `sub_subagents` table: `(parent_agent_id, name, description, prompt, tools_json)`. Frontend gets a "Sub-agents" tab in the agent-config form. The deepagent factory passes the sub-sub-agents list through to `create_deep_agent(subagents=[...])`.
-
-**Schema hooks.** None — clean additive table when the time comes.
-
-### Inline "Test" panel in agent-config form
-
-**Why deferred.** The save-switch-test-switch-back loop is annoying but not blocking for v1.
-
-**Trigger.** Iteration on system prompts feels slow.
-
-**Plan.** Add a side panel to `/agents/[id]` that runs a one-shot conversation against an in-memory build of the current (unsaved) form state. Backend exposes `POST /agents/test` accepting a full agent config payload, building the deepagent transiently, running one user message, returning the response. No persistence.
-
-**Schema hooks.** None.
+**Status.** Shipped. `POST /agents/test` accepts a full unsaved config (+ optional `agent_id` to layer in saved skills/MCPs/builtins/sub-sub-agents) and one `message`, builds the deepagent transiently via `subagent_factory.build_transient` (no cache, no DB write, `require_tool_approval=False`), returns `{content, elapsed_ms}`. UI: collapsible panel at the bottom of `AgentForm` reading current form state. 60-second wall-clock timeout; `init_chat_model` ValueErrors mapped to 400.
 
 ---
 

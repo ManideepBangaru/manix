@@ -1,6 +1,7 @@
 "use client";
 
-import { useState, type FormEvent, type KeyboardEvent } from "react";
+import { useRef, useState, type CSSProperties, type FormEvent, type KeyboardEvent } from "react";
+import { Icons } from "@/components/icons";
 
 interface Props {
   onSend: (text: string) => void;
@@ -9,6 +10,14 @@ interface Props {
 
 export function Composer({ onSend, disabled }: Props) {
   const [value, setValue] = useState("");
+  const ref = useRef<HTMLTextAreaElement>(null);
+
+  function grow() {
+    const el = ref.current;
+    if (!el) return;
+    el.style.height = "auto";
+    el.style.height = Math.min(el.scrollHeight, 220) + "px";
+  }
 
   function submit(e: FormEvent) {
     e.preventDefault();
@@ -16,6 +25,7 @@ export function Composer({ onSend, disabled }: Props) {
     if (!text || disabled) return;
     onSend(text);
     setValue("");
+    requestAnimationFrame(grow);
   }
 
   function onKey(e: KeyboardEvent<HTMLTextAreaElement>) {
@@ -26,28 +36,96 @@ export function Composer({ onSend, disabled }: Props) {
   }
 
   return (
-    <form onSubmit={submit} className="border-t border-border bg-bg p-3">
-      <div className="flex items-end gap-2">
-        <textarea
-          value={value}
-          onChange={(e) => setValue(e.target.value)}
-          onKeyDown={onKey}
-          rows={1}
-          placeholder="Ask the supervisor anything…"
-          className="flex-1 resize-none rounded-md border border-border bg-bg px-3 py-2 text-sm focus:outline-none focus:ring-1 focus:ring-accent"
-          disabled={disabled}
-        />
-        <button
-          type="submit"
-          disabled={disabled || !value.trim()}
-          className="rounded-md bg-accent px-4 py-2 text-sm font-medium text-bg disabled:opacity-50"
-        >
-          Send
-        </button>
+    <form onSubmit={submit} style={S.wrap}>
+      <div style={S.composer}>
+        <div style={S.top}>
+          <textarea
+            ref={ref}
+            value={value}
+            onChange={(e) => { setValue(e.target.value); grow(); }}
+            onKeyDown={onKey}
+            rows={1}
+            placeholder="Ask the supervisor anything…"
+            style={S.input}
+            disabled={disabled}
+          />
+        </div>
+        <div style={S.bar}>
+          <div style={{ display: "flex", gap: 4, alignItems: "center" }}>
+            <button type="button" style={S.iconBtn} title="Attach"><Icons.Clip size={15} /></button>
+            <button type="button" style={S.iconBtn} title="Slash command"><Icons.Bolt size={15} /></button>
+            <div style={S.routeChip}>
+              <Icons.Sparkle size={11} />
+              <span>auto-route</span>
+              <Icons.ChevronD size={11} />
+            </div>
+          </div>
+          <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+            <span className="mono" style={{ fontSize: 11, color: "var(--fg-subtle)" }}>
+              <kbd style={S.kbd}>⏎</kbd> send · <kbd style={S.kbd}>⇧⏎</kbd> newline
+            </span>
+            <button
+              type="submit"
+              disabled={disabled || !value.trim()}
+              style={{ ...S.primaryBtn, opacity: value.trim() && !disabled ? 1 : 0.5 }}
+            >
+              <Icons.Send size={14} /> Send
+            </button>
+          </div>
+        </div>
       </div>
-      <p className="mt-1 text-xs text-muted">
-        Enter to send · Shift+Enter for newline
-      </p>
     </form>
   );
 }
+
+const S: Record<string, CSSProperties> = {
+  wrap: {
+    position: "sticky", bottom: 0,
+    padding: "12px 0 16px",
+    background: "linear-gradient(180deg, transparent, var(--bg) 40%)",
+  },
+  composer: {
+    border: "1px solid var(--border)",
+    background: "var(--bg-elev)",
+    borderRadius: "var(--radius-lg)",
+    boxShadow: "0 4px 16px -8px color-mix(in oklab, black 30%, transparent)",
+    overflow: "hidden",
+  },
+  top: { padding: "12px 14px 6px" },
+  input: {
+    width: "100%", resize: "none", border: 0, outline: 0,
+    background: "transparent", color: "var(--fg)",
+    fontSize: 14, lineHeight: 1.55, minHeight: 24,
+  },
+  bar: {
+    display: "flex", alignItems: "center", justifyContent: "space-between",
+    padding: "6px 10px 8px",
+    borderTop: "1px solid var(--border-soft)",
+  },
+  routeChip: {
+    display: "inline-flex", alignItems: "center", gap: 6,
+    padding: "4px 8px",
+    borderRadius: 999,
+    color: "var(--accent)", fontSize: 11.5, fontWeight: 500,
+    background: "var(--accent-soft)",
+  },
+  iconBtn: {
+    width: 28, height: 28, borderRadius: 7, color: "var(--fg-muted)",
+    display: "inline-flex", alignItems: "center", justifyContent: "center",
+  },
+  primaryBtn: {
+    display: "inline-flex", alignItems: "center", gap: 6,
+    padding: "7px 14px",
+    background: "var(--accent)", color: "var(--accent-fg)",
+    borderRadius: "var(--radius)",
+    fontSize: 13, fontWeight: 600,
+  },
+  kbd: {
+    display: "inline-block",
+    padding: "0px 5px",
+    border: "1px solid var(--border-soft)",
+    borderRadius: 4,
+    background: "var(--bg-sunken)",
+    fontSize: 10,
+  },
+};

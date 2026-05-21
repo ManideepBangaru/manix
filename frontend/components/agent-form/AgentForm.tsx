@@ -9,11 +9,20 @@ import {
   type Agent,
   type ProviderInfo,
 } from "@/lib/control-plane";
-import { Field, buttonCls, ghostBtnCls, inputCls } from "@/components/ui/Field";
+import {
+  Field,
+  Select,
+  Switch,
+  ghostBtnStyle,
+  inputStyle,
+  primaryBtnStyle,
+} from "@/components/ui/Field";
 import { toast } from "@/components/ui/Toast";
+import { TestPanel } from "@/components/agent-form/TestPanel";
 
 interface Props {
   initial?: Agent;
+  hideActions?: boolean;
 }
 
 type Form = {
@@ -38,7 +47,7 @@ const blank: Form = {
   subagent_enabled: true,
 };
 
-export function AgentForm({ initial }: Props) {
+export function AgentForm({ initial, hideActions }: Props) {
   const router = useRouter();
   const [form, setForm] = useState<Form>(initial ? toForm(initial) : blank);
   const [providers, setProviders] = useState<ProviderInfo[]>([]);
@@ -71,106 +80,103 @@ export function AgentForm({ initial }: Props) {
   const providerInfo = providers.find((p) => p.id === form.provider);
 
   return (
-    <div className="space-y-4">
-      <Field label="Name">
-        <input
-          className={inputCls}
-          value={form.name}
-          onChange={(e) => set("name", e.target.value)}
-          placeholder="movie-recommender"
-        />
-      </Field>
+    <div>
+      <div style={{ display: "grid", gridTemplateColumns: "repeat(2, 1fr)", gap: "0 20px" }}>
+        <Field label="Display name">
+          <input
+            style={inputStyle}
+            value={form.name}
+            onChange={(e) => set("name", e.target.value)}
+            placeholder="movie-recommender"
+          />
+        </Field>
+        <Field label="Visibility">
+          <Select
+            value={form.visibility}
+            onChange={(v) => set("visibility", v as Form["visibility"])}
+          >
+            <option value="private">private</option>
+            <option value="unlisted">unlisted</option>
+            <option value="public">public</option>
+          </Select>
+        </Field>
+        <Field
+          label="Provider"
+          hint={providerInfo && !providerInfo.configured ? "API key not set" : undefined}
+        >
+          <Select
+            value={form.provider}
+            onChange={(v) => {
+              const p = providers.find((x) => x.id === v);
+              set("provider", v);
+              if (p && p.models[0]) set("model", p.models[0]);
+            }}
+          >
+            {providers.length === 0 ? <option value={form.provider}>{form.provider}</option> : null}
+            {providers.map((p) => (
+              <option key={p.id} value={p.id}>
+                {p.name}{p.configured ? "" : " (no key)"}
+              </option>
+            ))}
+          </Select>
+        </Field>
+        <Field label="Model" hint="Suggested: claude-sonnet-4-5 for engineering tasks.">
+          <Select value={form.model} onChange={(v) => set("model", v)} mono>
+            {(providerInfo?.models ?? [form.model]).map((m) => (
+              <option key={m} value={m}>{m}</option>
+            ))}
+          </Select>
+        </Field>
+      </div>
 
       <Field label="Description" hint="Used by the supervisor when deciding to delegate.">
         <textarea
-          className={inputCls}
+          style={{ ...inputStyle, resize: "vertical" }}
           rows={2}
           value={form.description}
           onChange={(e) => set("description", e.target.value)}
         />
       </Field>
 
-      <div className="grid grid-cols-2 gap-3">
-        <Field
-          label="Provider"
-          hint={providerInfo && !providerInfo.configured ? "API key not set" : undefined}
-        >
-          <select
-            className={inputCls}
-            value={form.provider}
-            onChange={(e) => {
-              const p = providers.find((x) => x.id === e.target.value);
-              set("provider", e.target.value);
-              if (p && p.models[0]) set("model", p.models[0]);
-            }}
-          >
-            {providers.map((p) => (
-              <option key={p.id} value={p.id}>
-                {p.name}{p.configured ? "" : " (no key)"}
-              </option>
-            ))}
-          </select>
-        </Field>
-        <Field label="Model">
-          <select
-            className={inputCls}
-            value={form.model}
-            onChange={(e) => set("model", e.target.value)}
-          >
-            {(providerInfo?.models ?? [form.model]).map((m) => (
-              <option key={m} value={m}>{m}</option>
-            ))}
-          </select>
-        </Field>
-      </div>
-
-      <Field label="System prompt">
+      <Field label="System prompt" hint="What this agent does and the policies it must follow.">
         <textarea
-          className={inputCls + " font-mono"}
-          rows={8}
+          style={{ ...inputStyle, fontFamily: "var(--font-mono)", lineHeight: 1.6, resize: "vertical" }}
+          rows={10}
           value={form.system_prompt}
           onChange={(e) => set("system_prompt", e.target.value)}
         />
       </Field>
 
-      <div className="grid grid-cols-2 gap-3">
-        <Field label="Visibility">
-          <select
-            className={inputCls}
-            value={form.visibility}
-            onChange={(e) => set("visibility", e.target.value as Form["visibility"])}
-          >
-            <option value="private">private</option>
-            <option value="unlisted">unlisted</option>
-            <option value="public">public</option>
-          </select>
-        </Field>
-        <div className="flex flex-col justify-end gap-1.5 text-sm">
-          <label className="inline-flex items-center gap-2">
-            <input
-              type="checkbox"
-              checked={form.require_tool_approval}
-              onChange={(e) => set("require_tool_approval", e.target.checked)}
-            />
-            Require tool approval (HITL)
-          </label>
-          <label className="inline-flex items-center gap-2">
-            <input
-              type="checkbox"
-              checked={form.subagent_enabled}
-              onChange={(e) => set("subagent_enabled", e.target.checked)}
-            />
-            Subagent enabled
-          </label>
-        </div>
+      <div style={{ display: "grid", gridTemplateColumns: "repeat(2, 1fr)", gap: "0 20px" }}>
+        <Switch
+          label="Require tool approval (HITL)"
+          hint="Pauses execution before destructive tools so a human can confirm."
+          on={form.require_tool_approval}
+          onChange={(v) => set("require_tool_approval", v)}
+        />
+        <Switch
+          label="Enabled in routing"
+          hint="When off, the supervisor will not route to this agent."
+          on={form.subagent_enabled}
+          onChange={(v) => set("subagent_enabled", v)}
+        />
       </div>
 
-      <div className="flex items-center gap-2 pt-2">
-        <button onClick={save} disabled={saving || !form.name} className={buttonCls}>
-          {saving ? "Saving…" : initial ? "Save changes" : "Create"}
-        </button>
-        <button onClick={() => router.back()} className={ghostBtnCls}>Cancel</button>
-      </div>
+      {!hideActions ? (
+        <div style={{ display: "flex", gap: 8, paddingTop: 8 }}>
+          <button onClick={save} disabled={saving || !form.name} style={primaryBtnStyle}>
+            {saving ? "Saving…" : initial ? "Save changes" : "Create"}
+          </button>
+          <button onClick={() => router.back()} style={ghostBtnStyle}>Cancel</button>
+        </div>
+      ) : null}
+
+      <TestPanel
+        agentId={initial?.id}
+        provider={form.provider}
+        model={form.model}
+        systemPrompt={form.system_prompt}
+      />
     </div>
   );
 }

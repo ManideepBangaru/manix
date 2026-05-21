@@ -83,6 +83,50 @@ def test_list_agents(client: TestClient) -> None:
     assert isinstance(r.json(), list)
 
 
+def test_test_agent_validates_payload(client: TestClient) -> None:
+    """POST /agents/test rejects missing required fields with 422."""
+    r = client.post("/agents/test", json={})
+    assert r.status_code == 422
+
+
+def test_test_agent_returns_final_message(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """POST /agents/test compiles a transient agent and returns its reply.
+
+    Patches ``build_transient`` to return a fake graph so the test doesn't
+    require an LLM API key. Validates the route shape end-to-end: request
+    parsing, hydration, invocation, and response packaging.
+    """
+    from langchain_core.messages import AIMessage
+
+    class _FakeGraph:
+        async def ainvoke(
+            self, state: dict[str, Any], config: Any | None = None, **_kw: Any
+        ) -> dict[str, Any]:
+            return {"messages": [*state["messages"], AIMessage(content="ok-from-fake")]}
+
+    async def _fake_build(_cfg: dict[str, Any]) -> Any:
+        return _FakeGraph()
+
+    monkeypatch.setattr("harness.control_plane.agents.build_transient", _fake_build)
+
+    r = client.post(
+        "/agents/test",
+        json={
+            "provider": "anthropic",
+            "model": "claude-haiku-4-5-20251001",
+            "system_prompt": "You are a smoke test.",
+            "message": "hi",
+        },
+    )
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["content"] == "ok-from-fake"
+    assert isinstance(body["elapsed_ms"], int)
+    assert body["elapsed_ms"] >= 0
+
+
 def test_agent_crud_roundtrip(client: TestClient) -> None:
     # CREATE
     r = client.post("/agents", json=_agent_payload(name="route-test-agent-crud"))
@@ -113,6 +157,65 @@ def test_agent_crud_roundtrip(client: TestClient) -> None:
         # DELETE — always run, even on assertion failure
         r = client.delete(f"/agents/{aid}")
         assert r.status_code == 200
+
+
+# ---------------------------------------------------------------------------
+# /agents/{id}/sub-subagents — CRUD + version-bump invariant
+# ---------------------------------------------------------------------------
+
+
+def test_sub_subagent_crud_bumps_version(client: TestClient) -> None:
+    """Mutations on /agents/{id}/sub-subagents must bump the parent's version.
+
+    The lock-config-per-thread snapshot logic treats version bumps as the
+    signal that an agent's behaviour changed — sub-sub-agents are part of
+    that surface, so create/update/delete here must increment, matching the
+    contract that skills/MCPs/tools mutations also bump version.
+    """
+    r = client.post("/agents", json=_agent_payload(name="route-test-sub-subagent"))
+    assert r.status_code == 201, r.text
+    aid = r.json()["id"]
+    assert r.json()["version"] == 1
+
+    try:
+        r = client.get(f"/agents/{aid}/sub-subagents")
+        assert r.status_code == 200
+        assert r.json() == []
+
+        r = client.post(
+            f"/agents/{aid}/sub-subagents",
+            json={
+                "name": "letterboxd-helper",
+                "description": "Scrape Letterboxd.",
+                "system_prompt": "You scrape Letterboxd pages.",
+                "tools": ["web_search", "http_get"],
+            },
+        )
+        assert r.status_code == 201, r.text
+        assert r.json()["name"] == "letterboxd-helper"
+
+        r = client.get(f"/agents/{aid}")
+        assert r.json()["version"] == 2
+
+        r = client.get(f"/agents/{aid}/sub-subagents")
+        assert r.status_code == 200
+        assert len(r.json()) == 1
+        assert r.json()[0]["tools"] == ["web_search", "http_get"]
+
+        r = client.patch(
+            f"/agents/{aid}/sub-subagents/letterboxd-helper",
+            json={"description": "Updated."},
+        )
+        assert r.status_code == 200
+        r = client.get(f"/agents/{aid}")
+        assert r.json()["version"] == 3
+
+        r = client.delete(f"/agents/{aid}/sub-subagents/letterboxd-helper")
+        assert r.status_code == 200
+        r = client.get(f"/agents/{aid}")
+        assert r.json()["version"] == 4
+    finally:
+        client.delete(f"/agents/{aid}")
 
 
 # ---------------------------------------------------------------------------

@@ -96,6 +96,28 @@ def invalidate_subagent(agent_id: UUID | str) -> None:
     _cache.pop(str(agent_id), None)
 
 
+async def hydrate_for_test(agent_id: UUID | str) -> dict[str, Any] | None:
+    """Load a saved agent's full config without compiling (POST /agents/test).
+
+    Wraps :func:`_load_agent_full` for cross-module use. The caller overrides
+    core fields (provider, model, system_prompt, model_params) on the returned
+    dict before passing it to :func:`build_transient`.
+    """
+    return await _load_agent_full(str(agent_id))
+
+
+async def build_transient(cfg: dict[str, Any]) -> Any:
+    """Compile a deepagent from an in-memory config dict — no DB, no caching.
+
+    Used by ``POST /agents/test`` to iterate on prompts without saving. Forces
+    ``require_tool_approval=False`` so the run never interrupts (HITL is
+    deliberately bypassed in test mode; the test panel UX is one-shot).
+    Caller must supply every key :func:`_load_agent_full` returns.
+    """
+    cfg = {**cfg, "require_tool_approval": False}
+    return await _compile(cfg)
+
+
 # ---------------------------------------------------------------------------
 # Loading config rows
 # ---------------------------------------------------------------------------
@@ -143,11 +165,30 @@ async def _load_agent_full(agent_id: str) -> dict[str, Any] | None:
             )
         ).mappings().all()
 
+        sub_subagents = (
+            await conn.execute(
+                text(
+                    "SELECT name, description, system_prompt, tools "
+                    "FROM agent_sub_subagents WHERE agent_id = :id ORDER BY name"
+                ),
+                {"id": agent_id},
+            )
+        ).mappings().all()
+
         return {
             **dict(row),
             "skills": [(r["skill_id"], r["load_mode"]) for r in skills],
             "mcps": [dict(r) for r in mcps],
             "builtins": [(r["tool_name"], dict(r["config"] or {})) for r in builtins],
+            "sub_subagents": [
+                {
+                    "name": r["name"],
+                    "description": r["description"],
+                    "system_prompt": r["system_prompt"],
+                    "tools": list(r["tools"] or []),
+                }
+                for r in sub_subagents
+            ],
         }
 
 
@@ -265,7 +306,19 @@ async def _compile(cfg: dict[str, Any]) -> Any:
         instructions = f"{instructions}\n\n{bundle.instruction_appendix}".strip()
 
     # 5. Build the deepagent
+    # `nostream` tag keeps subagent answer tokens out of the outer messages
+    # stream so they don't double up with the supervisor's emit_final bubble.
+    # See docs/adr/0001-subagent-panel-narrates-how-not-what.md.
+    #
+    # We set ``tags`` on the BaseChatModel directly rather than wrapping with
+    # ``.with_config(tags=...)``: deepagents' ``resolve_model`` only treats
+    # bare BaseChatModel instances as already-resolved, and would otherwise
+    # try to re-init the RunnableBinding wrapper as a string spec.
     model = _build_model(cfg["provider"], cfg["model"], cfg["model_params"] or {})
+    existing_tags: list[str] = list(getattr(model, "tags", None) or [])
+    if "nostream" not in existing_tags:
+        existing_tags.append("nostream")
+    model.tags = existing_tags  # type: ignore[assignment]
 
     # Per-invocation persistence (LangChain default for tool-wrapped subagents):
     # omit the checkpointer so the subagent inherits the supervisor's at runtime.
@@ -279,7 +332,7 @@ async def _compile(cfg: dict[str, Any]) -> Any:
         tools=tools,
         system_prompt=instructions,
         model=model,
-        subagents=default_subagents(),
+        subagents=_merge_sub_subagents(default_subagents(), cfg.get("sub_subagents") or []),
     )
 
     # Preload virtual filesystem files via the deepagent's "files" state slot.
@@ -287,6 +340,40 @@ async def _compile(cfg: dict[str, Any]) -> Any:
         graph = _attach_initial_files(graph, bundle.initial_files)
 
     return graph
+
+
+def _merge_sub_subagents(
+    defaults: list[dict[str, Any]],
+    user: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Combine built-in defaults with user-configured sub-sub-agents.
+
+    User entries override defaults on name collision (e.g. user redefines
+    "research-agent"). Tool names are resolved via the builtin REGISTRY at
+    this point — unknown names are silently dropped to avoid crashing the
+    parent agent on a stale config.
+    """
+    user_compiled: list[dict[str, Any]] = []
+    user_names: set[str] = set()
+    for entry in user:
+        name = entry.get("name", "")
+        if not name:
+            continue
+        user_names.add(name)
+        tool_names: list[str] = list(entry.get("tools") or [])
+        resolved = resolve_builtin_tools([(t, {}) for t in tool_names])
+        if name in {d.get("name") for d in defaults}:
+            log.warning("sub_subagent.override_default", name=name)
+        user_compiled.append(
+            {
+                "name": name,
+                "description": entry.get("description", ""),
+                "system_prompt": entry.get("system_prompt", ""),
+                "tools": resolved,
+            }
+        )
+    surviving_defaults = [d for d in defaults if d.get("name") not in user_names]
+    return [*surviving_defaults, *user_compiled]
 
 
 def _attach_initial_files(graph: Any, files: dict[str, str]) -> Any:
