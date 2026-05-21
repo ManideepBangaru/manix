@@ -18,6 +18,7 @@ import {
   primaryBtnStyle,
 } from "@/components/ui/Field";
 import { toast } from "@/components/ui/Toast";
+import { TestPanel } from "@/components/agent-form/TestPanel";
 
 interface Props {
   initial?: Agent;
@@ -169,6 +170,13 @@ export function AgentForm({ initial, hideActions }: Props) {
           <button onClick={() => router.back()} style={ghostBtnStyle}>Cancel</button>
         </div>
       ) : null}
+
+      <TestPanel
+        agentId={initial?.id}
+        provider={form.provider}
+        model={form.model}
+        systemPrompt={form.system_prompt}
+      />
     </div>
   );
 }

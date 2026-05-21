@@ -96,6 +96,28 @@ def invalidate_subagent(agent_id: UUID | str) -> None:
     _cache.pop(str(agent_id), None)
 
 
+async def hydrate_for_test(agent_id: UUID | str) -> dict[str, Any] | None:
+    """Load a saved agent's full config without compiling (POST /agents/test).
+
+    Wraps :func:`_load_agent_full` for cross-module use. The caller overrides
+    core fields (provider, model, system_prompt, model_params) on the returned
+    dict before passing it to :func:`build_transient`.
+    """
+    return await _load_agent_full(str(agent_id))
+
+
+async def build_transient(cfg: dict[str, Any]) -> Any:
+    """Compile a deepagent from an in-memory config dict — no DB, no caching.
+
+    Used by ``POST /agents/test`` to iterate on prompts without saving. Forces
+    ``require_tool_approval=False`` so the run never interrupts (HITL is
+    deliberately bypassed in test mode; the test panel UX is one-shot).
+    Caller must supply every key :func:`_load_agent_full` returns.
+    """
+    cfg = {**cfg, "require_tool_approval": False}
+    return await _compile(cfg)
+
+
 # ---------------------------------------------------------------------------
 # Loading config rows
 # ---------------------------------------------------------------------------

@@ -17,6 +17,7 @@ We are past v1.0. Treat the items below as deferred *from this baseline*, not fr
 - **v1.0** — initial scaffold (supervisor + deepagent subagents + HITL + PostgresSaver + control plane + chat UI).
 - **v1.1 (shipped)** — Router-Plan-Dispatch supervisor: structured `PlanLLM { stages: list[list[TaskSpec]] }`, parallel fan-out via `Send` edges, direct `invoke_subagent` dispatch with isolated `checkpoint_ns=sub:<name>:<call_id>`. Entries below that reference "v1.1 supports sequential multi-stage delegation" mean *this is already shipped*.
 - **v1.2 (shipped)** — Activity Timeline: `activity_log` channel + persisted subagent transcripts (capped 120 msgs / 4 KB each) + frontend `ActivityTimeline.tsx` / `SubagentCard.tsx`. Entries below referencing "v1.2 ships persisted subagent transcripts" mean *this is already shipped*.
+- **v1.5 (shipped)** — Sharper Orchestration: (a) `POST /agents/test` + inline Test panel, (b) user-configurable sub-sub-agents (`agent_sub_subagents` table + per-agent UI tab), (c) typed inter-stage data channel (`stage_outputs` reducer + `depends_on_stages` on `TaskSpecLLM` + server-side splicing in `fan_out`).
 - **Lock-config-per-thread (partially shipped)** — version snapshot + drift warning is live; full historical replay is still in this file (see v1.5 section below).
 
 Anything below that does *not* contradict the above is still deferred.
@@ -25,15 +26,9 @@ Anything below that does *not* contradict the above is still deferred.
 
 ## v1.5 — Routing & Discovery
 
-### Typed inter-stage data channel
+### ~~Typed inter-stage data channel~~ — shipped 2026-05-21
 
-**Why deferred.** Supervisor v1.1 supports sequential multi-stage delegation, but stage B receives its dependency on stage A's output only via the router LLM **inlining** what A is expected to produce into B's `task` string. This works for small 2-stage chains and avoids a typed handoff format and a synthesis LLM call, but is brittle for long chains and loses the actual output (B gets the *expected* shape, not A's real reply).
-
-**Trigger.** Any of: chains regularly reach 3+ stages; routing eval shows B-side answers diverge from what A actually produced; users explicitly request "use *that* output, verbatim".
-
-**Plan.** Add a `stage_outputs: dict[int, list[SubResult]]` state slot. `stage_runner` for stage N reads `stage_outputs[0..N-1]` and either (a) renders A's actual content into B's task before dispatch, or (b) introduces typed placeholders in the task spec (`{{stage_0.movie_agent}}`) resolved server-side. Option (a) is simpler and stays in the router's mental model.
-
-**Schema hooks.** None required — `Plan` / `SubResult` shapes already round-trip via state.
+**Status.** Shipped. `_SupervisorState` gains `stage_outputs: Annotated[dict[int, list[dict]], _merge_stage_outputs]`. `TaskSpecLLM` gains `depends_on_stages: list[int]`. `fan_out` splices upstream outputs into a dependent task at dispatch (`_splice_dependencies`, 8 KB per-stage cap, `[truncated]` marker on overflow). Stage outputs are filtered to the current plan's call_ids so prior-turn results don't leak into new-turn dispatches.
 
 ### ~~Live token streaming inside running subagent cards~~ — withdrawn
 
@@ -77,25 +72,13 @@ Supervisor prompt is updated to "always call `find_agent` first if you're unsure
 
 ## v1.5 — Subagent Configuration
 
-### User-configurable sub-sub-agents
+### ~~User-configurable sub-sub-agents~~ — shipped 2026-05-21
 
-**Why deferred.** The deepagent `subagents` parameter takes a list of `{name, description, prompt, tools}` — exposing this in the agent-config form means a nested form-within-a-form, plus tool-picker scoped to sub-sub-agent context. It's a UX rabbit hole for v1. The fixed defaults (`research-agent`, `summarizer`) cover the common cases.
+**Status.** Shipped. New `agent_sub_subagents` table (PK `(agent_id, name)`, tools stored as JSONB list of builtin REGISTRY names, ON DELETE CASCADE to parent). CRUD endpoints under `/agents/{id}/sub-subagents` (POST/PATCH/DELETE bump parent's `agent_configs.version` and call `invalidate_subagent`, consistent with how `agent_skills`/`agent_mcp_servers` mutations behave). Frontend gets a `"sub-agents"` tab and a `SubSubagents.tsx` editor. Tool picker is scoped to builtin tools only for v1.5; MCP/skill scoping deferred until a real use case lands.
 
-**Trigger.** User wants a domain-specific helper for one of their agents (e.g., a "letterboxd-scraper" sub-sub-agent inside the movie-recommender). Or fixed defaults stop being enough.
+### ~~Inline "Test" panel in agent-config form~~ — shipped 2026-05-21
 
-**Plan.** Add a `sub_subagents` table: `(parent_agent_id, name, description, prompt, tools_json)`. Frontend gets a "Sub-agents" tab in the agent-config form. The deepagent factory passes the sub-sub-agents list through to `create_deep_agent(subagents=[...])`.
-
-**Schema hooks.** None — clean additive table when the time comes.
-
-### Inline "Test" panel in agent-config form
-
-**Why deferred.** The save-switch-test-switch-back loop is annoying but not blocking for v1.
-
-**Trigger.** Iteration on system prompts feels slow.
-
-**Plan.** Add a side panel to `/agents/[id]` that runs a one-shot conversation against an in-memory build of the current (unsaved) form state. Backend exposes `POST /agents/test` accepting a full agent config payload, building the deepagent transiently, running one user message, returning the response. No persistence.
-
-**Schema hooks.** None.
+**Status.** Shipped. `POST /agents/test` accepts a full unsaved config (+ optional `agent_id` to layer in saved skills/MCPs/builtins/sub-sub-agents) and one `message`, builds the deepagent transiently via `subagent_factory.build_transient` (no cache, no DB write, `require_tool_approval=False`), returns `{content, elapsed_ms}`. UI: collapsible panel at the bottom of `AgentForm` reading current form state. 60-second wall-clock timeout; `init_chat_model` ValueErrors mapped to 400.
 
 ---
 

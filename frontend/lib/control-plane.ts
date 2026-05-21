@@ -62,6 +62,24 @@ export const updateAgent = (id: string, body: Partial<Agent>) =>
 export const deleteAgent = (id: string) =>
   call<{ deleted: string }>(`/agents/${id}`, { method: "DELETE" });
 
+export interface TestAgentRequest {
+  agent_id?: string;
+  provider: string;
+  model: string;
+  model_params?: Json;
+  system_prompt: string;
+  message: string;
+}
+export interface TestAgentResponse {
+  content: string;
+  elapsed_ms: number;
+}
+export const testAgent = (body: TestAgentRequest) =>
+  call<TestAgentResponse>("/agents/test", {
+    method: "POST",
+    body: JSON.stringify(body),
+  });
+
 // ---- Skills ---------------------------------------------------------------
 
 export interface Skill {

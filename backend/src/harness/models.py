@@ -132,6 +132,22 @@ class AgentBuiltinTool(BaseModel):
     config: dict[str, Any] = Field(default_factory=dict)
 
 
+class TestAgentRequest(BaseModel):
+    """Payload for POST /agents/test — runs an unsaved config in isolation.
+
+    If ``agent_id`` is set, the saved skills/MCPs/builtins for that agent are
+    layered in; the four core fields below override whatever's persisted. If
+    ``agent_id`` is null the run uses no attachments.
+    """
+
+    agent_id: UUID | None = None
+    provider: Provider
+    model: str
+    model_params: dict[str, Any] = Field(default_factory=dict)
+    system_prompt: str
+    message: str
+
+
 class SupervisorSettings(BaseModel):
     user_id: str
     supervisor_model: str

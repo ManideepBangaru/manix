@@ -1,18 +1,25 @@
-"""Build the per-user supervisor graph (v1.1 — Router-Plan-Dispatch).
+"""Build the per-user supervisor graph (v1.5 — Router-Plan-Dispatch + typed inter-stage).
 
 Replaces the v1.0 ReAct ``create_agent`` supervisor with an explicit
 ``StateGraph`` that:
 
   1. **router**   — classifies the user turn (chitchat | delegate) and
                     plans the stages of subagent fan-out via structured output.
+                    Each task may carry ``depends_on_stages`` to reference an
+                    earlier stage's actual output (v1.5).
   2. **chitchat** — answers small talk / meta questions directly. Terminal.
   3. **stage_runner** — fans out the current stage as parallel ``Send``s to
-                        ``run_subagent``.
+                        ``run_subagent``. Before constructing each ``Send``,
+                        ``fan_out`` splices upstream stages' outputs into the
+                        dispatched task body for every ``depends_on_stages``
+                        reference (server-side inlining — v1.5).
   4. **run_subagent** — invokes one subagent under an isolated
                         ``checkpoint_ns`` (see ``subagent_dispatch``). Its
                         internal ``messages`` channel never lands in the
                         supervisor's ``messages`` (this is what kills the
-                        duplicate-user-turn bubble in the UI).
+                        duplicate-user-turn bubble in the UI). Also writes
+                        ``{stage: [{agent_name, call_id, content}]}`` into
+                        ``stage_outputs`` for downstream stages to splice.
   5. **collect_stage** — after all parallel subagents in the stage land,
                          either loops back to ``stage_runner`` (more stages)
                          or proceeds to ``emit_final``.
@@ -65,12 +72,64 @@ _TTL_SECONDS = 60
 # ---------------------------------------------------------------------------
 
 
+def _merge_stage_outputs(
+    left: dict[int, list[dict[str, Any]]] | None,
+    right: dict[int, list[dict[str, Any]]] | None,
+) -> dict[int, list[dict[str, Any]]]:
+    """Reducer for ``stage_outputs``: concat per-stage lists across Sends.
+
+    Each ``run_subagent`` Send returns ``{stage_idx: [single_result]}``.
+    LangGraph applies this reducer over all returns; the dict-merge with list
+    concat keeps every parallel subagent's output addressable by stage index,
+    in completion order. Order within a stage isn't used for splicing (the
+    downstream task sees `### <agent>` sections), so non-determinism here is
+    OK — same model as ``emit_final``.
+    """
+    out: dict[int, list[dict[str, Any]]] = dict(left or {})
+    for k, v in (right or {}).items():
+        out[k] = [*(out.get(k, [])), *v]
+    return out
+
+
 class _SupervisorState(TypedDict, total=False):
     messages: Annotated[list[BaseMessage], add_messages]
     plan: dict[str, Any] | None
     stage_index: int
     stage_results: Annotated[list[dict[str, Any]], operator.add]
+    stage_outputs: Annotated[dict[int, list[dict[str, Any]]], _merge_stage_outputs]
     activity_log: Annotated[list[dict[str, Any]], operator.add]
+
+
+_DEP_SPLICE_CAP = 8000  # bytes per referenced stage, mirrors v1.2 transcript cap
+
+
+def _splice_dependencies(
+    task_text: str,
+    deps: list[int],
+    completed: dict[int, list[dict[str, Any]]],
+) -> str:
+    """Append upstream-stage outputs to a task body for server-side inlining.
+
+    Each referenced stage appears as a ``Context from stage N:`` block; each
+    subagent in that stage appears under a ``### <agent_name>`` heading.
+    Empty stages render a placeholder so the downstream task can react to
+    "no output" rather than silently miss the dependency.
+    """
+    parts: list[str] = [task_text]
+    for d in deps:
+        entries = completed.get(d) or []
+        if not entries:
+            parts.append(f"\n\nContext from stage {d}:\n(stage {d} produced no output)")
+            continue
+        sections: list[str] = []
+        for r in entries:
+            agent = r.get("agent_name") or "agent"
+            content = r.get("content") or ""
+            if len(content) > _DEP_SPLICE_CAP:
+                content = content[:_DEP_SPLICE_CAP] + "\n[truncated]"
+            sections.append(f"### {agent}\n{content}")
+        parts.append(f"\n\nContext from stage {d}:\n" + "\n\n".join(sections))
+    return "".join(parts)
 
 
 def _now() -> str:
@@ -184,6 +243,7 @@ async def build_supervisor(user_id: str | None = None) -> Any:
                         "agent_name": t.agent_name,
                         "task": t.task,
                         "call_id": uuid.uuid4().hex,
+                        "depends_on_stages": list(t.depends_on_stages or []),
                     }
                     for t in stage
                 ]
@@ -290,13 +350,44 @@ async def build_supervisor(user_id: str | None = None) -> Any:
             # No more stages — collect_stage will route to emit_final.
             return [Send("collect_stage", {})]
         stage = stages[idx]
+
+        # ``stage_outputs`` accumulates across turns (PostgresSaver-backed channel).
+        # Filter to only entries whose call_id belongs to the CURRENT plan, so a
+        # stage-1 task in turn 2 doesn't read a stage-0 entry left over from turn 1.
+        current_call_ids: dict[int, set[str]] = {}
+        for s_idx, s in enumerate(stages):
+            current_call_ids[s_idx] = {t["call_id"] for t in s if "call_id" in t}
+        raw_outputs = state.get("stage_outputs") or {}
+        completed_outputs: dict[int, list[dict[str, Any]]] = {}
+        for s_idx, entries in raw_outputs.items():
+            wanted = current_call_ids.get(s_idx, set())
+            kept = [e for e in entries if e.get("call_id") in wanted]
+            if kept:
+                completed_outputs[s_idx] = kept
+
         sends: list[Send] = []
         for t in stage:
+            requested_deps = t.get("depends_on_stages") or []
+            valid_deps = [
+                d for d in requested_deps if isinstance(d, int) and 0 <= d < idx
+            ]
+            if len(valid_deps) != len(requested_deps):
+                log.warning(
+                    "router.depends_on_clamped",
+                    agent=t.get("agent_name"),
+                    requested=requested_deps,
+                    kept=valid_deps,
+                    current_stage=idx,
+                )
+            task_text = t.get("task", "")
+            if valid_deps:
+                task_text = _splice_dependencies(task_text, valid_deps, completed_outputs)
+            dispatched_spec = {**t, "task": task_text}
             sends.append(
                 Send(
                     "run_subagent",
                     {
-                        "_task_spec": t,
+                        "_task_spec": dispatched_spec,
                         "_stage": idx,
                     },
                 )
@@ -324,6 +415,7 @@ async def build_supervisor(user_id: str | None = None) -> Any:
         if build is None:
             # Should never happen — router validates — but stay defensive.
             log.error("subagent.missing_at_dispatch", agent=agent_name)
+            placeholder = f"(specialist '{agent_name}' is unavailable)"
             finished_evt = {
                 "kind": "subagent_finished",
                 "ts": _now(),
@@ -331,7 +423,7 @@ async def build_supervisor(user_id: str | None = None) -> Any:
                 "call_id": call_id,
                 "agent_name": agent_name,
                 "agent_id": "",
-                "content": f"(specialist '{agent_name}' is unavailable)",
+                "content": placeholder,
                 "transcript": [],
                 "transcript_truncated": False,
                 "duration_ms": 0,
@@ -341,11 +433,20 @@ async def build_supervisor(user_id: str | None = None) -> Any:
                     {
                         "agent_name": agent_name,
                         "agent_id": "",
-                        "content": f"(specialist '{agent_name}' is unavailable)",
+                        "content": placeholder,
                         "call_id": call_id,
                         "stage": stage_idx,
                     }
                 ],
+                "stage_outputs": {
+                    stage_idx: [
+                        {
+                            "agent_name": agent_name,
+                            "call_id": call_id,
+                            "content": placeholder,
+                        }
+                    ]
+                },
                 "activity_log": [started_evt, finished_evt],
             }
 
@@ -391,6 +492,15 @@ async def build_supervisor(user_id: str | None = None) -> Any:
         }
         return {
             "stage_results": [result],
+            "stage_outputs": {
+                stage_idx: [
+                    {
+                        "agent_name": result["agent_name"],
+                        "call_id": call_id,
+                        "content": result["content"],
+                    }
+                ]
+            },
             "activity_log": [started_evt, finished_evt],
         }
 
@@ -532,13 +642,13 @@ async def build_supervisor(user_id: str | None = None) -> Any:
     compiled = compiled.with_config(
         tags=[
             "supervisor",
-            "supervisor:v1.1",
+            "supervisor:v1.5",
             f"owner:{user_id}",
             f"model:{settings['supervisor_model']}",
         ],
         metadata={
             "is_supervisor": True,
-            "supervisor_version": "1.1",
+            "supervisor_version": "1.5",
             "owner_id": user_id,
             "supervisor_model": settings["supervisor_model"],
         },

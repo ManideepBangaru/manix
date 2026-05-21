@@ -5,6 +5,7 @@ import { useEffect, useState, use, type CSSProperties } from "react";
 import { useRouter } from "next/navigation";
 import { AgentForm } from "@/components/agent-form/AgentForm";
 import { Attachments } from "@/components/agent-form/Attachments";
+import { SubSubagents } from "@/components/agent-form/SubSubagents";
 import {
   dangerBtnStyle,
   ghostBtnStyle,
@@ -16,7 +17,7 @@ import { toast } from "@/components/ui/Toast";
 
 interface Props { params: Promise<{ id: string }>; }
 
-type Tab = "config" | "tools" | "history";
+type Tab = "config" | "tools" | "sub-agents" | "history";
 
 export default function AgentDetailPage({ params }: Props) {
   const { id } = use(params);
@@ -81,13 +82,13 @@ export default function AgentDetailPage({ params }: Props) {
         </div>
 
         <div style={tabsStyle}>
-          {(["config", "tools", "history"] as Tab[]).map((t) => (
+          {(["config", "tools", "sub-agents", "history"] as Tab[]).map((t) => (
             <button
               key={t}
               onClick={() => setTab(t)}
               style={{ ...tabStyle, ...(tab === t ? tabActiveStyle : null) }}
             >
-              {t[0].toUpperCase() + t.slice(1)}
+              {t === "sub-agents" ? "Sub-agents" : t[0].toUpperCase() + t.slice(1)}
             </button>
           ))}
         </div>
@@ -100,6 +101,8 @@ export default function AgentDetailPage({ params }: Props) {
           <AgentForm initial={agent} />
         ) : tab === "tools" ? (
           <Attachments agentId={id} />
+        ) : tab === "sub-agents" ? (
+          <SubSubagents agentId={id} />
         ) : (
           <div style={{ padding: "32px 0", color: "var(--fg-subtle)", fontSize: 13.5, textAlign: "center" }}>
             History is recorded per-run in LangSmith. Open the LangSmith project to inspect traces.
