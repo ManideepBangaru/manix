@@ -72,11 +72,35 @@ _TTL_SECONDS = 60
 # ---------------------------------------------------------------------------
 
 
+def _reset_or_extend(
+    left: list[dict[str, Any]] | None,
+    right: list[dict[str, Any]] | None,
+) -> list[dict[str, Any]]:
+    """Reducer for per-turn list channels with explicit reset.
+
+    Semantics:
+      * ``right is None``  → reset to ``[]``. Used by ``router_node`` at the
+        start of every supervisor turn to clear the prior turn's working state.
+      * ``right`` is a list → concat ``(left or []) + right``.
+
+    Why this exists: ``operator.add`` makes the channel cumulative across the
+    whole thread's checkpoint history. That's correct for ``messages`` but
+    wrong for per-turn working state like ``stage_results`` — without a reset
+    path, turn 2 would see turn 1's results still in the list, and
+    ``emit_final`` would render both as `## <agent>` sections in the same
+    AIMessage. ``None`` as the reset signal pairs cleanly with the
+    ``| None`` annotation; no sentinel object needed.
+    """
+    if right is None:
+        return []
+    return [*(left or []), *right]
+
+
 def _merge_stage_outputs(
     left: dict[int, list[dict[str, Any]]] | None,
     right: dict[int, list[dict[str, Any]]] | None,
 ) -> dict[int, list[dict[str, Any]]]:
-    """Reducer for ``stage_outputs``: concat per-stage lists across Sends.
+    """Reducer for ``stage_outputs`` with explicit per-turn reset.
 
     Each ``run_subagent`` Send returns ``{stage_idx: [single_result]}``.
     LangGraph applies this reducer over all returns; the dict-merge with list
@@ -84,9 +108,16 @@ def _merge_stage_outputs(
     in completion order. Order within a stage isn't used for splicing (the
     downstream task sees `### <agent>` sections), so non-determinism here is
     OK — same model as ``emit_final``.
+
+    Reset semantics mirror ``_reset_or_extend``: ``right is None`` → return
+    ``{}``. ``router_node`` returns ``None`` at the start of every turn so
+    stage outputs from a prior turn don't leak into ``fan_out``'s dependency
+    splicing.
     """
+    if right is None:
+        return {}
     out: dict[int, list[dict[str, Any]]] = dict(left or {})
-    for k, v in (right or {}).items():
+    for k, v in right.items():
         out[k] = [*(out.get(k, [])), *v]
     return out
 
@@ -95,8 +126,17 @@ class _SupervisorState(TypedDict, total=False):
     messages: Annotated[list[BaseMessage], add_messages]
     plan: dict[str, Any] | None
     stage_index: int
-    stage_results: Annotated[list[dict[str, Any]], operator.add]
-    stage_outputs: Annotated[dict[int, list[dict[str, Any]]], _merge_stage_outputs]
+    # ``stage_results`` and ``stage_outputs`` are per-turn working state. The
+    # custom reducers treat a ``None`` return-value as "reset to empty"; every
+    # other turn-scoped scratch channel added in the future should follow this
+    # pattern instead of ``operator.add`` (which has no reset path).
+    stage_results: Annotated[list[dict[str, Any]] | None, _reset_or_extend]
+    stage_outputs: Annotated[
+        dict[int, list[dict[str, Any]]] | None, _merge_stage_outputs
+    ]
+    # ``activity_log`` stays cumulative on purpose: the frontend reducer
+    # partitions on ``router_decided`` boundaries so prior turns' panels
+    # survive page reload and time-travel.
     activity_log: Annotated[list[dict[str, Any]], operator.add]
 
 
@@ -270,10 +310,19 @@ async def build_supervisor(user_id: str | None = None) -> Any:
             "rationale": plan_dict["rationale"],
             "stages": plan_dict["stages"],
         }
+        # ``None`` for ``stage_results`` / ``stage_outputs`` is the explicit
+        # reset signal handled by ``_reset_or_extend`` and
+        # ``_merge_stage_outputs``. Without it, those channels carry the
+        # PRIOR turn's working state into this turn (``operator.add`` has no
+        # reset path), and ``emit_final`` would mash both turns' subagent
+        # outputs into one AIMessage. ``activity_log`` stays cumulative on
+        # purpose so the frontend reducer can rehydrate prior turns' panels
+        # on cold-load / time-travel.
         return {
             "plan": plan_dict,
             "stage_index": 0,
-            "stage_results": [],
+            "stage_results": None,
+            "stage_outputs": None,
             "activity_log": [activity_evt],
         }
 

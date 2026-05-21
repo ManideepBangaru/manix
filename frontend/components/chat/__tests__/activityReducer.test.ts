@@ -182,6 +182,74 @@ describe("reduceActivity", () => {
     expect(t.agentCount).toBe(3);
   });
 
+  it("does not ghost a prior-turn subagent into the new turn from residual custom events", () => {
+    // Repro for the "previous thought briefly appears then disappears" bug:
+    // useActivityStream's event buffer is never cleared (it preserves
+    // in-flight tool chips that arrive before their subagent_started row).
+    // When a new turn becomes the live one, the buffer still holds the
+    // prior turn's subagent_started event. Without a global call_id guard,
+    // the reducer creates a row in the new turn's draft for that prior
+    // call_id, then the next reduce (after the durable log catches up)
+    // partitions it back to the prior turn — visually a ghost row.
+    const log: ActivityLogEntry[] = [
+      // ---- prior turn (fully resolved) ----
+      {
+        kind: "router_decided",
+        ts: ts(0),
+        mode: "delegate",
+        rationale: "first ask",
+        stages: [[{ agent_name: "movie-recommender-agent", task: "T1", call_id: "prev-call" }]],
+      },
+      { kind: "subagent_started", ts: ts(10), stage: 0, call_id: "prev-call", agent_name: "movie-recommender-agent", agent_id: "mra", task: "T1" },
+      { kind: "subagent_finished", ts: ts(900), stage: 0, call_id: "prev-call", agent_name: "movie-recommender-agent", agent_id: "mra", content: "three movies", transcript: [], transcript_truncated: false, duration_ms: 890 },
+      { kind: "final_emitted", ts: ts(950), message_id: "msg-prev", mode: "delegate", source_agents: ["movie-recommender-agent"] },
+      // ---- new turn (just started) ----
+      {
+        kind: "router_decided",
+        ts: ts(2000),
+        mode: "delegate",
+        rationale: "follow-up",
+        stages: [[{ agent_name: "movie-recommender-agent", task: "T2", call_id: "new-call" }]],
+      },
+    ];
+    // Residual event from the prior turn that's still in the unflushed buffer.
+    const events: CustomEvent[] = [
+      { kind: "subagent_started", ts: ts(10), stage: 0, call_id: "prev-call", agent_name: "movie-recommender-agent", agent_id: "mra", task: "T1" },
+    ];
+    const timelines = reduceActivity(log, events);
+    const prev = timelines.get("msg-prev")!;
+    const inflight = timelines.get(IN_FLIGHT)!;
+    // Prior turn intact, exactly one subagent (no duplication).
+    expect(prev.subagents.map((r) => r.callId)).toEqual(["prev-call"]);
+    // New turn must NOT have picked up the prior call_id as a ghost row.
+    expect(inflight.subagents).toHaveLength(0);
+  });
+
+  it("still creates the in-flight subagent row from a brand-new custom event the log hasn't seen yet", () => {
+    // Inverse of the ghost-prevention test: the global call_id guard must
+    // not over-fire and suppress live events whose call_id is genuinely new
+    // (the durable log entry hasn't landed yet — that's exactly why the
+    // live overlay exists).
+    const log: ActivityLogEntry[] = [
+      {
+        kind: "router_decided",
+        ts: ts(0),
+        mode: "delegate",
+        rationale: "...",
+        stages: [[{ agent_name: "a", task: "t", call_id: "live-call" }]],
+      },
+      // No subagent_started entry in the log yet — node hasn't returned.
+    ];
+    const events: CustomEvent[] = [
+      { kind: "subagent_started", ts: ts(10), stage: 0, call_id: "live-call", agent_name: "a", agent_id: "a-id", task: "t" },
+      { kind: "subagent_tool_call", call_id: "live-call", agent_name: "a", agent_id: "a-id", tool_call_id: "tc-1", tool_name: "web_search", args: { q: "x" } },
+    ];
+    const inflight = reduceActivity(log, events).get(IN_FLIGHT)!;
+    expect(inflight.subagents).toHaveLength(1);
+    expect(inflight.subagents[0].callId).toBe("live-call");
+    expect(inflight.subagents[0].tools).toHaveLength(1);
+  });
+
   it("ignores custom events for unknown call_ids defensively", () => {
     const log: ActivityLogEntry[] = [
       {
