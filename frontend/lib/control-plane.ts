@@ -141,6 +141,34 @@ export const attachTool = (id: string, body: { tool_name: string; config?: Json 
 export const detachTool = (id: string, toolName: string) =>
   call<unknown>(`/agents/${id}/tools/${toolName}`, { method: "DELETE" });
 
+export interface SubSubagent {
+  name: string;
+  description: string;
+  system_prompt: string;
+  tools: string[];
+}
+export const listSubSubagents = (id: string) =>
+  call<SubSubagent[]>(`/agents/${id}/sub-subagents`);
+export const createSubSubagent = (id: string, body: SubSubagent) =>
+  call<SubSubagent>(`/agents/${id}/sub-subagents`, {
+    method: "POST",
+    body: JSON.stringify(body),
+  });
+export const updateSubSubagent = (
+  id: string,
+  name: string,
+  body: Partial<Omit<SubSubagent, "name">>,
+) =>
+  call<{ agent_id: string; name: string }>(
+    `/agents/${id}/sub-subagents/${encodeURIComponent(name)}`,
+    { method: "PATCH", body: JSON.stringify(body) },
+  );
+export const deleteSubSubagent = (id: string, name: string) =>
+  call<{ deleted: string }>(
+    `/agents/${id}/sub-subagents/${encodeURIComponent(name)}`,
+    { method: "DELETE" },
+  );
+
 // ---- Settings / catalogs --------------------------------------------------
 
 export interface SupervisorSettings {
