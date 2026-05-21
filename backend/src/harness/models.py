@@ -132,6 +132,34 @@ class AgentBuiltinTool(BaseModel):
     config: dict[str, Any] = Field(default_factory=dict)
 
 
+class SubSubagentCreate(BaseModel):
+    """User-defined deepagent helper attached to a parent agent.
+
+    Tool names must resolve through ``harness.tools.builtin.REGISTRY`` (web_search,
+    python_exec, http_get for v1.5). Unknown names are silently skipped at
+    compile time — see ``resolve_builtin_tools``.
+    """
+
+    name: str
+    description: str
+    system_prompt: str
+    tools: list[str] = Field(default_factory=list)
+
+
+class SubSubagentPatch(BaseModel):
+    description: str | None = None
+    system_prompt: str | None = None
+    tools: list[str] | None = None
+
+
+class SubSubagent(BaseModel):
+    agent_id: UUID
+    name: str
+    description: str
+    system_prompt: str
+    tools: list[str] = Field(default_factory=list)
+
+
 class TestAgentRequest(BaseModel):
     """Payload for POST /agents/test — runs an unsaved config in isolation.
 
@@ -161,19 +189,24 @@ class SupervisorSettings(BaseModel):
 
 
 class SupervisorState(TypedDict, total=False):
-    """Supervisor v1.2 (Router-Plan-Dispatch + Activity Timeline) graph state.
+    """Supervisor v1.5 (Router-Plan-Dispatch + Activity Timeline + Typed inter-stage) graph state.
 
     - ``messages``: the only channel rendered as chat bubbles by the UI. Only
       ``chitchat`` and ``emit_final`` append here. Subagent internals never
       land here (they live under ``checkpoint_ns = sub:<agent>:<call_id>``).
     - ``plan``: serialized router decision. ``stages`` is a list of stages
-      (sequential); each stage is a list of ``{agent_name, task, call_id}``
-      tasks (parallel within the stage). ``call_id`` is sealed at router
-      time so HITL resume reuses the same subagent checkpoint namespace.
+      (sequential); each stage is a list of ``{agent_name, task, call_id,
+      depends_on_stages}`` tasks (parallel within the stage). ``call_id`` is
+      sealed at router time so HITL resume reuses the same subagent
+      checkpoint namespace.
     - ``stage_index``: which stage is currently dispatching.
     - ``stage_results``: accumulates ``{agent_name, agent_id, content,
       call_id, stage, transcript}`` across all stages. Reducer = list
       concat. Read by ``emit_final`` to build the verbatim passthrough.
+    - ``stage_outputs``: per-stage map ``{stage_index: [{agent_name, call_id,
+      content}]}``. Populated by each ``run_subagent`` Send. Read by
+      ``fan_out`` to splice upstream outputs into a downstream task at
+      dispatch when its ``depends_on_stages`` is non-empty.
     - ``activity_log``: append-only structured timeline of how the team
       answered each turn. Rendered as a collapsible card under each
       assistant message. See ``ActivityEvent`` below.
@@ -183,6 +216,7 @@ class SupervisorState(TypedDict, total=False):
     plan: dict[str, Any] | None
     stage_index: int
     stage_results: list[dict[str, Any]]
+    stage_outputs: dict[int, list[dict[str, Any]]]
     activity_log: list[dict[str, Any]]
 
 
