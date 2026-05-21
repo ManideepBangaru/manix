@@ -362,15 +362,23 @@ export function Chat({ threadId, threadTitle }: Props) {
             const isFreshAsst =
               isAssistant && !isPending && !!m.id && !seenAtLoadRef.current.has(m.id);
             const isLastAsst = isAssistant && i === messages.length - 1;
-            // For chitchat under astream the streaming bubble carries real
-            // content; for delegate, ``emit_final`` lands the AIMessage
-            // atomically (stream.isLoading flips false in the same render),
-            // so isStreamingAsst is structurally false for delegate replies.
-            // That's fine — the typewriter takes over on `isFresh`.
-            const isStreamingAsst = isLastAsst && stream.isLoading && !isPending;
             const reactKey = slotKeysRef.current[i] ?? `fallback-${i}`;
             const liveTimeline =
               keyedTimeline ?? (isLastAsst ? activity.inFlight : undefined);
+            // For chitchat under astream the streaming bubble carries real
+            // content — isStreaming must be true so MessageBubble doesn't
+            // typewriter mid-stream. For delegate, ``emit_final`` lands the
+            // AIMessage atomically but ``stream.isLoading`` can stay true
+            // for a tick or two after the message appears in stream.messages
+            // (LangGraph tail teardown). useTypewriter's state initializer
+            // runs once on mount; if isStreaming is true that tick, the
+            // typewriter is permanently locked into "set immediately" and
+            // the post-completion stream-in reveal never fires. Treat
+            // delegate replies as non-streaming so isFresh alone drives the
+            // typewriter.
+            const isDelegateReply = liveTimeline?.mode === "delegate";
+            const isStreamingAsst =
+              !isDelegateReply && isLastAsst && stream.isLoading && !isPending;
             // Pin the latest non-null timeline by slot, then read back from
             // the cache. Closes the one-render race window where both
             // `keyedTimeline` and `activity.inFlight` are momentarily

@@ -314,6 +314,11 @@ async def _compile(cfg: dict[str, Any]) -> Any:
     # ``.with_config(tags=...)``: deepagents' ``resolve_model`` only treats
     # bare BaseChatModel instances as already-resolved, and would otherwise
     # try to re-init the RunnableBinding wrapper as a string spec.
+    #
+    # The "streaming reveal" UX is delivered by the frontend typewriter
+    # effect in MessageBubble (see useTypewriter) — it fires once emit_final
+    # lands and the panel collapses, giving the post-completion stream-in
+    # the user expects without any actual chunk-streaming through the bubble.
     model = _build_model(cfg["provider"], cfg["model"], cfg["model_params"] or {})
     existing_tags: list[str] = list(getattr(model, "tags", None) or [])
     if "nostream" not in existing_tags:
