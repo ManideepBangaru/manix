@@ -7,6 +7,12 @@ version they snapshotted at first message).
 
 from __future__ import annotations
 
+import asyncio
+import time
+from typing import Any, cast
+from uuid import uuid4
+
+from langchain_core.messages import BaseMessage, HumanMessage
 from sqlalchemy import text
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
@@ -14,14 +20,24 @@ from starlette.routing import Route
 
 from harness.control_plane._helpers import current_user_id, err, ok, parse_body
 from harness.db import connection, transaction
+from harness.logging_setup import get_logger
 from harness.models import (
     AgentConfigCreate,
     AgentConfigUpdate,
     AgentMcpServerCreate,
     AgentSkillAssignment,
+    TestAgentRequest,
 )
-from harness.subagent_factory import invalidate_subagent
+from harness.subagent_factory import (
+    build_transient,
+    hydrate_for_test,
+    invalidate_subagent,
+)
 from harness.supervisor import invalidate_supervisor
+
+log = get_logger(__name__)
+
+_TEST_TIMEOUT_SECONDS = 60.0
 
 
 async def list_agents(request: Request) -> Response:
@@ -319,9 +335,86 @@ def _jsonb(value: object) -> str:
     return json.dumps(value)
 
 
+# ---- Test panel ------------------------------------------------------------
+
+
+async def test_agent(request: Request) -> Response:
+    """One-shot evaluation of an unsaved agent configuration.
+
+    Builds a deepagent transiently from the request body (optionally layering
+    in skills/MCPs/builtins saved against ``agent_id``), runs one user message
+    against it, returns the final reply. No DB write. HITL bypassed.
+    """
+    parsed = await parse_body(request, TestAgentRequest)
+    if isinstance(parsed, JSONResponse):
+        return parsed
+    body: TestAgentRequest = parsed  # type: ignore[assignment]
+    user_id = current_user_id(request)
+
+    cfg: dict[str, Any] = {
+        "id": str(body.agent_id) if body.agent_id else "test",
+        "owner_id": user_id,
+        "name": "test-run",
+        "description": "",
+        "provider": body.provider.value,
+        "model": body.model,
+        "model_params": body.model_params,
+        "system_prompt": body.system_prompt,
+        "require_tool_approval": False,
+        "version": 0,
+        "skills": [],
+        "mcps": [],
+        "builtins": [],
+    }
+    if body.agent_id is not None:
+        saved = await hydrate_for_test(body.agent_id)
+        if saved is None:
+            return err("agent_id not found", 404)
+        if saved["owner_id"] != user_id:
+            return err("forbidden", 403)
+        cfg["skills"] = saved["skills"]
+        cfg["mcps"] = saved["mcps"]
+        cfg["builtins"] = saved["builtins"]
+
+    started = time.monotonic()
+    try:
+        graph = await asyncio.wait_for(build_transient(cfg), timeout=_TEST_TIMEOUT_SECONDS)
+        result = await asyncio.wait_for(
+            graph.ainvoke(
+                {"messages": [HumanMessage(content=body.message)]},
+                config={"configurable": {"thread_id": f"test-{uuid4()}"}},
+            ),
+            timeout=_TEST_TIMEOUT_SECONDS,
+        )
+    except TimeoutError:
+        log.warning("test_agent.timeout", agent_id=str(body.agent_id) if body.agent_id else None)
+        return err(f"compile or run exceeded {int(_TEST_TIMEOUT_SECONDS)}s", 504)
+    except ValueError as e:
+        # init_chat_model raises ValueError on unknown provider/model combos.
+        return err(f"invalid provider/model: {e}", 400)
+    elapsed_ms = int((time.monotonic() - started) * 1000)
+
+    content = _extract_final_content(result)
+    return ok({"content": content, "elapsed_ms": elapsed_ms})
+
+
+def _extract_final_content(result: Any) -> str:
+    """Pull the last AI message's text from a deepagent ainvoke return value."""
+    if not isinstance(result, dict):
+        return ""
+    msgs = cast(list[BaseMessage], cast(dict[str, Any], result).get("messages") or [])
+    if not msgs:
+        return ""
+    raw: Any = msgs[-1].content  # type: ignore[reportUnknownMemberType]
+    if isinstance(raw, str):
+        return raw
+    return "" if raw is None else str(raw)
+
+
 routes: list[Route] = [
     Route("/agents", list_agents, methods=["GET"]),
     Route("/agents", create_agent, methods=["POST"]),
+    Route("/agents/test", test_agent, methods=["POST"]),
     Route("/agents/{id}", get_agent, methods=["GET"]),
     Route("/agents/{id}", update_agent, methods=["PATCH"]),
     Route("/agents/{id}", delete_agent, methods=["DELETE"]),

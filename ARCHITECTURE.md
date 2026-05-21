@@ -586,3 +586,41 @@ No DB migration. No new dependency. HITL, time travel, lock-config-per-thread, L
 **Classification.** Tweak — additive state channel + frontend components; existing flows unchanged.
 
 **Deferred.** Live token-by-token streaming inside running subagent cards (would require subgraph-namespaced `messages-tuple` filtering on the frontend). Current behavior: subagent transcript appears the moment the subagent finishes; before that, the card shows a "thinking…" shimmer.
+
+### 2026-05-21 — v1.5 Sharper Orchestration (three PRs)
+
+**Change.** Three additive features shipped together as the v1.5 phase ("Path A — Sharper Orchestration"):
+
+**PR 1: Inline Test panel (`POST /agents/test`).** New route in `backend/src/harness/control_plane/agents.py` accepts a full agent config payload (`provider`, `model`, `model_params`, `system_prompt`, `message`, optional `agent_id` to layer in saved attachments). Builds the deepagent transiently via `subagent_factory.build_transient` (wraps `_compile`, no cache, no DB write, `require_tool_approval=False`). 60-second wall-clock timeout via `asyncio.wait_for`; `init_chat_model` `ValueError`s mapped to 400. Frontend mounts a collapsible `TestPanel.tsx` at the bottom of `AgentForm.tsx` reading current form state — iterate without leaving the page.
+
+**PR 2: User-configurable sub-sub-agents.** New `agent_sub_subagents` table (migration `002_sub_subagents.sql`), PK `(agent_id, name)`, tools stored as JSONB list of builtin `REGISTRY` names, ON DELETE CASCADE to parent. CRUD endpoints under `/agents/{id}/sub-subagents` — every mutation bumps `agent_configs.version` and calls `invalidate_subagent` (matches how `agent_skills`/`agent_mcp_servers` already behave, so lock-config-per-thread treats sub-sub-agent edits as behaviour-affecting). `subagent_factory._compile` injection point now merges `default_subagents()` + DB-loaded user entries via `_merge_sub_subagents`; user names override defaults on collision (warning emitted). Frontend adds a `"sub-agents"` tab and `SubSubagents.tsx` editor with a builtin-tool multi-picker. Tool scope = builtins only for v1.5; MCP/skill scoping deferred.
+
+**PR 3: Typed inter-stage data channel.** `_SupervisorState` gains `stage_outputs: Annotated[dict[int, list[dict]], _merge_stage_outputs]`. `TaskSpecLLM` gains `depends_on_stages: list[int]`. Router prompt rewritten: rule 4 and the recipe→fitness example now tell the LLM to declare `depends_on_stages` instead of inlining the expected output. `fan_out` in `supervisor.py` reads `state["stage_outputs"]`, filters entries to the current plan's `call_id` set (so prior-turn outputs don't leak into a new-turn dispatch), then splices upstream content into the dispatched `task` body via `_splice_dependencies` (8 KB per-stage cap, `[truncated]` marker, `### <agent>` section headers, "no output" placeholder for empty stages). `run_subagent_node` writes `{stage: [{agent_name, call_id, content}]}` into `stage_outputs` alongside its existing `stage_results` write. `depends_on_stages` indices are clamped to `0 ≤ d < current_stage`; invalid ones logged and dropped (no regression vs v1.1 behaviour). Supervisor tags + metadata bumped from `supervisor:v1.1` → `supervisor:v1.5`.
+
+**Why.** Closing the three usability gaps left by v1.3:
+
+1. *Stage B was reading the router's expectation of stage A's output, not A's actual reply.* Documented limitation in `router_prompt.py:11` and the original `DEFERRED.md` entry. Brittle past 2 stages, drifts as A's behaviour diverges from the router's mental model. PR 3 fixes this with server-side splicing of real upstream content.
+2. *Every deepagent got the same two fixed helpers* (`research-agent`, `summarizer`). Single biggest ceiling on subagent depth. PR 2 makes sub-sub-agents user-configurable per parent.
+3. *Iterating on a system prompt required save → switch tab → test → switch back.* PR 1 collapses that loop to a panel below the form.
+
+**Impact.**
+
+- `backend/src/harness/models.py` — adds `TestAgentRequest`, `SubSubagentCreate`, `SubSubagentPatch`, `SubSubagent`. `SupervisorState` doc updated to mention `stage_outputs`.
+- `backend/src/harness/subagent_factory.py` — `hydrate_for_test`, `build_transient`, `_merge_sub_subagents` added. `_load_agent_full` SELECTs `agent_sub_subagents` rows. `_compile` passes merged subagents to `create_deep_agent`.
+- `backend/src/harness/control_plane/agents.py` — `test_agent` handler, four sub-sub-agent handlers, helper `_bump_agent_version_if_exists`. Routes registered (note: `/agents/test` placed before `/agents/{id}` so the literal route wins).
+- `backend/src/harness/router_prompt.py` — `TaskSpecLLM.depends_on_stages` field added; prompt rule 4 + dependent-stages example rewritten; "intentionally deferred" comment removed.
+- `backend/src/harness/supervisor.py` — `_merge_stage_outputs`, `_splice_dependencies`, `_DEP_SPLICE_CAP`. `_SupervisorState` gains `stage_outputs`. `fan_out` and `run_subagent_node` updated. Tags/metadata bumped to v1.5.
+- `backend/migrations/002_sub_subagents.sql` — new.
+- `backend/tests/test_routes.py` — `test_test_agent_validates_payload`, `test_test_agent_returns_final_message` (monkeypatches `build_transient` for happy-path without an API key), `test_sub_subagent_crud_bumps_version`.
+- `backend/tests/test_supervisor_query.py` — 5 new tests covering `_splice_dependencies` (happy path, empty stage, parallel agents, truncation) and `_merge_stage_outputs`.
+- `frontend/components/agent-form/TestPanel.tsx` — new.
+- `frontend/components/agent-form/SubSubagents.tsx` — new.
+- `frontend/components/agent-form/AgentForm.tsx` — mounts `<TestPanel />` below the form.
+- `frontend/app/agents/[id]/page.tsx` — adds `"sub-agents"` tab between `"tools"` and `"history"`.
+- `frontend/lib/control-plane.ts` — `testAgent`, `listSubSubagents`, `createSubSubagent`, `updateSubSubagent`, `deleteSubSubagent`.
+
+HITL, PostgresSaver-backed checkpointing, lock-config-per-thread snapshot, LangSmith per-agent tagging — untouched.
+
+**Classification.** Tweak — three independent additive features, no topology change, no migrations on existing tables, no breaking API change.
+
+**Deferred (still).** Strict lock-config history table (`agent_config_versions`), HITL via `HumanInTheLoopMiddleware`, semantic-search-then-delegate routing, `@agent-name` direct addressing, reasoning-stream surfacing. See `DEFERRED.md`.

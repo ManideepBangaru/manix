@@ -6,10 +6,12 @@ system prompt, skills, MCP servers, and tools — all from a NextJS frontend.
 A single supervisor agent fronts every conversation and routes to one or more
 of your subagents based on the query.
 
-**Status:** **v1.3 shipped** on `build-v0.3` — router-plan-dispatch
+**Status:** **v1.5 shipped** on `build-v0.3` — router-plan-dispatch
 supervisor with parallel/sequential stage fan-out, persisted subagent
-transcripts, and an activity log surfaced in the chat UI. Single-user
-(solo mode); multi-tenant schema in place so flipping it later is additive.
+transcripts, activity-log UI, **typed inter-stage data channel**,
+**user-configurable sub-sub-agents**, and an **inline Test panel** on the
+agent-config page. Single-user (solo mode); multi-tenant schema in place so
+flipping it later is additive.
 
 For the full design + design changelog, read `ARCHITECTURE.md`. For
 postponed scope, read `DEFERRED.md`. Don't implement anything in
@@ -17,7 +19,7 @@ postponed scope, read `DEFERRED.md`. Don't implement anything in
 
 ### Current status / next phase
 
-**Shipped (v1.0 → v1.3):**
+**Shipped (v1.0 → v1.5):**
 - v1.0 — initial scaffold, supervisor + deepagent subagents, HITL,
   PostgresSaver, control plane, NextJS admin + chat
 - v1.1 — router-plan supervisor: structured `PlanLLM` (sequential ×
@@ -29,18 +31,20 @@ postponed scope, read `DEFERRED.md`. Don't implement anything in
 - v1.3 — activity timeline UI: per-turn grouping (router_decided →
   final_emitted), in-progress shimmer, expandable SubagentCards with
   tool-call visibility
+- v1.5 — sharper orchestration (three PRs): inline Test panel
+  (`POST /agents/test`) for unsaved-config one-shot runs; user-configurable
+  sub-sub-agents (`agent_sub_subagents` table + `sub-agents` tab); typed
+  inter-stage data channel (`stage_outputs` reducer + `depends_on_stages`
+  on `TaskSpecLLM`, with server-side splicing of upstream outputs into
+  downstream task bodies)
 - Lock-config-per-thread snapshot + drift warning is live (the full
   historical replay table is still deferred — see `DEFERRED.md`)
 
-**Next phase (v1.5 — see `DEFERRED.md` for plans + triggers):**
-- Typed inter-stage data channel (stage B reads stage A's real output,
-  not the router-inlined expected shape)
-- Live token-by-token streaming inside running subagent cards
+**Next phase (deferred — see `DEFERRED.md` for plans + triggers):**
+- Reasoning Stream — per-agent opt-in extended-thinking blocks
+  surfaced in the Activity Panel (ADR-0001 sanctioned path)
 - Semantic-search-then-delegate routing (`find_agent` + `transfer_to_agent`)
 - `@agent-name` direct addressing as an escape hatch
-- User-configurable sub-sub-agents (today: fixed `research-agent`,
-  `summarizer`)
-- Inline "Test" panel on the agent-config form
 - Strict lock-config-per-thread: `agent_config_versions` history table
   + historical replay (snapshot+warn already shipped)
 - HITL via LangChain v1 `HumanInTheLoopMiddleware` (today: custom
