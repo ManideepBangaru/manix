@@ -224,3 +224,19 @@ The owner uses skill-based design discipline (e.g., `/langchain-architect`, `/pr
 - Maintain a design changelog when accepting changes post-lock
 
 This applies to any future change to the v1.0 design.
+
+---
+
+## Agent skills
+
+### Issue tracker
+
+GitHub Issues on `ManideepBangaru/manix` via the `gh` CLI. See `docs/agents/issue-tracker.md`.
+
+### Triage labels
+
+Default canonical vocabulary (`needs-triage`, `needs-info`, `ready-for-agent`, `ready-for-human`, `wontfix`). See `docs/agents/triage-labels.md`.
+
+### Domain docs
+
+Single-context layout — `CONTEXT.md` and `docs/adr/` at the repo root. See `docs/agents/domain.md`.

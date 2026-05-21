@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useState, type CSSProperties } from "react";
 import { useRouter } from "next/navigation";
 import dynamic from "next/dynamic";
 import { z } from "zod";
@@ -9,45 +9,29 @@ import {
   updateSkill,
   type Skill,
 } from "@/lib/control-plane";
-import { Field, buttonCls, ghostBtnCls, inputCls } from "@/components/ui/Field";
+import {
+  Field,
+  ghostBtnStyle,
+  inputStyle,
+  primaryBtnStyle,
+} from "@/components/ui/Field";
+import { Icons } from "@/components/icons";
 import { toast } from "@/components/ui/Toast";
 
-// Monaco is browser-only — disable SSR. Tiny placeholder keeps the layout
-// stable instead of jumping when the editor mounts.
 const MonacoEditor = dynamic(
   () => import("@monaco-editor/react").then((m) => m.default),
   {
     ssr: false,
     loading: () => (
-      <div className="min-h-[500px] rounded-md border border-border bg-bg/50 p-3">
-        <div className="space-y-2">
-          <div className="skeleton h-3 w-[40%]" />
-          <div className="skeleton h-3 w-[70%]" />
-          <div className="skeleton h-3 w-[55%]" />
-        </div>
-      </div>
+      <div className="skeleton" style={{ height: 460 }} />
     ),
   },
 );
 
-/**
- * SKILL.md frontmatter shape — the backend stitches these three fields into
- * the YAML frontmatter when the file is written to disk. Validating here
- * keeps the editor honest before a round-trip is wasted.
- *
- *   name        kebab-case identifier (matches the folder slug)
- *   description one-line hook used by the supervisor for routing decisions
- *   version     semver string
- */
 const FrontmatterSchema = z.object({
-  name: z
-    .string()
-    .min(1, "name is required")
-    .regex(/^[a-z0-9][a-z0-9-]*$/, "use lowercase, digits, and hyphens"),
+  name: z.string().min(1, "name is required").regex(/^[a-z0-9][a-z0-9-]*$/, "use lowercase, digits, and hyphens"),
   description: z.string().min(1, "description is required"),
-  version: z
-    .string()
-    .regex(/^\d+\.\d+\.\d+([.-].+)?$/, "use semver, e.g. 1.0.0"),
+  version: z.string().regex(/^\d+\.\d+\.\d+([.-].+)?$/, "use semver, e.g. 1.0.0"),
   body: z.string().min(1, "body cannot be empty"),
 });
 
@@ -66,7 +50,6 @@ export function SkillEditor({ initial }: Props) {
   const [saving, setSaving] = useState(false);
   const [errors, setErrors] = useState<FieldErrors>({});
 
-  // Lazy-load body when arriving via /skills/[id]
   useEffect(() => {
     if (initial?.body !== undefined) setBody(initial.body);
   }, [initial?.body]);
@@ -113,11 +96,11 @@ export function SkillEditor({ initial }: Props) {
   }
 
   return (
-    <div className="space-y-3">
-      <div className="grid grid-cols-3 gap-3">
+    <div>
+      <div style={{ display: "grid", gridTemplateColumns: "1fr 2fr 1fr", gap: 12 }}>
         <Field label="Name" hint={errors.name}>
           <input
-            className={inputClsFor(errors.name)}
+            style={errorOr(inputStyle, errors.name)}
             value={name}
             onChange={(e) => setName(e.target.value)}
             placeholder="movie-recommender"
@@ -125,7 +108,7 @@ export function SkillEditor({ initial }: Props) {
         </Field>
         <Field label="Description" hint={errors.description}>
           <input
-            className={inputClsFor(errors.description)}
+            style={errorOr(inputStyle, errors.description)}
             value={description}
             onChange={(e) => setDescription(e.target.value)}
             placeholder="One-line hook the supervisor reads to decide when to load this skill."
@@ -133,7 +116,7 @@ export function SkillEditor({ initial }: Props) {
         </Field>
         <Field label="Version" hint={errors.version}>
           <input
-            className={inputClsFor(errors.version)}
+            style={errorOr(inputStyle, errors.version)}
             value={version}
             onChange={(e) => setVersion(e.target.value)}
             placeholder="1.0.0"
@@ -141,24 +124,36 @@ export function SkillEditor({ initial }: Props) {
         </Field>
       </div>
 
-      <div>
-        <div className="mb-1 text-xs uppercase tracking-wide text-muted">Frontmatter preview</div>
-        <pre className="rounded-md border border-border bg-bg/40 p-2 text-xs font-mono text-muted">
-          {previewFrontmatter}
-        </pre>
+      <div style={{ marginBottom: 16 }}>
+        <div style={{ fontSize: 10.5, color: "var(--fg-subtle)", textTransform: "uppercase", letterSpacing: 0.6, fontWeight: 600, marginBottom: 6 }}>
+          Frontmatter preview
+        </div>
+        <pre style={{
+          margin: 0,
+          padding: "10px 12px",
+          background: "var(--bg-sunken)",
+          border: "1px solid var(--border-soft)",
+          borderRadius: "var(--radius)",
+          fontSize: 12, color: "var(--fg-muted)",
+          whiteSpace: "pre-wrap",
+        }}>{previewFrontmatter}</pre>
       </div>
 
-      {/*
-        Monaco must NOT be wrapped in a <label> — the label intercepts clicks
-        and forwards focus to its first form control, stealing keystrokes from
-        Monaco's hidden textarea. Use a plain div that mimics Field's layout.
-      */}
-      <div className="block">
-        <span className="text-sm font-medium">SKILL.md body</span>
-        <div className="mt-1">
-          <div className={`overflow-hidden rounded-md border ${errors.body ? "border-red-500/60" : "border-border"}`}>
+      <div style={editorShell}>
+        <div style={editorMain}>
+          <div style={editorHead}>
+            <div style={{ display: "flex", gap: 4 }}>
+              <span style={{ ...fileTab, ...fileTabActive }}>
+                <Icons.Paper size={12} /> SKILL.md
+              </span>
+            </div>
+            <div style={{ display: "flex", alignItems: "center", gap: 8, color: "var(--fg-subtle)", fontSize: 11.5 }}>
+              <Icons.Dot size={7} color="var(--ok)" /> {initial ? "loaded" : "draft"}
+            </div>
+          </div>
+          <div style={{ flex: 1, minHeight: 0 }}>
             <MonacoEditor
-              height="500px"
+              height="460px"
               defaultLanguage="markdown"
               value={body}
               onChange={(v) => setBody(v ?? "")}
@@ -175,21 +170,99 @@ export function SkillEditor({ initial }: Props) {
             />
           </div>
         </div>
-        <span className="mt-1 block text-xs text-muted">
-          {errors.body ?? "Write the markdown body — the frontmatter above is composed from the fields."}
-        </span>
+
+        <aside style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+          <div style={sideSection}>
+            <div style={sideLabel}>Tips</div>
+            <ul style={sideList}>
+              <li>Start with a one-line description — it shows up in routing prompts.</li>
+              <li>Use semver. v1.0.0 → v1.0.1 for fixes, v1.1.0 for additive changes.</li>
+              <li>Reference assets via the virtual filesystem at runtime.</li>
+            </ul>
+          </div>
+          <div style={sideSection}>
+            <div style={sideLabel}>Frontmatter</div>
+            <ul style={sideList}>
+              <li><span className="mono">name</span> · kebab-case slug</li>
+              <li><span className="mono">description</span> · ≤120 char hook</li>
+              <li><span className="mono">version</span> · semver</li>
+            </ul>
+          </div>
+        </aside>
       </div>
 
-      <div className="flex items-center gap-2">
-        <button onClick={save} disabled={saving || !name} className={buttonCls}>
+      {errors.body ? (
+        <p style={{ marginTop: 8, fontSize: 12, color: "var(--err)" }}>{errors.body}</p>
+      ) : null}
+
+      <div style={{ display: "flex", gap: 8, paddingTop: 16 }}>
+        <button onClick={save} disabled={saving || !name} style={primaryBtnStyle}>
           {saving ? "Saving…" : initial ? "Save" : "Create"}
         </button>
-        <button onClick={() => router.back()} className={ghostBtnCls}>Cancel</button>
+        <button onClick={() => router.back()} style={ghostBtnStyle}>Cancel</button>
       </div>
     </div>
   );
 }
 
-function inputClsFor(err: string | undefined): string {
-  return err ? `${inputCls} border-red-500/60 focus:ring-red-500/40` : inputCls;
+function errorOr(base: CSSProperties, err?: string): CSSProperties {
+  return err
+    ? { ...base, borderColor: "color-mix(in oklab, var(--err) 60%, var(--border))" }
+    : base;
 }
+
+const editorShell: CSSProperties = {
+  display: "grid",
+  gridTemplateColumns: "1fr 240px",
+  gap: 14,
+  minHeight: 460,
+};
+
+const editorMain: CSSProperties = {
+  border: "1px solid var(--border-soft)",
+  borderRadius: "var(--radius-lg)",
+  overflow: "hidden",
+  background: "var(--bg-sunken)",
+  display: "flex",
+  flexDirection: "column",
+};
+
+const editorHead: CSSProperties = {
+  display: "flex", justifyContent: "space-between", alignItems: "center",
+  padding: "6px 8px",
+  background: "var(--bg-elev)",
+  borderBottom: "1px solid var(--border-soft)",
+};
+
+const fileTab: CSSProperties = {
+  display: "inline-flex", alignItems: "center", gap: 6,
+  padding: "5px 10px",
+  borderRadius: "var(--radius)",
+  fontSize: 12, color: "var(--fg-subtle)",
+  fontFamily: "var(--font-mono)",
+};
+
+const fileTabActive: CSSProperties = {
+  background: "var(--bg-sunken)",
+  color: "var(--fg)",
+  boxShadow: "inset 0 0 0 1px var(--border-soft)",
+};
+
+const sideSection: CSSProperties = {
+  padding: "12px 14px",
+  border: "1px solid var(--border-soft)",
+  borderRadius: "var(--radius)",
+  background: "var(--bg-elev)",
+};
+
+const sideLabel: CSSProperties = {
+  fontSize: 10.5, color: "var(--fg-subtle)",
+  textTransform: "uppercase", letterSpacing: 0.6,
+  fontWeight: 600, marginBottom: 8,
+};
+
+const sideList: CSSProperties = {
+  margin: 0, padding: 0, listStyle: "none",
+  display: "flex", flexDirection: "column", gap: 6,
+  fontSize: 12.5, color: "var(--fg-muted)",
+};

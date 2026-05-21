@@ -1,8 +1,8 @@
-# Personal Agent Harness — Architecture v1.0
+# Personal Agent Harness — Architecture
 
-**Status:** Locked. Ready for implementation.
+**Status:** v1.0 design locked; **shipped through v1.2** (Router-Plan-Dispatch supervisor + Activity Timeline) on branch `build-v0.3`. Subsequent design changes are tracked in the **Design changelog** at the bottom of this file.
 **Audience:** future you, future Claude, any engineer joining the project.
-**Companion docs:** `CLAUDE.md` (terse facts + conventions), `DEFERRED.md` (postponed scope).
+**Companion docs:** `CLAUDE.md` (terse facts + conventions), `DEFERRED.md` (postponed scope), `README.md` (current status + next-phase summary).
 
 ---
 
@@ -539,3 +539,88 @@ GET    /providers                   # list of supported providers + their models
 **Impact.** Renamed import + parameter (`prompt` → `system_prompt`). HITL wrapper, checkpointer plumbing, parallel/sequential tool-call semantics, and `transfer_to_*` pattern are unchanged. Pin floors tightened to 1.x with semver caps.
 
 **Classification.** Tweak — no topology change; one call site touched.
+
+### 2026-05-12 — Supervisor v1.1: Router-Plan-Dispatch
+
+**Change.** Supervisor replaced from `langchain.agents.create_agent` (ReAct loop with `transfer_to_<name>` tools) to an explicit `langgraph.StateGraph` with six nodes: `router` → (`chitchat` | `stage_runner` → `run_subagent` ⇉ `collect_stage` → … → `emit_final`). Subagents are no longer exposed as supervisor tools; they're dispatched directly via `harness.subagent_dispatch.invoke_subagent` under an isolated `checkpoint_ns = sub:<agent>:<call_id>`.
+
+**Why.** Two user-observed bugs in v1.0:
+
+1. *Supervisor re-polished subagent responses.* The ReAct loop ran an extra LLM turn after the `transfer_to_<name>` tool returned, rewriting the specialist's answer. The new `emit_final` node is non-LLM and emits the subagent's content verbatim (single subagent: passthrough; multi: `## <name>` sections, no paraphrasing).
+2. *Duplicate "user" bubble appeared in the chat thread.* In v1.0 the subagent was invoked with `{"messages": [HumanMessage(task)]}` on the parent's `thread_id` with default `checkpoint_ns=""` → the subagent's internal Human turn was written into the same `messages` channel the UI streams. Setting a distinct `checkpoint_ns` per call isolates the subagent's message channel; only `chitchat` and `emit_final` ever append to the supervisor `messages`.
+
+Also adds a `chitchat` node so the supervisor can answer greetings/meta questions without forcing delegation, and preserves parallel + sequential multi-subagent execution via typed `stages` (outer list = sequential; inner list = parallel via `Send`).
+
+**Impact.**
+
+- `backend/src/harness/supervisor.py` rebuilt (public API `build_supervisor` / `make_supervisor_graph` unchanged).
+- `backend/src/harness/subagent_as_tool.py` removed; logic moved to new `backend/src/harness/subagent_dispatch.py`.
+- New `backend/src/harness/router_prompt.py` (`PlanLLM` / `TaskSpecLLM` Pydantic schemas + router/chitchat system prompts).
+- `harness.models.SupervisorState` updated to carry `plan` / `stage_index` / `stage_results`.
+- Locked invariants preserved: shared `PostgresSaver`, HITL `interrupt()` across the supervisor↔subagent boundary, lock-config-per-thread (version snapshot logic moved verbatim into `subagent_dispatch`), LangSmith per-agent project tagging, naive list-all registry build.
+- Time-travel UX improves — supervisor `messages` is now strictly Human / AI(final).
+
+**Classification.** Refactor — topology rewritten, but external API surface (`langgraph.json` graph factory, control plane, frontend SDK calls) is unchanged.
+
+**Deferred.** Typed inter-stage data channel (router currently inlines stage-A's expected output into stage-B's `task` string). See `DEFERRED.md`.
+
+### 2026-05-12 — Supervisor v1.2: Activity Timeline
+
+**Change.** Added an append-only `activity_log` channel to `SupervisorState`. Each node (`router`, `chitchat`, `stage_runner`, `run_subagent`, `collect_stage`, `emit_final`) writes structured `ActivityEvent` entries describing what it did. Subagents' final transcripts (their internal messages — tool calls, intermediate AI turns, results) are captured at the end of `invoke_subagent` and travel back inside the `subagent_finished` event, capped at 120 messages / 4 KB per message.
+
+Frontend gains `ActivityTimeline.tsx` + `SubagentCard.tsx`. Each assistant message renders a collapsible "Activity" card beneath it showing the router decision, every dispatched subagent (one card each), and on expand each subagent's transcript. The in-progress turn's timeline renders above the typing skeleton with the currently-running card open by default.
+
+**Why.** Make the team's reasoning visible. Users couldn't see *which* specialist answered, *why* the supervisor routed there, or *what* a specialist did internally before producing its final answer. With multi-agent fan-out (v1.1) this gap got worse — a multi-section answer gave no way to see what each specialist did in parallel. Persisting in supervisor state (not just live custom events) means reopening a thread still shows the timeline.
+
+**Impact.**
+
+- `backend/src/harness/models.py` — `SupervisorState` gains `activity_log` channel; new `ActivityEvent*` TypedDicts.
+- `backend/src/harness/supervisor.py` — every node emits `activity_log` writes; final `AIMessage`s now carry explicit ids that activity events reference for turn pairing.
+- `backend/src/harness/subagent_dispatch.py` — `invoke_subagent` returns serialized transcript (capped) alongside content.
+- `frontend/components/chat/ActivityTimeline.tsx`, `frontend/components/chat/SubagentCard.tsx` — new.
+- `frontend/components/chat/Chat.tsx` — slices `activity_log` per turn (pairs by AIMessage id), renders timeline under each assistant turn + the live in-progress turn.
+- `frontend/app/globals.css` — `pulse` keyframes for the running-status dot.
+
+No DB migration. No new dependency. HITL, time travel, lock-config-per-thread, LangSmith — untouched.
+
+**Classification.** Tweak — additive state channel + frontend components; existing flows unchanged.
+
+**Deferred.** Live token-by-token streaming inside running subagent cards (would require subgraph-namespaced `messages-tuple` filtering on the frontend). Current behavior: subagent transcript appears the moment the subagent finishes; before that, the card shows a "thinking…" shimmer.
+
+### 2026-05-21 — v1.5 Sharper Orchestration (three PRs)
+
+**Change.** Three additive features shipped together as the v1.5 phase ("Path A — Sharper Orchestration"):
+
+**PR 1: Inline Test panel (`POST /agents/test`).** New route in `backend/src/harness/control_plane/agents.py` accepts a full agent config payload (`provider`, `model`, `model_params`, `system_prompt`, `message`, optional `agent_id` to layer in saved attachments). Builds the deepagent transiently via `subagent_factory.build_transient` (wraps `_compile`, no cache, no DB write, `require_tool_approval=False`). 60-second wall-clock timeout via `asyncio.wait_for`; `init_chat_model` `ValueError`s mapped to 400. Frontend mounts a collapsible `TestPanel.tsx` at the bottom of `AgentForm.tsx` reading current form state — iterate without leaving the page.
+
+**PR 2: User-configurable sub-sub-agents.** New `agent_sub_subagents` table (migration `002_sub_subagents.sql`), PK `(agent_id, name)`, tools stored as JSONB list of builtin `REGISTRY` names, ON DELETE CASCADE to parent. CRUD endpoints under `/agents/{id}/sub-subagents` — every mutation bumps `agent_configs.version` and calls `invalidate_subagent` (matches how `agent_skills`/`agent_mcp_servers` already behave, so lock-config-per-thread treats sub-sub-agent edits as behaviour-affecting). `subagent_factory._compile` injection point now merges `default_subagents()` + DB-loaded user entries via `_merge_sub_subagents`; user names override defaults on collision (warning emitted). Frontend adds a `"sub-agents"` tab and `SubSubagents.tsx` editor with a builtin-tool multi-picker. Tool scope = builtins only for v1.5; MCP/skill scoping deferred.
+
+**PR 3: Typed inter-stage data channel.** `_SupervisorState` gains `stage_outputs: Annotated[dict[int, list[dict]], _merge_stage_outputs]`. `TaskSpecLLM` gains `depends_on_stages: list[int]`. Router prompt rewritten: rule 4 and the recipe→fitness example now tell the LLM to declare `depends_on_stages` instead of inlining the expected output. `fan_out` in `supervisor.py` reads `state["stage_outputs"]`, filters entries to the current plan's `call_id` set (so prior-turn outputs don't leak into a new-turn dispatch), then splices upstream content into the dispatched `task` body via `_splice_dependencies` (8 KB per-stage cap, `[truncated]` marker, `### <agent>` section headers, "no output" placeholder for empty stages). `run_subagent_node` writes `{stage: [{agent_name, call_id, content}]}` into `stage_outputs` alongside its existing `stage_results` write. `depends_on_stages` indices are clamped to `0 ≤ d < current_stage`; invalid ones logged and dropped (no regression vs v1.1 behaviour). Supervisor tags + metadata bumped from `supervisor:v1.1` → `supervisor:v1.5`.
+
+**Why.** Closing the three usability gaps left by v1.3:
+
+1. *Stage B was reading the router's expectation of stage A's output, not A's actual reply.* Documented limitation in `router_prompt.py:11` and the original `DEFERRED.md` entry. Brittle past 2 stages, drifts as A's behaviour diverges from the router's mental model. PR 3 fixes this with server-side splicing of real upstream content.
+2. *Every deepagent got the same two fixed helpers* (`research-agent`, `summarizer`). Single biggest ceiling on subagent depth. PR 2 makes sub-sub-agents user-configurable per parent.
+3. *Iterating on a system prompt required save → switch tab → test → switch back.* PR 1 collapses that loop to a panel below the form.
+
+**Impact.**
+
+- `backend/src/harness/models.py` — adds `TestAgentRequest`, `SubSubagentCreate`, `SubSubagentPatch`, `SubSubagent`. `SupervisorState` doc updated to mention `stage_outputs`.
+- `backend/src/harness/subagent_factory.py` — `hydrate_for_test`, `build_transient`, `_merge_sub_subagents` added. `_load_agent_full` SELECTs `agent_sub_subagents` rows. `_compile` passes merged subagents to `create_deep_agent`.
+- `backend/src/harness/control_plane/agents.py` — `test_agent` handler, four sub-sub-agent handlers, helper `_bump_agent_version_if_exists`. Routes registered (note: `/agents/test` placed before `/agents/{id}` so the literal route wins).
+- `backend/src/harness/router_prompt.py` — `TaskSpecLLM.depends_on_stages` field added; prompt rule 4 + dependent-stages example rewritten; "intentionally deferred" comment removed.
+- `backend/src/harness/supervisor.py` — `_merge_stage_outputs`, `_splice_dependencies`, `_DEP_SPLICE_CAP`. `_SupervisorState` gains `stage_outputs`. `fan_out` and `run_subagent_node` updated. Tags/metadata bumped to v1.5.
+- `backend/migrations/002_sub_subagents.sql` — new.
+- `backend/tests/test_routes.py` — `test_test_agent_validates_payload`, `test_test_agent_returns_final_message` (monkeypatches `build_transient` for happy-path without an API key), `test_sub_subagent_crud_bumps_version`.
+- `backend/tests/test_supervisor_query.py` — 5 new tests covering `_splice_dependencies` (happy path, empty stage, parallel agents, truncation) and `_merge_stage_outputs`.
+- `frontend/components/agent-form/TestPanel.tsx` — new.
+- `frontend/components/agent-form/SubSubagents.tsx` — new.
+- `frontend/components/agent-form/AgentForm.tsx` — mounts `<TestPanel />` below the form.
+- `frontend/app/agents/[id]/page.tsx` — adds `"sub-agents"` tab between `"tools"` and `"history"`.
+- `frontend/lib/control-plane.ts` — `testAgent`, `listSubSubagents`, `createSubSubagent`, `updateSubSubagent`, `deleteSubSubagent`.
+
+HITL, PostgresSaver-backed checkpointing, lock-config-per-thread snapshot, LangSmith per-agent tagging — untouched.
+
+**Classification.** Tweak — three independent additive features, no topology change, no migrations on existing tables, no breaking API change.
+
+**Deferred (still).** Strict lock-config history table (`agent_config_versions`), HITL via `HumanInTheLoopMiddleware`, semantic-search-then-delegate routing, `@agent-name` direct addressing, reasoning-stream surfacing. See `DEFERRED.md`.

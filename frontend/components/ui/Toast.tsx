@@ -19,15 +19,30 @@ export function ToastHost() {
     return () => { pushExternal = null; };
   }, []);
   return (
-    <div className="pointer-events-none fixed bottom-4 right-4 z-50 flex flex-col gap-2">
+    <div
+      style={{
+        position: "fixed", bottom: 16, right: 16, zIndex: 50,
+        display: "flex", flexDirection: "column", gap: 8,
+        pointerEvents: "none",
+      }}
+    >
       {items.map((t) => (
         <div
           key={t.id}
-          className={`pointer-events-auto rounded-md border px-3 py-2 text-sm shadow ${
-            t.kind === "ok"
-              ? "border-border bg-bg"
-              : "border-red-500/40 bg-red-500/10"
-          }`}
+          style={{
+            pointerEvents: "auto",
+            padding: "9px 14px",
+            borderRadius: "var(--radius)",
+            fontSize: 13,
+            border: t.kind === "ok"
+              ? "1px solid var(--border)"
+              : "1px solid color-mix(in oklab, var(--err) 40%, var(--border))",
+            background: t.kind === "ok"
+              ? "var(--bg-elev)"
+              : "color-mix(in oklab, var(--err) 12%, var(--bg-elev))",
+            color: t.kind === "ok" ? "var(--fg)" : "var(--err)",
+            boxShadow: "0 8px 24px -10px color-mix(in oklab, black 30%, transparent)",
+          }}
         >
           {t.msg}
         </div>
