@@ -1,0 +1,56 @@
+[project]
+name = "memory-server"
+version = "0.1.0"
+description = "Standalone MCP memory server for the Personal Agent Harness (Tiers 2–4)."
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    # MCP server framework — FastMCP 2.x (PyPI: `fastmcp`). See ADR-0001
+    # ("forbids building the server with langchain-mcp-adapters").
+    "fastmcp>=2.10,<3",
+    # Postgres driver — psycopg 3 sync+async, binary wheels keep `uv sync`
+    # self-contained.
+    "psycopg[binary,pool]>=3.2,<4",
+    # pgvector helper types. We don't use them in Step 1 (Tier 2 read-only is
+    # filtered by namespace, not by similarity), but the extension is enabled
+    # in the `memory` DB and the dependency lands here so Step 2 can grow
+    # without a pyproject churn.
+    "pgvector>=0.3,<0.5",
+    # OpenAI for embeddings (Step 2). Listed in the first-commit checklist
+    # alongside the rest; no calls in Step 1.
+    "openai>=1.50,<2",
+    # ASGI host + middleware for bearer auth wrapping FastMCP's HTTP app.
+    "starlette>=0.41",
+    "uvicorn[standard]>=0.32",
+    # Logging + config.
+    "structlog>=24.4",
+    "python-dotenv>=1.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8",
+    "pytest-asyncio>=0.24",
+    "ruff>=0.7",
+    "pyright>=1.1",
+]
+
+[project.scripts]
+memory-server = "memory_server.server:main"
+memory-server-migrate = "memory_server.migrate:main"
+memory-server-seed = "memory_server.seed:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/memory_server"]
+
+[tool.ruff]
+target-version = "py312"
+line-length = 100
+
+[tool.pyright]
+pythonVersion = "3.12"
+typeCheckingMode = "strict"
+include = ["src", "tests"]
