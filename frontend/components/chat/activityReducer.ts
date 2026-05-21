@@ -284,16 +284,29 @@ export function reduceActivity(
   // Apply live custom events to the in-flight turn (if any). Custom events
   // only matter while the turn is active; after collapse they're already
   // mirrored into subagent_finished.transcript.
+  //
+  // The events buffer is never cleared by `useActivityStream` (deliberate —
+  // see comment there about losing in-flight tool chips). That means events
+  // from a PRIOR turn — whose call_ids are already partitioned into a
+  // collapsed turn's draft above — are still in `events` when a new turn
+  // becomes live. Without a global check, we'd create ghost subagent rows
+  // in the new turn for those stale events. Build a set of call_ids known
+  // to ANY draft so we can skip them.
+  const knownCallIds = new Set<string>();
+  for (const t of turns) {
+    for (const id of t.subagentOrder) knownCallIds.add(id);
+  }
   const liveTurn = turns.find((t) => t.status === "active");
   if (liveTurn) {
     for (const ev of events) {
       if (ev.kind === "subagent_started") {
-        // The live mirror of the activity_log entry. If the durable log has
-        // already created this row (cold-load or late reduce), skip. Otherwise
-        // create the row so subsequent tool-call chips have somewhere to land
-        // — without this, the supervisor's node-return barrier means the row
-        // only exists after the subagent has finished.
-        if (liveTurn.subagentsByCallId.has(ev.call_id)) continue;
+        // Skip if this call_id is already a row in any turn — the durable
+        // log has caught up (cold-load or late reduce) or the event is a
+        // stale residue from a prior turn. Either way the live overlay has
+        // nothing to add. Without this guard, prior-turn `subagent_started`
+        // events would create a ghost row in the new live turn that
+        // disappears on the next reduce.
+        if (knownCallIds.has(ev.call_id)) continue;
         const row: SubagentRow = {
           callId: ev.call_id,
           stage: ev.stage,
@@ -308,6 +321,7 @@ export function reduceActivity(
         };
         liveTurn.subagentOrder.push(ev.call_id);
         liveTurn.subagentsByCallId.set(ev.call_id, row);
+        knownCallIds.add(ev.call_id);
         continue;
       }
       if (ev.kind === "subagent_tool_call") {

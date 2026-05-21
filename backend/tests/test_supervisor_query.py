@@ -6,6 +6,7 @@ from harness.supervisor import (
     _DEP_SPLICE_CAP,
     _list_visible_agents,
     _merge_stage_outputs,
+    _reset_or_extend,
     _splice_dependencies,
 )
 
@@ -94,5 +95,55 @@ def test_merge_stage_outputs_concats_by_stage_index() -> None:
 
 def test_merge_stage_outputs_handles_none_inputs() -> None:
     assert _merge_stage_outputs(None, None) == {}
-    assert _merge_stage_outputs({0: [{"k": 1}]}, None) == {0: [{"k": 1}]}
+    # NEW SEMANTIC: ``right is None`` is the per-turn reset signal, not a
+    # no-op. ``router_node`` returns None on every new turn to drop the
+    # prior turn's outputs before the next stage_runner fan-out.
+    assert _merge_stage_outputs({0: [{"k": 1}]}, None) == {}
     assert _merge_stage_outputs(None, {0: [{"k": 1}]}) == {0: [{"k": 1}]}
+
+
+# ---------------------------------------------------------------------------
+# Per-turn reset reducers (bug-fix for "turn-2 bubble carries turn-1 text").
+# ---------------------------------------------------------------------------
+
+
+def test_reset_or_extend_appends_when_right_is_list() -> None:
+    assert _reset_or_extend(None, [{"a": 1}]) == [{"a": 1}]
+    assert _reset_or_extend([{"a": 1}], [{"b": 2}]) == [{"a": 1}, {"b": 2}]
+    assert _reset_or_extend([{"a": 1}], []) == [{"a": 1}]
+
+
+def test_reset_or_extend_resets_when_right_is_none() -> None:
+    # router_node returns None to clear per-turn working state at the start
+    # of every supervisor turn. Without this, ``stage_results`` would carry
+    # the prior turn's subagent result into emit_final and produce a
+    # concatenated AIMessage.
+    assert _reset_or_extend([{"a": 1}, {"b": 2}], None) == []
+    assert _reset_or_extend(None, None) == []
+
+
+def test_stage_results_two_turn_reset_simulation() -> None:
+    # Simulate what LangGraph does across two supervisor turns with our
+    # reducer: turn 1 lands a result, persists in checkpoint, turn 2's
+    # router_node returns None as the first update.
+    state: list[dict[str, str]] = []
+    # turn 1 — run_subagent_node return
+    state = _reset_or_extend(state, [{"content": "turn1"}])
+    assert state == [{"content": "turn1"}]
+    # turn 2 — router_node return (reset)
+    state = _reset_or_extend(state, None)
+    assert state == []
+    # turn 2 — run_subagent_node return
+    state = _reset_or_extend(state, [{"content": "turn2"}])
+    # emit_final_node now sees only turn 2's result — the bug fix.
+    assert state == [{"content": "turn2"}]
+
+
+def test_stage_outputs_two_turn_reset_simulation() -> None:
+    state: dict[int, list[dict[str, str]]] = {}
+    state = _merge_stage_outputs(state, {0: [{"content": "turn1"}]})
+    assert state == {0: [{"content": "turn1"}]}
+    state = _merge_stage_outputs(state, None)  # router reset
+    assert state == {}
+    state = _merge_stage_outputs(state, {0: [{"content": "turn2"}]})
+    assert state == {0: [{"content": "turn2"}]}
