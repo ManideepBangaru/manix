@@ -109,18 +109,26 @@ The MCP server enforces these. Clients ask for what they want; the server filter
 
 ### 3.1 Tools (LLM-invokable)
 
-**Reads:**
+**Reads (v1):**
 - `recall_user_facts(scope?, agent_id?) -> List[Fact]`
 - `recall_recent_documents(agent_id?, k=10) -> List[DocInteraction]`
-- `recall_similar_documents(query_text, k=5) -> List[DocInteraction]` *(server embeds)*
-- `search_episodic(query, time_window?) -> List[Event]`
-- `get_procedural_overlay(agent_id) -> str`
+- `recall_similar_documents(query_text, k=5) -> List[DocInteraction]` *(server embeds; lands in Step 2)*
+- `get_procedural_overlay(agent_id) -> str` *(returns empty list in v1 — extractor doesn't exist yet)*
 
-**Writes:**
+**Writes (v1):**
 - `record_fact(scope, agent_id?, fact, confidence?) -> fact_id`
 - `record_document_interaction(doc_summary, context_tags?) -> interaction_id`
 - `update_document_feedback(interaction_id, feedback)` — feedback ∈ `like|dislike|neutral`
+
+**Deferred to "first non-document episodic event type":**
 - `record_event(event_type, content, tags?) -> event_id`
+- `search_episodic(query, time_window?) -> List[Event]`
+- `episodic_events` table
+
+Tier 3 in v1 is **document interactions only**. The generic events surface
+is a speculative scaffold without a concrete second event type, so we
+defer it. Re-evaluate when a real second event type emerges (rejected
+major recommendation, bug report against agent behavior, etc.).
 
 ### 3.2 Resources (auto-loadable by capable clients)
 
@@ -151,7 +159,12 @@ derivation point is unchanged.
 3. Harness posts a summary + 3-5 takeaways to chat.
 4. UI shows like / dislike / neutral chips under the summary.
 5. User clicks one (or skips — NULL ≠ neutral).
-6. Frontend calls `update_document_feedback` on the MCP server.
+6. Frontend calls a **harness control-plane route** (e.g.
+   `POST /threads/{tid}/feedback`) — *not* the memory server directly. The
+   harness route validates ownership of the thread + interaction and then
+   calls `update_document_feedback` on the memory server using the
+   server-side bearer token. The browser never sees the memory-server
+   token or URL. See ADR-0002.
 7. On the next document or related query, the agent calls
    `recall_recent_documents` and `recall_similar_documents`, surfaces relevant
    prior feedback in its reasoning context.
@@ -204,11 +217,23 @@ Each step has a definition of done. Don't move on until DoD is green.
 - [ ] Wire bearer-token auth from env var.
 - [ ] Point Claude Desktop's MCP config at `http://localhost:8765/mcp`.
 
-**DoD:** open Claude Desktop, attach `memory://user/profile`, ask "what do
-you know about me?" — get an answer derived from your seeded facts.
+**DoD (gate):** MCP Inspector
+(`npx @modelcontextprotocol/inspector`) connected to
+`http://localhost:8765/mcp` lists the `recall_user_facts` tool and the
+`memory://user/profile` resource; calling the tool with the seeded
+namespace returns the facts; reading the resource returns the assembled
+profile prompt block.
 
-**This step is independently useful.** You now have persistent user memory in
-Claude Desktop. The harness doesn't exist yet, and that's fine.
+**DoD (bonus / not a gate):** Claude Desktop attaches `memory://user/profile`
+and answers "what do you know about me?" from those facts. If your
+Claude.ai plan tier and Desktop version support remote HTTP MCP integrations,
+this should also pass — but it is **not** the proof gate for Step 1. The
+Inspector check is. See ADR-0003.
+
+**This step is independently useful.** Even before the harness exists, any
+MCP-speaking client that supports remote HTTP MCPs can read your seeded
+facts. Inspector proves that surface is real; Claude Desktop is the first
+end-user demo of it.
 
 ### Step 2 — Episodic + document feedback (Tier 3)
 
@@ -256,17 +281,30 @@ Claude Desktop passed in Step 1.
 **DoD:** upload doc, give feedback, open new thread, agent demonstrably recalls
 the prior feedback when a similar document is shared.
 
-### Step 6 — Background extractor (lives in the memory server)
+### Step 6 — Background extractor (lives in the memory server, in-process)
 
 **Goal:** semantic memory updates itself from episodic data + conversation summaries.
 
-- [ ] Worker process (`arq` or simple async task) inside the memory server.
+- [ ] `extractor/` submodule inside the memory-server process. **No
+  separate worker, no Redis, no arq for v1.** Each tool that writes an
+  extract-triggering row calls `asyncio.create_task(extractor.run(...))`
+  before returning. See ADR-0004.
 - [ ] Triggered by writes to `document_interactions` and by an explicit
   `extract_now` MCP tool the harness can call at thread close.
-- [ ] Conflict policy: last-write-wins with confidence scores, soft-delete via
-  `superseded_by` pointer.
+- [ ] Conflict policy: **never hard-delete.** A new conflicting fact gets
+  a new row with `superseded_by` set on the loser. The current-truth view
+  is `WHERE superseded_by IS NULL`. Confidence scores break ties at
+  extraction time. Errors are caught and logged via structlog; they never
+  propagate to the original write's response.
+- [ ] Idempotency: extractor reads "what facts have not yet been derived
+  from this interaction" and writes only the new ones; reruns after a
+  process restart are no-ops.
 
 **DoD:** mention a new fact in a thread, close it, new thread sees the fact.
+
+**Upgrade trigger for `arq` + Redis:** multi-user, slow extractions worth
+removing from any sync path, retry semantics beyond rerun-on-trigger, or
+cron-style scheduled extraction.
 
 ### Step 7 — Tier 4 (procedural overlay) and beyond
 
@@ -287,7 +325,7 @@ Desktop), not interpreted by the server.
 | D5 | Auth scheme v1 | Before Step 1 | Bearer token from env |
 | D6 | Extractor trigger frequency | Before Step 6 | On thread close + on episodic insert; rate-limited |
 | D7 | Repo layout | Before Step 1 | Monorepo: `apps/memory-server/`, `apps/harness/` |
-| D8 | Memory server's Postgres: shared with harness or separate | Before Step 1 | Same instance, separate schemas — cheap, clean boundary |
+| D8 | Memory server's Postgres: shared with harness or separate | Before Step 1 | **Same instance, separate databases** (`harness`, `memory`) — keeps the ADR-0001 two-app boundary at the DB level, makes the future cloud/standalone-product move a single `DATABASE_URL` swap, near-zero ops cost over schemas. Use the `pgvector/pgvector:pg16` image and a `postgres-init.sh` that creates both DBs and runs `CREATE EXTENSION vector` in `memory`. |
 
 ---
 
