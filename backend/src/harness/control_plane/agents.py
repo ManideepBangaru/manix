@@ -543,6 +543,7 @@ async def test_agent(request: Request) -> Response:
         "skills": [],
         "mcps": [],
         "builtins": [],
+        "sub_subagents": [],
     }
     if body.agent_id is not None:
         saved = await hydrate_for_test(body.agent_id)
