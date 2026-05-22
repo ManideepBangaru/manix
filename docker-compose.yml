@@ -34,12 +34,17 @@ name: manix
 
 services:
   postgres:
-    # NOTE: Step 1 only needs the memory database; pgvector lands in Step 2
-    # when document_interactions arrives. Keep the stock alpine image until
-    # then — swapping to pgvector/pgvector:pg16 against the existing pgdata
-    # volume risks musl→glibc collation issues (see memory plan D8 for the
-    # final Step-2 shape).
-    image: postgres:16-alpine
+    # Step 2 swaps to pgvector/pgvector:pg16 — same Postgres 16 line, ships
+    # the `vector` extension out of the box (plan D8). The previous
+    # postgres:16-alpine image was musl-based; this one is glibc-based, so
+    # an *existing* pgdata volume initialised under alpine MUST be reset:
+    #     docker compose down -v
+    # On a fresh volume, ops/postgres/postgres-init.sh creates the `memory`
+    # database AND enables the vector extension in it.
+    # Migration 002_document_interactions.sql also CREATEs the extension
+    # defensively for pre-existing memory DBs that were created before the
+    # init-script hook landed.
+    image: pgvector/pgvector:pg16
     environment:
       POSTGRES_USER: harness
       POSTGRES_PASSWORD: harness
@@ -129,6 +134,11 @@ services:
       # Set to `false` once you've curated your own facts via direct SQL or
       # the (Step 6) extractor.
       MEMORY_AUTOSEED_IF_EMPTY: ${MEMORY_AUTOSEED_IF_EMPTY:-true}
+      # Step 2: embeddings. The server embeds doc summaries on write and
+      # query text on similarity search. The key stays server-side; clients
+      # never see it (ADR-0001).
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      MEMORY_EMBEDDING_MODEL: ${MEMORY_EMBEDDING_MODEL:-text-embedding-3-small}
     ports:
       - "8765:8765"
     healthcheck:
