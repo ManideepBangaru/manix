@@ -9,13 +9,37 @@ Inspector, future LLM frontends. See
 [ADR-0001](../../docs/adr/0001-memory-as-standalone-mcp-server.md) for why
 this is a separate app.
 
-**Step 1 surface** — the only surface this folder ships today:
+**Step 1 surface** (Tier 2 reads):
 
 - Tool `recall_user_facts(scope?, agent_id?)` — returns facts for the
   authenticated owner, filtered by the namespace tuple.
 - Resource `memory://user/profile` — assembled user-global semantic facts
   as a prompt block, ready to attach in Claude Desktop or any
   resource-capable MCP client.
+
+**Step 2 surface** (Tier 3 — document interactions):
+
+- Tool `record_document_interaction(agent_id, doc_summary, ...)` — embeds the
+  summary with `text-embedding-3-small` and stores the interaction (feedback
+  starts NULL).
+- Tool `update_document_feedback(interaction_id, feedback)` — patches the
+  user's reaction (`like` / `dislike` / `neutral`) onto a prior interaction.
+- Tool `recall_recent_documents(agent_id?, k=10)` — newest interactions
+  first.
+- Tool `recall_similar_documents(query_text, agent_id?, k=5)` — cosine
+  similarity over `doc_summary` embeddings (server embeds the query).
+
+Step 2 requires `OPENAI_API_KEY` in the server's environment. The four
+document-interaction tools surface a clear error without it. See
+[migrations/002_document_interactions.sql](migrations/002_document_interactions.sql)
+for the schema and [docs/plans/memory-architecture-plan.md §4.2](../../docs/plans/memory-architecture-plan.md#42-storage-inside-the-mcp-server).
+
+> ⚠ **Upgrading from Step 1**: the postgres image switched to
+> `pgvector/pgvector:pg16`. If your `pgdata` volume was initialised under
+> the previous `postgres:16-alpine` (musl), Postgres will refuse to start
+> against the new image due to a collation mismatch. Reset with
+> `docker compose down -v`; `autoseed_if_empty` will rebuild Step 1's facts
+> on first boot.
 
 ## Quickstart — `docker compose` (recommended)
 
@@ -120,10 +144,13 @@ apps/memory-server/
 │   ├── db.py              # async psycopg pool
 │   ├── migrate.py         # tiny migration runner
 │   ├── seed.py            # CLI: seed semantic facts
+│   ├── embeddings.py      # OpenAI text-embedding-3-small (1536)
 │   └── storage/
-│       └── semantic.py    # Tier 2 reads
+│       ├── semantic.py    # Tier 2 reads
+│       └── episodic.py    # Tier 3 document interactions
 ├── migrations/
-│   └── 001_semantic_store.sql
+│   ├── 001_semantic_store.sql
+│   └── 002_document_interactions.sql
 ├── scripts/
 │   └── verify.py          # Inspector-equivalent smoke test
 └── tests/
