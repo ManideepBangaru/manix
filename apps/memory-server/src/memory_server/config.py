@@ -33,6 +33,11 @@ class Settings:
     # column width is fixed at 1536; changing the model is only safe if
     # the new model also returns 1536 dims (the embeddings module asserts).
     embedding_model: str
+    # Step 6 extractor model (ADR-0006). OpenAI chat-completions with
+    # structured outputs. `gpt-4o-mini` is the cost-sensible default; the
+    # extractor's job (single short turn, structured JSON output) doesn't
+    # need a frontier model.
+    extractor_model: str
 
 
 def _require(name: str) -> str:
@@ -81,6 +86,9 @@ def load_settings() -> Settings:
         openai_api_key=os.environ.get("OPENAI_API_KEY") or None,
         embedding_model=os.environ.get(
             "MEMORY_EMBEDDING_MODEL", "text-embedding-3-small"
+        ),
+        extractor_model=os.environ.get(
+            "MEMORY_EXTRACTOR_MODEL", "gpt-4o-mini"
         ),
     )
     return _cached

@@ -1,4 +1,4 @@
-"""Inspector-equivalent smoke test for the Step 1 + Step 2 DoDs.
+"""Inspector-equivalent smoke test for the Step 1 + Step 2 + Step 6 DoDs.
 
 Talks to a running memory-server over streamable HTTP with a real MCP client
 and checks every assertion the Inspector path requires:
@@ -21,8 +21,18 @@ and checks every assertion the Inspector path requires:
     7. `recall_similar_documents` with a paraphrased query surfaces the
        seeded interaction as the top hit (distance below threshold).
 
+  Step 6 (gated behind `--step6`; requires OPENAI_API_KEY):
+    8. `extract_now` tool is listed.
+    9. extract_now over a synthetic transcript inserts at least one fact;
+       the new fact is visible via `recall_user_facts` immediately.
+   10. Re-running extract_now with the SAME source cursor is a no-op
+       (idempotency).
+   11. Conflict path: a contradicting transcript supersedes the older row;
+       default `recall_user_facts` returns the winner only (older one is
+       hidden by the `superseded_by IS NULL` filter).
+
 Run:
-    uv run python scripts/verify.py [--url http://localhost:8765]
+    uv run python scripts/verify.py [--url http://localhost:8765] [--step6]
 
 Reads MEMORY_SERVER_BEARER_TOKEN from env or .env.
 """
@@ -109,12 +119,13 @@ def _coerce_result(call_result: object) -> object:
     return None
 
 
-async def run(base_url: str, token: str, run_step2: bool) -> int:
+async def run(base_url: str, token: str, run_step2: bool, run_step6: bool) -> int:
     failures = 0
 
     print("Memory-server DoD smoke test")
     print(f"  target: {base_url}")
     print(f"  step 2: {'on' if run_step2 else 'skipped'}")
+    print(f"  step 6: {'on' if run_step6 else 'skipped'}")
     print()
 
     # ── 1. /healthz reachable unauthenticated ────────────────────────────
@@ -232,12 +243,25 @@ async def run(base_url: str, token: str, run_step2: bool) -> int:
             if run_step2:
                 failures += await _run_step2_checks(client)
 
+            if run_step6:
+                if "extract_now" in tool_names:
+                    _ok("tool `extract_now` listed")
+                else:
+                    failures += 1
+                    _fail("tool `extract_now` missing — Step 6 not wired")
+                failures += await _run_step6_checks(client)
+
     except Exception as exc:
         failures += 1
         _fail(f"MCP client error: {exc}")
 
     print()
-    label = "Step 1 + Step 2 DoD" if run_step2 else "Step 1 DoD"
+    labels = ["Step 1"]
+    if run_step2:
+        labels.append("Step 2")
+    if run_step6:
+        labels.append("Step 6")
+    label = " + ".join(labels) + " DoD"
     if failures == 0:
         print(f"{OK} {label} passes.")
         return 0
@@ -380,10 +404,212 @@ async def _run_step2_checks(client: Client) -> int:
     return failures
 
 
+async def _run_step6_checks(client: Client) -> int:
+    """End-to-end: extract_now → fact lands → idempotent rerun → conflict.
+
+    Uses a fresh thread_id per run so the per-thread cursor + rate-limit
+    state starts empty. The "fact" sentinels are stylistic enough that
+    the extractor reliably surfaces them (idiosyncratic colour preference,
+    a contradicting follow-up). If the model drifts, tighten the prompt
+    in extractor/prompts.py — verify.py asserts the contract, not the
+    model's judgement.
+    """
+    import uuid as _uuid
+
+    failures = 0
+    thread_a = f"verify-step6-{_uuid.uuid4().hex[:8]}"
+
+    print("[step6/1] extract_now over a synthetic transcript")
+    sentinel = "lime green"
+    transcript_one = [
+        {
+            "id": f"{thread_a}-1",
+            "role": "user",
+            "content": (
+                f"By the way, my favorite colour is {sentinel}. I always pick "
+                f"{sentinel} for my hex backgrounds and stickers."
+            ),
+        },
+        {
+            "id": f"{thread_a}-2",
+            "role": "assistant",
+            "content": (
+                f"Noted — {sentinel} as a top colour preference. I'll factor "
+                "it in next time you ask for design suggestions."
+            ),
+        },
+    ]
+    try:
+        call = await client.call_tool(
+            "extract_now",
+            {"thread_id": thread_a, "transcript": transcript_one},
+        )
+    except Exception as exc:
+        msg = str(exc)
+        if "OPENAI_API_KEY" in msg:
+            _fail(
+                "extract_now failed: OPENAI_API_KEY not set in the *server's* "
+                "env. Export it and restart the server."
+            )
+        else:
+            _fail(f"extract_now failed: {exc}")
+        return failures + 1
+    payload = _coerce_result(call)
+    if not isinstance(payload, dict):
+        failures += 1
+        _fail(f"extract_now returned unexpected payload: {payload!r}")
+        return failures
+    inserted = payload.get("inserted_ids") or []
+    if not isinstance(inserted, list) or not inserted:
+        failures += 1
+        _fail(
+            f"extract_now inserted nothing. skipped={payload.get('skipped')!r} "
+            f"reason={payload.get('skip_reason')!r}. The extraction prompt may "
+            "have drifted — inspect extractor/prompts.py."
+        )
+        return failures
+    _ok(f"extract_now inserted {len(inserted)} new fact(s)")
+
+    # Confirm at least one new fact is reachable via recall_user_facts.
+    call = await client.call_tool("recall_user_facts", {})
+    facts = _coerce_facts(call)
+    fact_blob = " ".join(str(f.get("fact", "")) for f in facts).lower()
+    if sentinel in fact_blob:
+        _ok(f"recall_user_facts surfaces a fact mentioning '{sentinel}'")
+    else:
+        failures += 1
+        _fail(
+            f"recall_user_facts has no fact mentioning '{sentinel}'. The "
+            "extractor produced rows but recall isn't returning them. "
+            "Check the superseded_by filter."
+        )
+
+    print("[step6/2] idempotency — rerun on same cursor is a no-op")
+    try:
+        call = await client.call_tool(
+            "extract_now",
+            {"thread_id": thread_a, "transcript": transcript_one},
+        )
+    except Exception as exc:
+        _fail(f"extract_now (rerun) failed: {exc}")
+        return failures + 1
+    rerun = _coerce_result(call)
+    # Specifically expect the cursor to have advanced past every message in
+    # the slice, so guard 1 (`too_few_new_messages`) fires before the
+    # rate-limit guard 3. Pinning the skip_reason here means a future
+    # regression that broke the cursor but left the rate-limit working
+    # (different subsystem) would fail this check loudly instead of being
+    # masked by a generic "skipped=True" pass.
+    if (
+        isinstance(rerun, dict)
+        and rerun.get("skipped")
+        and rerun.get("skip_reason") == "too_few_new_messages"
+    ):
+        _ok("rerun skipped via cursor advance (skip_reason=too_few_new_messages)")
+    elif isinstance(rerun, dict) and rerun.get("skipped"):
+        # Soft pass: idempotent in effect, but via a different guard than
+        # the cursor (rate-limit, no_user_messages, …). Surface so a human
+        # can decide if the cursor logic regressed.
+        failures += 1
+        _fail(
+            "rerun was skipped but NOT by the cursor — got "
+            f"skip_reason={rerun.get('skip_reason')!r}. Expected "
+            "'too_few_new_messages' (cursor advance). Either the rate-limit "
+            "guard fired first or the cursor isn't advancing."
+        )
+    elif isinstance(rerun, dict) and not (rerun.get("inserted_ids") or []):
+        _ok("rerun produced no new rows (cursor moved, slice empty)")
+    else:
+        failures += 1
+        _fail(
+            f"rerun was not idempotent — got {rerun!r}. The source-cursor "
+            "logic in extractor/runner.py may be off."
+        )
+
+    print("[step6/3] conflict path — contradicting fact supersedes the old one")
+    thread_b = f"verify-step6-{_uuid.uuid4().hex[:8]}"
+    new_sentinel = "deep navy blue"
+    transcript_two = [
+        {
+            "id": f"{thread_b}-1",
+            "role": "user",
+            "content": (
+                f"Update: I changed my mind. My favorite colour is now "
+                f"{new_sentinel}, definitely not lime green any more — I find "
+                "the older choice too saturated for my eyes."
+            ),
+        },
+        {
+            "id": f"{thread_b}-2",
+            "role": "assistant",
+            "content": (
+                f"Got it — switching your colour preference to {new_sentinel}."
+            ),
+        },
+    ]
+    try:
+        call = await client.call_tool(
+            "extract_now",
+            {"thread_id": thread_b, "transcript": transcript_two},
+        )
+    except Exception as exc:
+        _fail(f"extract_now (conflict) failed: {exc}")
+        return failures + 1
+    conflict = _coerce_result(call)
+    if not isinstance(conflict, dict):
+        failures += 1
+        _fail(f"conflict extract returned unexpected payload: {conflict!r}")
+        return failures
+    superseded_ids = conflict.get("superseded_ids") or []
+    inserted_new = conflict.get("inserted_ids") or []
+    if superseded_ids and inserted_new:
+        _ok(
+            f"conflict path: {len(inserted_new)} new fact(s), "
+            f"{len(superseded_ids)} superseded"
+        )
+    else:
+        # Soft-fail: the model didn't propose a supersede this run. Not
+        # strictly broken — confidence may have been equal — but the DoD
+        # asks for the path to *exist*. Surface the payload so a human
+        # can re-judge.
+        failures += 1
+        _fail(
+            f"conflict extract did not supersede. inserted={inserted_new!r} "
+            f"superseded={superseded_ids!r}. Either prompt drift or "
+            "confidence-tie-breaking dropped it (storage/semantic.py)."
+        )
+
+    # Final assertion: default recall returns the NEW colour and not the OLD.
+    call = await client.call_tool("recall_user_facts", {})
+    facts = _coerce_facts(call)
+    fact_blob = " ".join(str(f.get("fact", "")) for f in facts).lower()
+    has_new = new_sentinel in fact_blob
+    has_old = sentinel in fact_blob
+    if has_new and not has_old:
+        _ok(
+            f"recall returns the winner ('{new_sentinel}') and hides the "
+            f"loser ('{sentinel}') — superseded_by filter works"
+        )
+    elif has_new and has_old:
+        failures += 1
+        _fail(
+            f"both old ('{sentinel}') and new ('{new_sentinel}') colour "
+            "facts visible — `superseded_by IS NULL` filter not applied"
+        )
+    elif not has_new:
+        failures += 1
+        _fail(
+            f"new colour ('{new_sentinel}') missing from recall. "
+            "Conflict insert may have been dropped."
+        )
+
+    return failures
+
+
 def _main() -> int:
     load_dotenv()
     parser = argparse.ArgumentParser(
-        description="Memory-server Step 1 + Step 2 DoD smoke test"
+        description="Memory-server Step 1 + Step 2 + Step 6 DoD smoke test"
     )
     parser.add_argument(
         "--skip-step2",
@@ -391,6 +617,14 @@ def _main() -> int:
         help=(
             "Skip Step-2 (document interactions) checks. Useful when the "
             "server has no OPENAI_API_KEY available."
+        ),
+    )
+    parser.add_argument(
+        "--step6",
+        action="store_true",
+        help=(
+            "Also run Step-6 (background extractor + supersession) checks. "
+            "Requires OPENAI_API_KEY in the server's env."
         ),
     )
     parser.add_argument(
@@ -408,7 +642,12 @@ def _main() -> int:
         print("ERROR: bearer token missing — set MEMORY_SERVER_BEARER_TOKEN or pass --token")
         return 2
     return asyncio.run(
-        run(args.url.rstrip("/"), args.token, run_step2=not args.skip_step2)
+        run(
+            args.url.rstrip("/"),
+            args.token,
+            run_step2=not args.skip_step2,
+            run_step6=args.step6,
+        )
     )
 
 
