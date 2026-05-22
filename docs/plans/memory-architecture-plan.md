@@ -270,16 +270,29 @@ end-user demo of it.
 **DoD:** harness agent passes the same "what do you know about me?" test that
 Claude Desktop passed in Step 1.
 
-### Step 5 — Document feedback in the harness UI
+### Step 5 — Document feedback in the harness UI — **DEFERRED (2026-05-23)**
 
-**Goal:** end-to-end document feedback loop from the Next.js frontend.
+**Status:** Deferred per [ADR-0006](../adr/0006-defer-step-5-and-trigger-extractor-per-turn.md).
+Step 6 was unblocked first because its benefit (semantic memory updates
+itself from conversation) is independent of Step 5's UI scope. The four
+Step-2 memory-server tools that this step would have driven remain
+reachable from Claude Desktop / Inspector / any MCP client; only the
+*harness UI* surface is deferred.
 
-- [ ] File upload + summary in chat.
-- [ ] Like/dislike/neutral chips wired to `update_document_feedback`.
-- [ ] Next-turn retrieval via `recall_recent_documents` and `recall_similar_documents`.
+**Original goal:** end-to-end document feedback loop from the Next.js frontend.
 
-**DoD:** upload doc, give feedback, open new thread, agent demonstrably recalls
-the prior feedback when a similar document is shared.
+- [ ] File upload + summary in chat. (deferred)
+- [ ] Like/dislike/neutral chips wired to `update_document_feedback`. (deferred)
+- [ ] Next-turn retrieval via `recall_recent_documents` and `recall_similar_documents`. (deferred)
+
+**DoD (when un-deferred):** upload doc, give feedback, open new thread,
+agent demonstrably recalls the prior feedback when a similar document is
+shared.
+
+**Un-defer trigger.** Either (a) a documented need for in-chat document
+analysis surfaces, or (b) the owner wants to share a document with an
+agent and have its feedback shape future recommendations. See
+[DEFERRED.md "Step 5 — Document feedback UI"](../../DEFERRED.md).
 
 ### Step 6 — Background extractor (lives in the memory server, in-process)
 
@@ -290,17 +303,38 @@ the prior feedback when a similar document is shared.
   extract-triggering row calls `asyncio.create_task(extractor.run(...))`
   before returning. See ADR-0004.
 - [ ] Triggered by writes to `document_interactions` and by an explicit
-  `extract_now` MCP tool the harness can call at thread close.
+  `extract_now` MCP tool the harness calls **after every supervisor turn**
+  (chitchat or emit_final). The original "at thread close" trigger was
+  swapped for per-turn extraction in [ADR-0006](../adr/0006-defer-step-5-and-trigger-extractor-per-turn.md);
+  the harness has no thread-close concept and a scheduler is forbidden
+  by ADR-0004.
+- [ ] **Structured `source` values** on `semantic_facts` (locked per ADR-0006):
+  - `doc:{interaction_id}` — document-derived facts.
+  - `thread:{thread_id}:up_to_msg:{message_id}` — thread-derived facts.
+  The extractor uses the highest `up_to_msg` for a thread as its cursor;
+  empty transcript slices skip the LLM call entirely.
+- [ ] **Cheap pre-LLM guards** (also locked per ADR-0006): skip if `<2`
+  new messages in the slice, skip if last extract for this thread was
+  `<30s` ago, skip if the slice contains no user assertions.
 - [ ] Conflict policy: **never hard-delete.** A new conflicting fact gets
   a new row with `superseded_by` set on the loser. The current-truth view
-  is `WHERE superseded_by IS NULL`. Confidence scores break ties at
-  extraction time. Errors are caught and logged via structlog; they never
-  propagate to the original write's response.
+  is `WHERE superseded_by IS NULL` (default in `recall_facts`; opt-in flag
+  for audit tools). Confidence scores break ties at extraction time —
+  equal-or-lower confidence proposals are dropped, not appended. Errors
+  are caught and logged via structlog; they never propagate to the
+  original write's response.
 - [ ] Idempotency: extractor reads "what facts have not yet been derived
-  from this interaction" and writes only the new ones; reruns after a
+  from this source cursor" and writes only the new ones; reruns after a
   process restart are no-ops.
+- [ ] **Sync semantics differ by call site** (ADR-0006): document-write
+  triggers use `asyncio.create_task(...)` (fire-and-forget per ADR-0004);
+  the `extract_now` tool **awaits** the extractor inline so the harness
+  knows memory is consistent for the next turn.
 
-**DoD:** mention a new fact in a thread, close it, new thread sees the fact.
+**DoD:** mention a new fact in a thread, send one more turn (which
+triggers the post-turn `extract_now`), new thread sees the fact via
+`recall_user_facts`. Conflict path: a contradicting fact gets `superseded_by`
+set on the older row; default recall returns the new one.
 
 **Upgrade trigger for `arq` + Redis:** multi-user, slow extractions worth
 removing from any sync path, retry semantics beyond rerun-on-trigger, or

@@ -3,23 +3,50 @@
 Step 1 surface: `recall_user_facts` (Tier 2 reads).
 Step 2 surface: `record_document_interaction`, `update_document_feedback`,
 `recall_recent_documents`, `recall_similar_documents` (Tier 3).
+Step 6 surface: `extract_now` (harness-driven post-turn extraction).
+Step 6 also wires `asyncio.create_task(extractor.run_for_document(...))`
+onto `record_document_interaction` per ADR-0004 fire-and-forget.
 
-Plan §10 ("things to push back on"): writes for Tier 2 (`record_fact`) and
-the procedural overlay tool are NOT in scope here — they ship with the
-extractor in Step 6 / Step 7 respectively.
+Plan §10 ("things to push back on"): writes for Tier 2 (`record_fact`)
+remain extractor-owned — there is no `record_fact` MCP tool, only
+`extract_now` which the harness calls with a transcript. Procedural
+overlay (Step 7) is still deferred.
 """
 
 from __future__ import annotations
 
+import asyncio
 from typing import Annotated, Literal
 
+import structlog
 from fastmcp import FastMCP
-from pydantic import Field
+from pydantic import BaseModel, Field
 
 from .auth import current_owner_user_id
 from .config import get_settings
 from .embeddings import embed_text
+from .extractor import TranscriptMessage, run_for_document, run_for_thread
 from .storage import episodic, semantic
+
+log = structlog.get_logger(__name__)
+
+
+# Module-level set of in-flight document-extraction tasks (ADR-0004
+# fire-and-forget). We hold strong references so the asyncio runtime
+# doesn't garbage-collect a Task before it finishes; the set self-prunes
+# via each task's done callback.
+_doc_extract_tasks: set[asyncio.Task[None]] = set()
+
+
+# Pydantic shape for `extract_now`'s transcript argument. FastMCP turns
+# this into a JSON-schema fragment that MCP clients see in the tool spec.
+# Keeping it BaseModel-shaped (vs. a TypedDict) gives strict validation
+# at the protocol boundary — a malformed transcript fails at the MCP
+# layer with a useful error, not deep inside the extractor.
+class TranscriptMessageIn(BaseModel):
+    id: str
+    role: Literal["user", "assistant"]
+    content: str
 
 
 def register(mcp: FastMCP) -> None:
@@ -140,6 +167,24 @@ def register(mcp: FastMCP) -> None:
             doc_ref=doc_ref,
             context_tags=context_tags,
         )
+        # Fire-and-forget extraction (ADR-0004). The runner catches every
+        # exception itself, so we don't need a wrapper Task to absorb
+        # errors — but we keep the reference local so the runtime doesn't
+        # garbage-collect the task before it runs (Python docs:
+        # asyncio.create_task() callers should hold a reference).
+        _task = asyncio.create_task(  # noqa: RUF006 — see comment above
+            run_for_document(
+                owner_user_id=owner,
+                interaction_id=interaction_id,
+                doc_summary=doc_summary,
+                context_tags=context_tags,
+            )
+        )
+        # Stash the task on the function attribute so the local goes out of
+        # scope cleanly without dropping the task. The set self-prunes via
+        # the done callback below.
+        _doc_extract_tasks.add(_task)
+        _task.add_done_callback(_doc_extract_tasks.discard)
         return {"interaction_id": interaction_id}
 
     @mcp.tool
@@ -251,3 +296,57 @@ def register(mcp: FastMCP) -> None:
             k=k,
         )
         return [r.to_jsonable() for r in rows]
+
+    # ── Step 6 — extractor trigger (ADR-0006) ───────────────────────────
+
+    @mcp.tool
+    async def extract_now(
+        thread_id: Annotated[
+            str,
+            Field(
+                description=(
+                    "Stable id of the supervisor thread this slice came "
+                    "from. Used to build the structured `source` cursor "
+                    "`thread:{thread_id}:up_to_msg:{message_id}` so reruns "
+                    "are idempotent (ADR-0006)."
+                )
+            ),
+        ],
+        transcript: Annotated[
+            list[TranscriptMessageIn],
+            Field(
+                description=(
+                    "Recent supervisor + user messages, oldest first. The "
+                    "extractor will slice this to messages strictly after "
+                    "its last cursor for `thread_id`. Filter out system "
+                    "and tool messages before sending — only user/assistant "
+                    "turns carry assertions worth extracting."
+                )
+            ),
+        ],
+    ) -> dict[str, object]:
+        """Run the extractor over a transcript slice. Awaitable.
+
+        Returns telemetry: `inserted_ids`, `superseded_ids`, `skipped`,
+        `skip_reason`. The harness uses `inserted_ids` to decide whether
+        to invalidate its profile-block cache (only worth invalidating if
+        something actually changed). See ADR-0006 sync semantics — this
+        tool awaits the extractor inline, unlike the doc-write trigger
+        which is fire-and-forget.
+        """
+        owner = current_owner_user_id()
+        msgs = [
+            TranscriptMessage(id=m.id, role=m.role, content=m.content)
+            for m in transcript
+        ]
+        result = await run_for_thread(
+            owner_user_id=owner,
+            thread_id=thread_id,
+            transcript=msgs,
+        )
+        return {
+            "inserted_ids": result.inserted_ids,
+            "superseded_ids": result.superseded_ids,
+            "skipped": result.skipped,
+            "skip_reason": result.skip_reason,
+        }

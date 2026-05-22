@@ -129,15 +129,17 @@ Supervisor prompt is updated to "always call `find_agent` first if you're unsure
 
 ## Future — Persistence & Memory
 
-### Real persistence / semantic memory layer
+### ~~Real persistence / semantic memory layer~~ — superseded 2026-05-21
 
-**Why deferred.** The owner explicitly said "we are going to build this persistence layer later" — it's a separate design exercise. v1 covers the conversation-transcript persistence via `PostgresSaver`, which is what's actually needed for time travel and resuming threads.
+**Status.** Rebuilt as a standalone MCP server (`apps/memory-server/`), not an embedded LangGraph `Store`. See [ADR-0001](docs/adr/0001-memory-as-standalone-mcp-server.md) and [docs/plans/memory-architecture-plan.md](docs/plans/memory-architecture-plan.md). Steps 1–4 shipped; Step 6 in progress; Step 5 (document feedback UI) deferred — see entry below.
 
-**Trigger.** Owner is ready to design the semantic / episodic memory subsystem.
+### Step 5 — Document feedback UI in the harness
 
-**Plan.** Use LangGraph's `Store` primitive (Postgres-backed), namespaced by `(user_id, agent_id)` for per-agent memories and `(user_id, "shared")` for cross-agent user facts ("user is vegetarian", "user lives in Bangalore"). Each subagent gets a `remember(fact: str)` tool and a `recall(query: str)` tool. Subagent factory wires the store into each deepagent. Supervisor optionally also reads cross-agent facts to improve routing.
+**Why deferred.** Bundles four sub-deliverables (file upload, chat-side document summarisation, like/dislike/neutral chip wiring with a control-plane route per ADR-0002, and next-turn retrieval) that are all frontend-shaped. None of them block Step 6 (background extractor), and the memory-server tool surface that this step would have driven (`record_document_interaction`, `update_document_feedback`, `recall_recent_documents`, `recall_similar_documents`) is already reachable from Claude Desktop / Inspector / any MCP client. See [ADR-0006](docs/adr/0006-defer-step-5-and-trigger-extractor-per-turn.md).
 
-**Schema hooks.** LangGraph `Store` will create its own tables when initialized. No conflict with v1 tables.
+**Trigger.** A documented need for in-chat document analysis surfaces, OR the owner wants to share a document with an agent and have its feedback shape future recommendations.
+
+**Plan.** [docs/plans/memory-architecture-plan.md §5 Step 5](docs/plans/memory-architecture-plan.md) — the sub-task list is intact; the deferral only suspends *the harness UI work*, not the server-side surface.
 
 ---
 

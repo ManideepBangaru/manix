@@ -225,11 +225,102 @@ def invalidate(user_id: str | None = None) -> None:
             _cache.pop(key, None)
 
 
+# ---------------------------------------------------------------------------
+# Step 6 / ADR-0006 — extract_now trigger
+# ---------------------------------------------------------------------------
+
+
+async def trigger_extract(
+    *,
+    user_id: str,
+    thread_id: str,
+    transcript: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """Call the memory server's ``extract_now`` tool over MCP.
+
+    ``transcript`` is the supervisor's filtered slice — user + assistant
+    messages only, oldest first, each a dict ``{"id": ..., "role": ...,
+    "content": ...}``. The memory server's extractor handles cursor
+    bookkeeping and the cheap pre-LLM guards; this seam is just the
+    transport.
+
+    Returns the tool's payload (``inserted_ids``, ``superseded_ids``,
+    ``skipped``, ``skip_reason``) on success, or ``{"skipped": True,
+    "skip_reason": "harness_error:<exc>"}`` on any failure. Callers should
+    use ``inserted_ids`` (or any non-empty supersession list) to decide
+    whether to ``invalidate(user_id)`` — there's no point dropping the
+    profile cache when the extractor returned no changes.
+    """
+    if not thread_id or not transcript:
+        return {"skipped": True, "skip_reason": "harness_empty_input"}
+    try:
+        client = await _get_client()
+        tools = await client.get_tools(server_name="memory")
+        extract = next((t for t in tools if t.name == "extract_now"), None)
+        if extract is None:
+            log.warning("memory_client.tool_missing", tool="extract_now")
+            return {"skipped": True, "skip_reason": "tool_missing"}
+        raw = await extract.ainvoke(
+            {
+                "thread_id": thread_id,
+                "transcript": transcript,
+            }
+        )
+        payload = _unwrap_single_result(raw)
+        if not isinstance(payload, dict):
+            log.warning(
+                "memory_client.extract.bad_payload",
+                type=type(payload).__name__,
+            )
+            return {"skipped": True, "skip_reason": "bad_payload"}
+        inserted = payload.get("inserted_ids") or []
+        superseded = payload.get("superseded_ids") or []
+        if inserted or superseded:
+            # Drop the profile-block cache for this user so the next turn's
+            # chitchat / subagent reads the new facts. ADR-0006 names this
+            # invalidation as load-bearing for the DoD.
+            invalidate(user_id)
+        log.info(
+            "memory_client.extract.applied",
+            thread_id=thread_id,
+            inserted=len(inserted),
+            superseded=len(superseded),
+            skipped=payload.get("skipped"),
+        )
+        return payload
+    except Exception as exc:  # pragma: no cover - network dependent
+        log.warning("memory_client.extract.failed", error=str(exc))
+        return {"skipped": True, "skip_reason": f"harness_error:{exc}"}
+
+
+def _unwrap_single_result(raw: Any) -> Any:
+    """Pull the dict payload back out of MCP content-block wrappers.
+
+    Mirrors ``_unwrap_mcp_result`` but for a tool whose return shape is a
+    single dict (not a list of facts). Same adapter version drift applies:
+    newer versions hand back the dict directly, the streamable-HTTP path
+    wraps it in ``[{"type": "text", "text": "<json>"}]``.
+    """
+    if isinstance(raw, dict):
+        return raw
+    if isinstance(raw, list):
+        for block in raw:
+            if isinstance(block, dict) and block.get("type") == "text":
+                text_value = block.get("text")
+                if isinstance(text_value, str):
+                    try:
+                        return json.loads(text_value)
+                    except json.JSONDecodeError:
+                        continue
+    return None
+
+
 # Test-only seam: the unit tests inject a fake `_get_client` by replacing
 # this attribute. Keeping it as a module-level symbol is cleaner than
 # unittest.mock.patch chains in callers.
 __all__ = [
     "get_user_profile_block",
     "invalidate",
+    "trigger_extract",
     "_format_fact_block",
 ]
