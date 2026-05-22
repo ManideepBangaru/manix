@@ -96,6 +96,11 @@ services:
       LANGSMITH_API_KEY: ${LANGSMITH_API_KEY:-}
       LANGSMITH_TRACING: ${LANGSMITH_TRACING:-true}
       LANGSMITH_PROJECT: ${LANGSMITH_PROJECT:-harness-me}
+      # Step 4: harness → memory server (ADR-0001). Service-name URL works
+      # inside the compose network; bearer token is the SAME variable the
+      # memory-server service reads, so a single .env value configures both.
+      MEMORY_SERVER_URL: http://memory-server:8765/mcp
+      MEMORY_SERVER_BEARER_TOKEN: ${MEMORY_SERVER_BEARER_TOKEN:-dev-token-change-me}
     ports:
       # Map host :2024 → container :8000 so the frontend's existing
       # NEXT_PUBLIC_API_URL keeps working.

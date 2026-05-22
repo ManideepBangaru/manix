@@ -19,6 +19,8 @@ class Settings(BaseModel):
     ollama_base_url: str
     langsmith_tracing: bool
     langsmith_project: str
+    memory_server_url: str
+    memory_server_bearer_token: str
 
 
 @lru_cache(maxsize=1)
@@ -64,4 +66,16 @@ def get_settings() -> Settings:
         ollama_base_url=os.environ.get("OLLAMA_BASE_URL", "http://host.docker.internal:11434"),
         langsmith_tracing=os.environ.get("LANGSMITH_TRACING", "true").lower() == "true",
         langsmith_project=project,
+        # Memory server (ADR-0001). Default URL targets the docker-compose
+        # service name; native dev outside compose should override to
+        # ``http://localhost:8765/mcp``. Bearer token MUST match the
+        # memory-server container's ``MEMORY_SERVER_BEARER_TOKEN`` — the
+        # two apps share the env var name so a single ``.env`` value
+        # configures both.
+        memory_server_url=os.environ.get(
+            "MEMORY_SERVER_URL", "http://memory-server:8765/mcp"
+        ),
+        memory_server_bearer_token=os.environ.get(
+            "MEMORY_SERVER_BEARER_TOKEN", ""
+        ),
     )

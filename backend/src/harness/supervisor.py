@@ -54,6 +54,7 @@ from harness.checkpoint import get_checkpointer
 from harness.config import get_settings
 from harness.db import connection
 from harness.logging_setup import get_logger
+from harness.memory_client import get_user_profile_block
 from harness.router_prompt import (
     CHITCHAT_SYSTEM_PROMPT,
     PlanLLM,
@@ -329,6 +330,19 @@ async def build_supervisor(user_id: str | None = None) -> Any:
     async def chitchat_node(state: _SupervisorState) -> dict[str, Any]:
         history = state.get("messages") or []
         trailing = [m for m in history if not isinstance(m, SystemMessage)][-8:]
+        # Step 4 pre-model hook: fetch the user's global semantic facts from
+        # the standalone memory MCP server (ADR-0001) and prepend them to
+        # the chitchat system prompt. This is what makes
+        # "what do you know about me?" answer from real memory rather than
+        # the conversation transcript alone. Failure is silent — the helper
+        # returns ``""`` if the memory server is unreachable; chitchat then
+        # behaves exactly as it did pre-Step-4.
+        profile_block = await get_user_profile_block(user_id)
+        system_content = (
+            f"{profile_block}\n{CHITCHAT_SYSTEM_PROMPT}"
+            if profile_block
+            else CHITCHAT_SYSTEM_PROMPT
+        )
         # Stream the reply via ``astream`` so the frontend receives per-chunk
         # ``AIMessageChunk`` deltas through LangGraph's ``messages`` stream
         # mode. We aggregate the chunks (chunk + chunk yields a chunk whose
@@ -338,7 +352,7 @@ async def build_supervisor(user_id: str | None = None) -> Any:
         # state message cleanly instead of treating them as two messages.
         aggregated: BaseMessageChunk | None = None
         stream_iter: Any = model.astream(
-            [SystemMessage(content=CHITCHAT_SYSTEM_PROMPT), *trailing]
+            [SystemMessage(content=system_content), *trailing]
         )
         async for chunk in stream_iter:
             piece: BaseMessageChunk = chunk
