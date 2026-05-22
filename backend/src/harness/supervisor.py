@@ -54,7 +54,7 @@ from harness.checkpoint import get_checkpointer
 from harness.config import get_settings
 from harness.db import connection
 from harness.logging_setup import get_logger
-from harness.memory_client import get_user_profile_block
+from harness.memory_client import get_user_profile_block, trigger_extract
 from harness.router_prompt import (
     CHITCHAT_SYSTEM_PROMPT,
     PlanLLM,
@@ -190,6 +190,88 @@ class _CacheEntry:
 
 
 _cache: dict[str, _CacheEntry] = {}
+
+
+# Step 6 / ADR-0006: fire-and-forget post-turn extract tasks. We hold
+# strong references so the asyncio runtime doesn't drop a Task before it
+# finishes; each task removes itself from the set in its done callback.
+# The extractor's own per-thread rate-limit guard prevents a fast follow-up
+# turn from stacking duplicate extractions.
+_extract_tasks: set[asyncio.Task[dict[str, Any]]] = set()
+
+
+def _trailing_transcript_for_extract(
+    messages: list[BaseMessage],
+    *,
+    max_messages: int = 20,
+) -> list[dict[str, Any]]:
+    """Build the transcript slice the extractor sees.
+
+    Filters to user + assistant turns only — system messages and tool
+    messages carry no user assertions worth extracting. Caps at
+    ``max_messages`` so we don't send a huge transcript to the LLM every
+    turn; the extractor's cursor logic only acts on the slice after its
+    last high-water mark anyway, so capping the input is fine.
+    """
+    slice_msgs: list[dict[str, Any]] = []
+    for m in messages[-max_messages:]:
+        m_type = getattr(m, "type", None)
+        # LangChain's BaseMessage `.type` is "human", "ai", "system",
+        # "tool". We map to the extractor's role enum.
+        if m_type == "human":
+            role = "user"
+        elif m_type == "ai":
+            role = "assistant"
+        else:
+            continue
+        content_raw = getattr(m, "content", "")
+        if isinstance(content_raw, list):
+            # Anthropic-style multimodal content blocks. Join their text.
+            parts: list[str] = []
+            for block in content_raw:
+                if isinstance(block, dict):
+                    text_val = block.get("text")
+                    if isinstance(text_val, str):
+                        parts.append(text_val)
+            content = "".join(parts)
+        else:
+            content = str(content_raw or "")
+        if not content.strip():
+            continue
+        mid = getattr(m, "id", None) or f"msg-{uuid.uuid4().hex}"
+        slice_msgs.append({"id": mid, "role": role, "content": content})
+    return slice_msgs
+
+
+def _schedule_post_turn_extract(
+    *,
+    user_id: str,
+    thread_id: str,
+    messages: list[BaseMessage],
+) -> None:
+    """Fire-and-forget the extractor at the tail of a supervisor turn.
+
+    Called from chitchat_node and emit_final_node before they return. The
+    actual MCP round-trip happens concurrently with the graph's transition
+    to END, so the user-perceived latency is unchanged. The extractor's
+    rate-limit guard (30s per thread) prevents back-to-back turns from
+    stacking calls; cache invalidation on success happens inside
+    ``trigger_extract``.
+    """
+    if not thread_id:
+        return
+    transcript = _trailing_transcript_for_extract(messages)
+    if not transcript:
+        return
+    task = asyncio.create_task(
+        trigger_extract(
+            user_id=user_id,
+            thread_id=thread_id,
+            transcript=transcript,
+        )
+    )
+    _extract_tasks.add(task)
+    task.add_done_callback(_extract_tasks.discard)
 
 
 # ---------------------------------------------------------------------------
@@ -381,6 +463,23 @@ async def build_supervisor(user_id: str | None = None) -> Any:
             id=msg_id,
             content=content,
             additional_kwargs={"source": "supervisor_chitchat"},
+        )
+        # Step 6 / ADR-0006: schedule post-turn fact extraction. The new
+        # AIMessage isn't in `state['messages']` yet (we're about to
+        # return it), but the extractor only learns from USER turns —
+        # which are already present — so the trailing snapshot we hand it
+        # is accurate. Fire-and-forget; never affects user-visible latency.
+        try:
+            from langgraph.config import get_config
+
+            cfg = get_config() or {}
+            thread_id = (cfg.get("configurable") or {}).get("thread_id") or ""
+        except Exception:  # pragma: no cover - only when called outside graph
+            thread_id = ""
+        _schedule_post_turn_extract(
+            user_id=user_id,
+            thread_id=str(thread_id),
+            messages=list(history),
         )
         return {
             "messages": [ai],
@@ -596,6 +695,24 @@ async def build_supervisor(user_id: str | None = None) -> Any:
             for t_idx, t in enumerate(stage):
                 order_key[t["call_id"]] = (s_idx, t_idx)
         results.sort(key=lambda r: order_key.get(r["call_id"], (r.get("stage", 0), 0)))
+
+        # Step 6 / ADR-0006: kick off the post-turn extractor exactly once
+        # at the top of emit_final, regardless of which return branch we
+        # take. The extractor learns from USER messages, which are already
+        # in state['messages']; we don't need the still-being-built
+        # AIMessage in scope.
+        try:
+            from langgraph.config import get_config
+
+            cfg = get_config() or {}
+            thread_id = (cfg.get("configurable") or {}).get("thread_id") or ""
+        except Exception:  # pragma: no cover - only when called outside graph
+            thread_id = ""
+        _schedule_post_turn_extract(
+            user_id=user_id,
+            thread_id=str(thread_id),
+            messages=list(state.get("messages") or []),
+        )
 
         msg_id = f"sup-final-{uuid.uuid4().hex}"
         if not results:
