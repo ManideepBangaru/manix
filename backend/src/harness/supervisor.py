@@ -684,7 +684,7 @@ async def build_supervisor(user_id: str | None = None) -> Any:
             return "stage_runner"
         return "emit_final"
 
-    def emit_final_node(state: _SupervisorState) -> dict[str, Any]:
+    async def emit_final_node(state: _SupervisorState) -> dict[str, Any]:
         results = list(state.get("stage_results") or [])
         # Order by (stage, call dispatch order). Sends within a stage land in
         # whatever order they complete; sort by stage then by original index
