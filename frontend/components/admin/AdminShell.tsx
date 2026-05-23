@@ -306,7 +306,7 @@ function relTime(d: Date, now: Date = new Date()): string {
 
 interface ChatRow {
   id: string;
-  title: string;
+  title: string | null;
   updated: Date;
   branch: boolean;
 }
@@ -365,7 +365,7 @@ function ChatsPanel({ activeId }: { activeId?: string }) {
       const meta = (t.metadata as { title?: string; parent_thread_id?: string } | null) ?? {};
       return {
         id: t.thread_id,
-        title: meta.title ?? t.thread_id.slice(0, 8),
+        title: meta.title ?? null,
         updated: new Date(t.updated_at),
         branch: !!meta.parent_thread_id,
       };
@@ -373,7 +373,7 @@ function ChatsPanel({ activeId }: { activeId?: string }) {
   }, [threads]);
 
   const filtered = useMemo(
-    () => rows.filter((r) => r.title.toLowerCase().includes(q.toLowerCase())),
+    () => rows.filter((r) => (r.title ?? "").toLowerCase().includes(q.toLowerCase())),
     [rows, q],
   );
   const groups = groupThreads(filtered, now);
@@ -463,7 +463,13 @@ function ThreadRowSB({
       data-active={active}
     >
       <span className="tick">{t.branch ? <Icons.Branch size={11} /> : null}</span>
-      <span className="lbl">{t.title}</span>
+      {t.title ? (
+        <span className="lbl">{t.title}</span>
+      ) : (
+        <span className="lbl" aria-label="Loading thread title">
+          <span className="shimmer" style={{ display: "inline-block", height: 11, width: 140, verticalAlign: "middle" }} />
+        </span>
+      )}
       {confirming ? (
         <span
           onClick={(e) => { e.preventDefault(); e.stopPropagation(); }}

@@ -3,7 +3,7 @@
 import { useStream } from "@langchain/langgraph-sdk/react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { env } from "@/lib/env";
-import { listThreads, titleThread } from "@/lib/control-plane";
+import { titleThread } from "@/lib/control-plane";
 import { toast } from "@/components/ui/Toast";
 import { Icons } from "@/components/icons";
 import { Composer } from "./Composer";
@@ -16,11 +16,9 @@ import type { ActivityLogEntry, ActivityTimeline } from "./activityReducer";
 
 interface Props {
   threadId?: string;
-  /** When provided, rendered as the thread title above the transcript. */
-  threadTitle?: string;
 }
 
-export function Chat({ threadId, threadTitle }: Props) {
+export function Chat({ threadId }: Props) {
   const liveThreadIdRef = useRef<string | undefined>(threadId);
   const titledThreadsRef = useRef<Set<string>>(new Set());
   const pendingTitleRef = useRef<string | null>(null);
@@ -30,8 +28,6 @@ export function Chat({ threadId, threadTitle }: Props) {
   // Deferred skeleton: only show after a short delay so fast thread switches
   // don't flicker through a placeholder.
   const [showDelayedSkeleton, setShowDelayedSkeleton] = useState(false);
-  // Resolved thread title (from thread metadata). Renders into the header with a fade.
-  const [resolvedTitle, setResolvedTitle] = useState<string | null>(threadTitle ?? null);
 
   // Activity stream — owns its own custom-event accumulator. The hook
   // returns a stable `pushCustomEvent` callback we forward via a ref so the
@@ -89,37 +85,7 @@ export function Chat({ threadId, threadTitle }: Props) {
     liveThreadIdRef.current = threadId;
     setActiveThreadId(threadId);
     setHasRendered(false);
-    setResolvedTitle(threadTitle ?? null);
-  }, [threadId, threadTitle]);
-
-  // Resolve the thread's title from backend metadata. If not yet titled (e.g.
-  // a fresh thread), this stays null and the header shows a shimmer until
-  // titleThread() returns and fires harness:thread-created.
-  useEffect(() => {
-    if (!threadId) return;
-    if (threadTitle) return;
-    let cancelled = false;
-    const fetchTitle = () => {
-      listThreads()
-        .then((all) => {
-          if (cancelled) return;
-          const t = all.find((x) => x.thread_id === threadId);
-          const meta = (t?.metadata as { title?: string } | null) ?? {};
-          if (meta.title) setResolvedTitle(meta.title);
-        })
-        .catch(() => { /* swallow — header will keep its shimmer */ });
-    };
-    fetchTitle();
-    const onTitled = (e: Event) => {
-      const id = (e as CustomEvent<string>).detail;
-      if (id === threadId) fetchTitle();
-    };
-    window.addEventListener("harness:thread-created", onTitled);
-    return () => {
-      cancelled = true;
-      window.removeEventListener("harness:thread-created", onTitled);
-    };
-  }, [threadId, threadTitle]);
+  }, [threadId]);
 
   const realMessages: DisplayMessage[] = useMemo(
     () => normaliseMessages(stream.messages),
@@ -349,10 +315,6 @@ export function Chat({ threadId, threadTitle }: Props) {
             shifting layout. Prop-level keying changes only on actual route
             navigation, which is when we *do* want the fade. */}
         <div key={threadId ?? "new"} className="fade-in rf-chat-inner">
-          {threadId ? (
-            <ThreadHeader title={resolvedTitle} messageCount={messages.length} />
-          ) : null}
-
           {showInitialSkeleton ? <ThreadLoadingSkeleton /> : null}
           {showEmpty ? <EmptyHero /> : null}
 
@@ -459,27 +421,6 @@ export function Chat({ threadId, threadTitle }: Props) {
         <div className="rf-composer-inner">
           <Composer onSend={send} disabled={stream.isLoading || interruptPending} />
         </div>
-      </div>
-    </div>
-  );
-}
-
-function ThreadHeader({ title, messageCount }: { title: string | null; messageCount: number }) {
-  return (
-    <div className="rf-thread-head">
-      <div style={{ display: "flex", flexDirection: "column", gap: 4, minWidth: 0 }}>
-        {title ? (
-          <h1 key={title} className="fade-in">{title}</h1>
-        ) : (
-          <div className="shimmer" style={{ height: 22, width: 220 }} aria-label="Loading thread title" />
-        )}
-        <div className="rf-thread-meta">
-          <span>{messageCount} message{messageCount === 1 ? "" : "s"}</span>
-        </div>
-      </div>
-      <div className="rf-th-actions">
-        <button className="rf-ghost-btn" title="Fork this thread (coming soon)"><Icons.Branch size={13} /> Fork</button>
-        <button className="rf-icon-btn" title="More"><Icons.Dots size={14} /></button>
       </div>
     </div>
   );

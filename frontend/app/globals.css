@@ -301,8 +301,9 @@ kbd {
   color: var(--accent);
 }
 .rf-thread-row .lbl { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.rf-thread-row .time { font-size: 10.5px; color: var(--fg-faint); font-family: var(--font-mono); }
+.rf-thread-row .time { font-size: 10.5px; color: var(--fg-faint); font-family: var(--font-mono); transition: opacity .12s; }
 .rf-thread-row[data-active="true"] .time { color: var(--fg-subtle); }
+.rf-thread-row:hover .time { opacity: 0; }
 .rf-thread-row .row-delete {
   position: absolute; right: 4px; top: 50%; transform: translateY(-50%);
   width: 22px; height: 22px;
@@ -540,9 +541,8 @@ kbd {
   color: var(--accent-fg);
   border-radius: 16px 16px 4px 16px;
   font-size: var(--t-base); line-height: 1.55;
-  max-width: 78%;
   box-shadow: 0 1px 0 color-mix(in oklab, black 10%, transparent), inset 0 1px 0 color-mix(in oklab, white 15%, transparent);
-  white-space: pre-wrap; word-break: break-word;
+  white-space: pre-wrap; overflow-wrap: break-word;
   letter-spacing: -0.005em;
 }
 .rf-asst-wrap { display: flex; flex-direction: column; gap: 6px; max-width: 84%; min-width: 0; flex: 1; }
