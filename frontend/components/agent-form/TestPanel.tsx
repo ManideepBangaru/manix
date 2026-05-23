@@ -9,6 +9,7 @@ import {
   primaryBtnStyle,
 } from "@/components/ui/Field";
 import { toast } from "@/components/ui/Toast";
+import { AskUserCard } from "@/components/chat/AskUserCard";
 
 interface Props {
   agentId?: string;
@@ -111,10 +112,28 @@ export function TestPanel({
       {response ? (
         <div style={responseStyle}>
           <div style={responseHeaderStyle}>
-            <span>Response</span>
+            <span>
+              {response.kind === "ask_user"
+                ? "Would ask user (preview)"
+                : response.kind === "interrupt"
+                  ? "Run paused (interrupt)"
+                  : "Response"}
+            </span>
             <span className="mono">{response.elapsed_ms} ms</span>
           </div>
-          <pre style={responseBodyStyle}>{response.content || "(empty)"}</pre>
+          {response.kind === "content" ? (
+            <pre style={responseBodyStyle}>{response.content || "(empty)"}</pre>
+          ) : response.kind === "ask_user" ? (
+            <AskUserCard
+              payload={response.payload}
+              onResume={() => undefined}
+              preview
+            />
+          ) : (
+            <pre style={responseBodyStyle}>
+              {JSON.stringify(response.payload, null, 2)}
+            </pre>
+          )}
         </div>
       ) : running ? (
         <div style={{ ...responseStyle, color: "var(--fg-subtle)", fontSize: 13 }}>

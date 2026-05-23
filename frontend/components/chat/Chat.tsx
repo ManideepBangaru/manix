@@ -9,6 +9,7 @@ import { Icons } from "@/components/icons";
 import { Composer } from "./Composer";
 import { MessageBubble, type DisplayMessage, type SiblingNav } from "./MessageBubble";
 import { HitlApprovalCard, type ToolApprovalPayload } from "./HitlApprovalCard";
+import { AskUserCard, type AskUserPayload } from "./AskUserCard";
 import { ActivityPanel } from "./ActivityPanel";
 import { useActivityStream } from "./useActivityStream";
 import type { ActivityLogEntry, ActivityTimeline } from "./activityReducer";
@@ -214,6 +215,9 @@ export function Chat({ threadId, threadTitle }: Props) {
 
   const interruptValue = (stream as unknown as { interrupt?: { value?: unknown } }).interrupt?.value;
   const approval = isToolApproval(interruptValue) ? interruptValue : null;
+  const askUser = isAskUser(interruptValue) ? interruptValue : null;
+  // Either kind of HITL interrupt should disable the composer + bubble edit.
+  const interruptPending = !!approval || !!askUser;
 
   function send(text: string) {
     lastSentRef.current = text;
@@ -297,7 +301,7 @@ export function Chat({ threadId, threadTitle }: Props) {
   }
 
   const skeletonEligible =
-    !!threadId && !hasRendered && messages.length === 0 && !stream.error && !approval;
+    !!threadId && !hasRendered && messages.length === 0 && !stream.error && !interruptPending;
 
   // Defer the loading skeleton by ~220ms. Fast thread loads never render it
   // (avoiding flicker when switching threads quickly); only genuinely slow
@@ -321,7 +325,7 @@ export function Chat({ threadId, threadTitle }: Props) {
     return m;
   }, [stream.messages]);
 
-  const showEmpty = !showInitialSkeleton && messages.length === 0 && !stream.isLoading && !approval;
+  const showEmpty = !showInitialSkeleton && messages.length === 0 && !stream.isLoading && !interruptPending;
 
   // The latest assistant turn's Activity Panel stays sticky-expanded for
   // narrative continuity (see CONTEXT.md "Sticky-expanded for the latest
@@ -412,7 +416,7 @@ export function Chat({ threadId, threadTitle }: Props) {
                         : undefined
                     }
                     siblings={siblings}
-                    disableEdit={stream.isLoading || !!approval}
+                    disableEdit={stream.isLoading || interruptPending}
                     isFresh={isFreshAsst}
                     isStreaming={isStreamingAsst}
                   />
@@ -422,6 +426,7 @@ export function Chat({ threadId, threadTitle }: Props) {
           })}
 
           {approval ? <HitlApprovalCard payload={approval} onResume={resume} /> : null}
+          {askUser ? <AskUserCard payload={askUser} onResume={resume} /> : null}
           {/* Typing dots: shown after every user submit while the supervisor
               is between "received the message" and "has something to render"
               (either an ActivityPanel + pending slot for delegate, or a
@@ -432,7 +437,7 @@ export function Chat({ threadId, threadTitle }: Props) {
             <TypingIndicatorSlot
               active={
                 stream.isLoading &&
-                !approval &&
+                !interruptPending &&
                 messages.length > 0 &&
                 messages[messages.length - 1].role === "user"
               }
@@ -452,7 +457,7 @@ export function Chat({ threadId, threadTitle }: Props) {
 
       <div style={S.composerDock}>
         <div style={S.composerInner}>
-          <Composer onSend={send} disabled={stream.isLoading || !!approval} />
+          <Composer onSend={send} disabled={stream.isLoading || interruptPending} />
         </div>
       </div>
     </div>
@@ -701,6 +706,16 @@ function isToolApproval(v: unknown): v is ToolApprovalPayload {
     typeof v === "object" &&
     v !== null &&
     (v as { type?: unknown }).type === "tool_approval"
+  );
+}
+
+function isAskUser(v: unknown): v is AskUserPayload {
+  if (typeof v !== "object" || v === null) return false;
+  const obj = v as { type?: unknown; question?: unknown; options?: unknown };
+  return (
+    obj.type === "ask_user" &&
+    typeof obj.question === "string" &&
+    Array.isArray(obj.options)
   );
 }
 
