@@ -128,6 +128,95 @@ def test_test_agent_returns_final_message(
     assert body["elapsed_ms"] >= 0
 
 
+def test_test_agent_returns_batched_ask_user_interrupt(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """POST /agents/test surfaces a batched ask_user GraphInterrupt as
+    ``{kind: "ask_user", payload: {...questions: [...]}, elapsed_ms}``.
+
+    Without this coverage the V2 payload-shape change from ADR-0008 could
+    silently break the test-panel preview — the route dispatches on
+    ``payload.get("type") == "ask_user"`` which works for either shape,
+    but a regression that drops the `questions[]` array would only show
+    up in the UI, not in CI.
+    """
+
+    # Construct a fake exception that satisfies _maybe_interrupt_payload's
+    # duck-typing: it checks type(exc).__name__ == "GraphInterrupt" and
+    # then plucks the payload from args[0] (a tuple of objects with .value).
+    class _FakeInterruptValue:
+        def __init__(self, value: dict[str, Any]) -> None:
+            self.value = value
+
+    class GraphInterrupt(BaseException):
+        pass
+
+    batched_payload = {
+        "type": "ask_user",
+        "request_id": "fake-batch-hash",
+        "agent": "movie-recommender",
+        "agent_id": "fake-agent-id",
+        "questions": [
+            {
+                "question": "Any genres to avoid?",
+                "options": [
+                    {"id": "horror", "label": "Horror", "value": "Horror"},
+                    {"id": "musical", "label": "Musicals", "value": "Musicals"},
+                ],
+                "allow_other": True,
+                "multi_select": True,
+            },
+            {
+                "question": "Stretch tonight?",
+                "options": [
+                    {"id": "safe", "label": "Safe", "value": "Safe"},
+                    {"id": "wild", "label": "Wild", "value": "Wild"},
+                ],
+                "allow_other": False,
+                "multi_select": False,
+            },
+        ],
+        "rationale": "Quick calibration before I recommend.",
+    }
+
+    class _RaisingGraph:
+        async def ainvoke(
+            self, _state: dict[str, Any], _config: Any | None = None, **_kw: Any
+        ) -> dict[str, Any]:
+            raise GraphInterrupt((_FakeInterruptValue(batched_payload),))
+
+    async def _fake_build(_cfg: dict[str, Any]) -> Any:
+        return _RaisingGraph()
+
+    monkeypatch.setattr("harness.control_plane.agents.build_transient", _fake_build)
+
+    r = client.post(
+        "/agents/test",
+        json={
+            "provider": "anthropic",
+            "model": "claude-haiku-4-5-20251001",
+            "system_prompt": "You are a smoke test.",
+            "message": "recommend me a movie",
+        },
+    )
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["kind"] == "ask_user"
+    payload = body["payload"]
+    assert payload["type"] == "ask_user"
+    # The shape-critical assertion: batched questions[] is preserved end-to-end.
+    assert isinstance(payload["questions"], list)
+    assert len(payload["questions"]) == 2
+    assert payload["questions"][0]["question"] == "Any genres to avoid?"
+    assert payload["questions"][0]["multi_select"] is True
+    assert payload["questions"][1]["multi_select"] is False
+    assert payload["rationale"].startswith("Quick calibration")
+    # Old single-question fields must NOT leak into the V2 payload.
+    assert "question" not in payload
+    assert "options" not in payload
+    assert isinstance(body["elapsed_ms"], int)
+
+
 def test_agent_crud_roundtrip(client: TestClient) -> None:
     # CREATE
     r = client.post("/agents", json=_agent_payload(name="route-test-agent-crud"))

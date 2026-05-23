@@ -1,0 +1,11 @@
+{
+  "version": "0.0.1",
+  "configurations": [
+    {
+      "name": "harness-frontend",
+      "runtimeExecutable": "docker",
+      "runtimeArgs": ["compose", "up", "-d", "frontend"],
+      "port": 3000
+    }
+  ]
+}

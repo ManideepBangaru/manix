@@ -9,7 +9,7 @@ import { Icons } from "@/components/icons";
 import { Composer } from "./Composer";
 import { MessageBubble, type DisplayMessage, type SiblingNav } from "./MessageBubble";
 import { HitlApprovalCard, type ToolApprovalPayload } from "./HitlApprovalCard";
-import { AskUserCard, type AskUserPayload } from "./AskUserCard";
+import { AskUserCard, isAskUser, type AskUserPayload } from "./AskUserCard";
 import { ActivityPanel } from "./ActivityPanel";
 import { ConfigDriftBanner } from "./ConfigDriftBanner";
 import { useActivityStream } from "./useActivityStream";
@@ -547,16 +547,6 @@ function isToolApproval(v: unknown): v is ToolApprovalPayload {
     typeof v === "object" &&
     v !== null &&
     (v as { type?: unknown }).type === "tool_approval"
-  );
-}
-
-function isAskUser(v: unknown): v is AskUserPayload {
-  if (typeof v !== "object" || v === null) return false;
-  const obj = v as { type?: unknown; question?: unknown; options?: unknown };
-  return (
-    obj.type === "ask_user" &&
-    typeof obj.question === "string" &&
-    Array.isArray(obj.options)
   );
 }
 

@@ -76,15 +76,19 @@ export interface AskUserOption {
   label: string;
   value: string;
 }
+export interface AskUserQuestion {
+  question: string;
+  options: AskUserOption[];
+  allow_other: boolean;
+  multi_select: boolean;
+}
+/** V2 (ADR-0008) batched payload — 1-3 questions per card. */
 export interface AskUserPayload {
   type: "ask_user";
   request_id: string;
   agent: string;
   agent_id: string;
-  question: string;
-  options: AskUserOption[];
-  allow_other: boolean;
-  multi_select: boolean;
+  questions: AskUserQuestion[];
   rationale?: string;
 }
 export type TestAgentResponse =

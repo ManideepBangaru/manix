@@ -961,6 +961,71 @@ kbd {
   display: inline-flex; align-items: center; gap: 6px;
 }
 
+/* batched ask-user (ADR-0008): N stacked question sub-cards under one outer card */
+.rf-askuser-questions {
+  display: flex; flex-direction: column;
+  padding: 6px 4px 4px;
+}
+.rf-askuser[data-batch-size="1"] .rf-askuser-questions {
+  /* Singlet keeps the original padding rhythm. */
+  padding: 0;
+}
+.rf-askuser-q {
+  padding: 10px 12px;
+  border-radius: 10px;
+  margin: 4px 8px;
+  transition: background .14s, border-color .14s;
+  border: 1px solid transparent;
+}
+.rf-askuser[data-batch-size="1"] .rf-askuser-q {
+  /* Singlet: no inner card framing, just chip rows under the title. */
+  margin: 0; padding: 0; border: 0;
+}
+.rf-askuser-q + .rf-askuser-q {
+  border-top: 1px dashed var(--line-soft);
+  margin-top: 0;
+  padding-top: 14px;
+}
+.rf-askuser-q[data-touched="false"]:not([data-skipped="true"]) {
+  /* "Needs an answer" hint when the user hasn't committed to anything yet. */
+  background: color-mix(in oklab, var(--accent) 4%, transparent);
+}
+.rf-askuser-q[data-skipped="true"] {
+  background: color-mix(in oklab, var(--fg-faint) 6%, transparent);
+}
+.rf-askuser-q-title {
+  font-size: 13px; font-weight: 600; color: var(--fg);
+  margin-bottom: 8px; line-height: 1.4;
+}
+.rf-askuser-q-skipped {
+  display: flex; align-items: center; gap: 10px;
+  font-size: 12px; color: var(--fg-muted);
+  padding: 4px 0;
+}
+.rf-askuser-chip-skip {
+  /* "Skip" chip is visually subdued so it doesn't compete with real options. */
+  border-style: dashed;
+  color: var(--fg-faint);
+}
+.rf-askuser-chip-skip:hover:not(:disabled) {
+  border-color: var(--fg-muted);
+  color: var(--fg-muted);
+  background: var(--bg-sunken);
+}
+
+/* stale-tab / shape-mismatch notice — defensive only */
+.rf-askuser-stale {
+  border-color: color-mix(in oklab, var(--err) 35%, var(--line));
+  background:
+    radial-gradient(120% 80% at 0% 0%, color-mix(in oklab, var(--err) 8%, transparent) 0%, transparent 55%),
+    var(--bg-elev);
+}
+.rf-askuser-stale .rf-askuser-glyph {
+  background: var(--err); color: var(--bg);
+  box-shadow: 0 4px 12px -2px color-mix(in oklab, var(--err) 50%, transparent);
+}
+.rf-askuser-stale .rf-askuser-glyph::after { display: none; }
+
 /* typing dots */
 .rf-typing {
   display: inline-flex; align-items: center; gap: 4px;

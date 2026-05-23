@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { Icons } from "@/components/icons";
 
 export interface AskUserOption {
@@ -9,7 +9,25 @@ export interface AskUserOption {
   value: string;
 }
 
-export interface AskUserPayload {
+export interface AskUserQuestion {
+  question: string;
+  options: AskUserOption[];
+  allow_other: boolean;
+  multi_select: boolean;
+}
+
+/** V2 (ADR-0008) batched payload — 1-3 questions per card. */
+export interface AskUserPayloadV2 {
+  type: "ask_user";
+  request_id: string;
+  agent: string;
+  agent_id: string;
+  questions: AskUserQuestion[];
+  rationale?: string;
+}
+
+/** V1 (ADR-0007) single-question payload. Kept for stale-skew detection only. */
+export interface AskUserPayloadV1 {
   type: "ask_user";
   request_id: string;
   agent: string;
@@ -21,192 +39,404 @@ export interface AskUserPayload {
   rationale?: string;
 }
 
-export type AskUserResume = { selected: string[]; other?: string };
+export type AskUserPayload = AskUserPayloadV2 | AskUserPayloadV1;
 
-interface Props {
+export type AskUserAnswer = { selected: string[]; other?: string };
+export type AskUserResume = { answers: AskUserAnswer[] };
+
+const SKIP_ID = "__skip__";
+const OTHER_ID = "other";
+
+// ---------------------------------------------------------------------------
+// Per-question state machine (ADR-0008 Submit semantics)
+// ---------------------------------------------------------------------------
+
+type QState =
+  | { kind: "untouched" }
+  | { kind: "selected"; selected: string[] }
+  | { kind: "other"; text: string }
+  | { kind: "skip" };
+
+function isTouched(s: QState): boolean {
+  if (s.kind === "untouched") return false;
+  if (s.kind === "other" && !s.text.trim()) return false;
+  return true;
+}
+
+function answerFromState(s: QState): AskUserAnswer {
+  if (s.kind === "skip") return { selected: [SKIP_ID] };
+  if (s.kind === "selected") return { selected: s.selected };
+  if (s.kind === "other") return { selected: [OTHER_ID], other: s.text.trim() };
+  // "untouched" should be guarded by isTouched before reaching here.
+  return { selected: [] };
+}
+
+// ---------------------------------------------------------------------------
+// Type guards used by Chat.tsx to discriminate V2 vs stale V1 payloads
+// ---------------------------------------------------------------------------
+
+export function isAskUserV2(v: unknown): v is AskUserPayloadV2 {
+  if (typeof v !== "object" || v === null) return false;
+  const obj = v as { type?: unknown; questions?: unknown };
+  return obj.type === "ask_user" && Array.isArray(obj.questions);
+}
+
+export function isAskUserV1(v: unknown): v is AskUserPayloadV1 {
+  if (typeof v !== "object" || v === null) return false;
+  const obj = v as { type?: unknown; question?: unknown; options?: unknown };
+  return (
+    obj.type === "ask_user" &&
+    typeof obj.question === "string" &&
+    Array.isArray(obj.options)
+  );
+}
+
+export function isAskUser(v: unknown): v is AskUserPayload {
+  return isAskUserV2(v) || isAskUserV1(v);
+}
+
+// ---------------------------------------------------------------------------
+// Outer card — renders V2 batches and dispatches V1 fallback to a notice
+// ---------------------------------------------------------------------------
+
+interface CardProps {
   payload: AskUserPayload;
   onResume: (decision: AskUserResume) => void;
   preview?: boolean;
 }
 
-const SKIP_ID = "__skip__";
-const OTHER_ID = "other";
+export function AskUserCard({ payload, onResume, preview }: CardProps) {
+  if (isAskUserV2(payload)) {
+    return <AskUserBatchCard payload={payload} onResume={onResume} preview={preview} />;
+  }
+  // V1 payload from a backend we didn't expect. Render a defensive notice
+  // rather than nothing — silent stuck threads are the worst failure mode.
+  return <AskUserStaleNotice />;
+}
 
-export function AskUserCard({ payload, onResume, preview }: Props) {
-  const [selected, setSelected] = useState<string[]>([]);
-  const [otherMode, setOtherMode] = useState(false);
-  const [otherText, setOtherText] = useState("");
+function AskUserStaleNotice() {
+  return (
+    <div className="rf-askuser rf-askuser-stale slide-up" role="status">
+      <div className="rf-askuser-head">
+        <span className="rf-askuser-glyph"><Icons.Sparkle size={15} /></span>
+        <div style={{ minWidth: 0, flex: 1 }}>
+          <div className="rf-askuser-title">Ask-user payload format mismatch</div>
+          <div className="rf-askuser-sub">
+            The backend returned an older payload shape this UI no longer renders.
+            Please refresh the page — if the issue persists, the backend may need an update.
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Batch card — N stacked question sub-cards + one global Submit
+// ---------------------------------------------------------------------------
+
+interface BatchProps {
+  payload: AskUserPayloadV2;
+  onResume: (decision: AskUserResume) => void;
+  preview?: boolean;
+}
+
+function AskUserBatchCard({ payload, onResume, preview }: BatchProps) {
+  const n = payload.questions.length;
+  const [states, setStates] = useState<QState[]>(() =>
+    payload.questions.map(() => ({ kind: "untouched" } as QState)),
+  );
   const [busy, setBusy] = useState(false);
 
-  function toggle(id: string) {
-    if (preview || busy) return;
-    if (id === OTHER_ID) {
-      if (payload.multi_select) {
-        setOtherMode((on) => {
-          const nextOn = !on;
-          setSelected((s) => (nextOn ? (s.includes(OTHER_ID) ? s : [...s, OTHER_ID]) : s.filter((x) => x !== OTHER_ID)));
-          if (!nextOn) setOtherText("");
-          return nextOn;
-        });
-      } else {
-        setOtherMode(true);
-        setSelected([OTHER_ID]);
-      }
-      return;
-    }
-    if (payload.multi_select) {
-      setSelected((s) => (s.includes(id) ? s.filter((x) => x !== id) : [...s, id]));
-    } else {
-      if (otherMode) {
-        setOtherMode(false);
-        setOtherText("");
-      }
-      setSelected([id]);
-      submit([id], undefined);
-    }
+  // Reset state when a new ask arrives (request_id changes).
+  useEffect(() => {
+    setStates(payload.questions.map(() => ({ kind: "untouched" } as QState)));
+    setBusy(false);
+  }, [payload.request_id, payload.questions]);
+
+  const allTouched = useMemo(() => states.every(isTouched), [states]);
+  const touchedCount = useMemo(
+    () => states.filter(isTouched).length,
+    [states],
+  );
+
+  function updateState(i: number, next: QState) {
+    setStates((prev) => prev.map((s, j) => (i === j ? next : s)));
   }
 
-  function submit(sel: string[], other: string | undefined) {
+  function submitBatch(overrides?: { index: number; state: QState }) {
     if (preview || busy) return;
+    const effective = overrides
+      ? states.map((s, j) => (j === overrides.index ? overrides.state : s))
+      : states;
+    if (!effective.every(isTouched)) return;
     setBusy(true);
     try {
-      const out: AskUserResume = other != null ? { selected: sel, other } : { selected: sel };
-      onResume(out);
+      onResume({ answers: effective.map(answerFromState) });
     } finally {
       setBusy(false);
     }
   }
 
-  function submitOther() {
-    const t = otherText.trim();
-    if (!t) return;
-    submit([OTHER_ID], t);
+  // Length-1 visual parity (ADR-0008): single-select auto-submits on chip
+  // click; Skip submits immediately; multi-select requires explicit Submit.
+  const isSinglet = n === 1;
+  function onQuestionAction(i: number, next: QState, opts: { autoSubmit: boolean }) {
+    updateState(i, next);
+    if (opts.autoSubmit && isSinglet) {
+      submitBatch({ index: i, state: next });
+    }
   }
-
-  function submitMulti() {
-    if (selected.length === 0) return;
-    if (otherMode && !otherText.trim()) return;
-    const otherPayload = otherMode ? otherText.trim() : undefined;
-    submit(selected, otherPayload);
-  }
-
-  function skip() { submit([SKIP_ID], undefined); }
-
-  const chosen = (id: string) => selected.includes(id);
 
   return (
-    <div className="rf-askuser slide-up">
+    <div className="rf-askuser slide-up" data-batch-size={n}>
       <div className="rf-askuser-head">
         <span className="rf-askuser-glyph"><Icons.Sparkle size={15} /></span>
         <div style={{ minWidth: 0, flex: 1 }}>
-          <div className="rf-askuser-title">{payload.question}</div>
-          {payload.rationale ? <div className="rf-askuser-sub">{payload.rationale}</div> : null}
+          <div className="rf-askuser-title">
+            {isSinglet ? payload.questions[0].question : "A few quick questions"}
+          </div>
+          {payload.rationale ? (
+            <div className="rf-askuser-sub">{payload.rationale}</div>
+          ) : null}
           <div className="rf-askuser-meta">
-            <span className="pip">{preview ? "PREVIEW" : payload.multi_select ? "MULTI" : "ASK"}</span>
+            <span className="pip">
+              {preview ? "PREVIEW" : isSinglet ? (payload.questions[0].multi_select ? "MULTI" : "ASK") : `BATCH ${n}`}
+            </span>
             <span>{payload.agent}</span>
-            <span style={{ color: "var(--fg-faint)" }}>·</span>
-            <span>{payload.multi_select ? "pick one or more" : "pick one"}</span>
+            {!isSinglet ? (
+              <>
+                <span style={{ color: "var(--fg-faint)" }}>·</span>
+                <span>{touchedCount} of {n} answered</span>
+              </>
+            ) : null}
           </div>
         </div>
       </div>
 
-      <div className="rf-askuser-chips">
-        {payload.options.map((opt, i) => (
-          <button
-            key={opt.id}
-            type="button"
-            className="rf-askuser-chip"
-            data-active={chosen(opt.id)}
-            onClick={() => toggle(opt.id)}
-            disabled={busy || preview}
-            aria-pressed={chosen(opt.id)}
-          >
-            <span className="nu">{String.fromCharCode(65 + i)}</span>
-            <span>{opt.label}</span>
-          </button>
+      <div className="rf-askuser-questions">
+        {payload.questions.map((q, i) => (
+          <AskUserQuestionSubcard
+            key={`${payload.request_id}-${i}`}
+            question={q}
+            state={states[i]}
+            position={i}
+            hideTitle={isSinglet}
+            disabled={busy || !!preview}
+            onAction={(next, opts) => onQuestionAction(i, next, opts)}
+          />
         ))}
+      </div>
 
-        {payload.allow_other ? (
-          otherMode ? (
-            <div className="rf-askuser-other-wrap">
-              <input
-                autoFocus
-                type="text"
-                className="rf-askuser-other-input"
-                value={otherText}
-                onChange={(e) => setOtherText(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter") {
-                    e.preventDefault();
-                    if (payload.multi_select) submitMulti();
-                    else submitOther();
-                  }
-                  if (e.key === "Escape") {
-                    e.preventDefault();
-                    setOtherMode(false);
-                    setOtherText("");
-                    if (!payload.multi_select) setSelected([]);
-                    else setSelected((s) => s.filter((x) => x !== OTHER_ID));
-                  }
-                }}
-                placeholder={payload.multi_select ? "Type another answer (then Submit)…" : "Type a custom answer…"}
-                disabled={busy || preview}
-                maxLength={500}
-              />
-              {!payload.multi_select ? (
+      {/* Singlet single-select auto-submits via the inner card; only render
+          the global action row when the user actually needs to click it. */}
+      {isSinglet && !payload.questions[0].multi_select ? null : (
+        <div className="rf-askuser-actions">
+          <span className="hint">
+            {isSinglet
+              ? <>Pick to send · <kbd>Esc</kbd> to skip</>
+              : <>Answer or Skip each question, then Submit</>}
+          </span>
+          <span style={{ flex: 1 }} />
+          <button
+            className="rf-primary-btn"
+            onClick={() => submitBatch()}
+            disabled={busy || !!preview || !allTouched}
+          >
+            <Icons.Check size={13} />
+            {allTouched ? " Submit" : ` Answer all (${touchedCount} of ${n})`}
+          </button>
+        </div>
+      )}
+    </div>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Per-question sub-card
+// ---------------------------------------------------------------------------
+
+interface SubProps {
+  question: AskUserQuestion;
+  state: QState;
+  position: number;
+  hideTitle: boolean;
+  disabled: boolean;
+  onAction: (next: QState, opts: { autoSubmit: boolean }) => void;
+}
+
+function AskUserQuestionSubcard({
+  question,
+  state,
+  hideTitle,
+  disabled,
+  onAction,
+}: SubProps) {
+  const selected =
+    state.kind === "selected" ? state.selected : state.kind === "other" ? [OTHER_ID] : [];
+  const otherMode = state.kind === "other";
+  const otherText = state.kind === "other" ? state.text : "";
+  const isSkip = state.kind === "skip";
+  const isUntouched = state.kind === "untouched";
+
+  function chosen(id: string) {
+    return selected.includes(id);
+  }
+
+  function toggleChip(id: string) {
+    if (disabled) return;
+    if (id === OTHER_ID) {
+      if (question.multi_select) {
+        if (otherMode) {
+          // Closing Other in multi-select; demote to selected-without-other.
+          const remaining = selected.filter((x) => x !== OTHER_ID);
+          onAction(
+            remaining.length > 0
+              ? { kind: "selected", selected: remaining }
+              : { kind: "untouched" },
+            { autoSubmit: false },
+          );
+        } else {
+          // Open Other alongside existing selections.
+          onAction({ kind: "other", text: "" }, { autoSubmit: false });
+        }
+      } else {
+        // Single-select: Other replaces selection, never auto-submits
+        // because we need the user to type.
+        onAction({ kind: "other", text: "" }, { autoSubmit: false });
+      }
+      return;
+    }
+
+    if (question.multi_select) {
+      const base = state.kind === "selected" ? state.selected : [];
+      const next = base.includes(id)
+        ? base.filter((x) => x !== id)
+        : [...base, id];
+      onAction(
+        next.length > 0 ? { kind: "selected", selected: next } : { kind: "untouched" },
+        { autoSubmit: false },
+      );
+    } else {
+      // Single-select: replace selection; this is the auto-submit trigger
+      // for length-1 batches (per ADR-0008 visual parity).
+      onAction({ kind: "selected", selected: [id] }, { autoSubmit: true });
+    }
+  }
+
+  function setOtherText(text: string) {
+    onAction({ kind: "other", text }, { autoSubmit: false });
+  }
+
+  function commitOther() {
+    if (state.kind !== "other") return;
+    if (!state.text.trim()) return;
+    // For single-select singlet, submit now; otherwise leave Submit to the
+    // global button.
+    onAction(state, { autoSubmit: !question.multi_select });
+  }
+
+  function skip() {
+    if (disabled) return;
+    // Skip on a length-1 batch submits immediately (visual parity).
+    onAction({ kind: "skip" }, { autoSubmit: true });
+  }
+
+  function cancelOther() {
+    onAction({ kind: "untouched" }, { autoSubmit: false });
+  }
+
+  return (
+    <div
+      className="rf-askuser-q"
+      data-touched={!isUntouched}
+      data-skipped={isSkip}
+    >
+      {!hideTitle ? (
+        <div className="rf-askuser-q-title">{question.question}</div>
+      ) : null}
+
+      {isSkip ? (
+        <div className="rf-askuser-q-skipped">
+          <span>Skipped</span>
+          <button
+            type="button"
+            className="rf-ghost-btn"
+            onClick={() => onAction({ kind: "untouched" }, { autoSubmit: false })}
+            disabled={disabled}
+          >
+            Undo
+          </button>
+        </div>
+      ) : (
+        <>
+          <div className="rf-askuser-chips">
+            {question.options.map((opt, i) => (
+              <button
+                key={opt.id}
+                type="button"
+                className="rf-askuser-chip"
+                data-active={chosen(opt.id)}
+                onClick={() => toggleChip(opt.id)}
+                disabled={disabled}
+                aria-pressed={chosen(opt.id)}
+              >
+                <span className="nu">{String.fromCharCode(65 + i)}</span>
+                <span>{opt.label}</span>
+              </button>
+            ))}
+
+            {question.allow_other ? (
+              otherMode ? (
+                <div className="rf-askuser-other-wrap">
+                  <input
+                    autoFocus
+                    type="text"
+                    className="rf-askuser-other-input"
+                    value={otherText}
+                    onChange={(e) => setOtherText(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter") {
+                        e.preventDefault();
+                        commitOther();
+                      }
+                      if (e.key === "Escape") {
+                        e.preventDefault();
+                        cancelOther();
+                      }
+                    }}
+                    placeholder="Type a custom answer…"
+                    disabled={disabled}
+                    maxLength={500}
+                  />
+                </div>
+              ) : (
                 <button
                   type="button"
-                  className="rf-askuser-other-send"
-                  onClick={submitOther}
-                  disabled={busy || preview || !otherText.trim()}
-                  aria-label="Send custom answer"
+                  className="rf-askuser-chip"
+                  data-active={chosen(OTHER_ID)}
+                  onClick={() => toggleChip(OTHER_ID)}
+                  disabled={disabled}
                 >
-                  <Icons.Check size={13} />
+                  <span className="nu">+</span>
+                  <span>Other…</span>
                 </button>
-              ) : null}
-            </div>
-          ) : (
+              )
+            ) : null}
+
             <button
               type="button"
-              className="rf-askuser-chip"
-              data-active={chosen(OTHER_ID)}
-              onClick={() => toggle(OTHER_ID)}
-              disabled={busy || preview}
+              className="rf-askuser-chip rf-askuser-chip-skip"
+              onClick={skip}
+              disabled={disabled}
+              aria-label="Skip this question"
             >
-              <span className="nu">+</span>
-              <span>Other…</span>
+              <span className="nu">−</span>
+              <span>Skip</span>
             </button>
-          )
-        ) : null}
-      </div>
-
-      <div className="rf-askuser-actions">
-        <span className="hint">
-          {payload.options.slice(0, 3).map((_, i) => (
-            <kbd key={i}>{String.fromCharCode(65 + i)}</kbd>
-          ))}
-          {" "}to pick · <kbd>Esc</kbd> to skip
-        </span>
-        <span style={{ flex: 1 }} />
-        <button className="rf-ghost-btn" onClick={skip} disabled={busy || preview}>Skip</button>
-        {payload.multi_select ? (
-          <button
-            className="rf-primary-btn"
-            onClick={submitMulti}
-            disabled={busy || preview || selected.length === 0 || (otherMode && !otherText.trim())}
-          >
-            <Icons.Check size={13} /> Submit ({selected.length})
-          </button>
-        ) : (
-          <button
-            className="rf-primary-btn"
-            disabled={busy || preview || selected.length === 0}
-            onClick={() => submit(selected, undefined)}
-          >
-            <Icons.Check size={13} /> Send answer
-          </button>
-        )}
-      </div>
+          </div>
+        </>
+      )}
     </div>
   );
 }

@@ -1,18 +1,7 @@
 ---
 name: movie-tvseries-recommender-skill
-description: "Curate personalized movie and TV series recommendations backed by the\
-  \ memory-server MCP. Use this skill whenever the user asks for ANYTHING to watch\
-  \ \u2014 \"recommend a movie\", \"what should I watch tonight\", \"I'm in the mood\
-  \ for X\", \"anything good on [streaming service]\", \"find me a film/show/series\"\
-  , \"I'm bored, suggest something\" \u2014 even casual one-line asks. Also triggers\
-  \ for follow-ups about prior recommendations: where to watch a title, finding similar\
-  \ picks, or reactions (\"I loved that\", \"that sucked\", \"couldn't finish it\"\
-  ). The skill records every recommendation and writes back reactions; the memory-server\
-  \ auto-extracts taste facts from each pick into the user's profile, so future picks\
-  \ lean on real history, not generic critical consensus. Do NOT skip this skill just\
-  \ because the request is short \u2014 short asks for \"a movie\" or \"a show\" are\
-  \ exactly when it's most useful."
-version: 1.0.0
+description: Movie and TV series recommender skill.
+version: 1.1.0
 ---
 
 # Movie & TV Series Recommender
@@ -125,12 +114,25 @@ When the user reacts to a recommendation in a later message, auto-detect the rea
 
 ## Cold-start calibration
 
-When memory is empty for this user + agent, ask exactly these four questions before recommending. Ask them as a single message — not one at a time:
+When memory is empty for this user + agent, calibrate before recommending. Do **both** of these in the same turn:
 
-1. **Three films or shows you've loved in the last year or two** (anything — recent, old, any language).
-2. **A genre, vibe, or trope you reliably avoid** (so I don't waste a pick on it).
-3. **Languages you're comfortable watching in** — and whether you're fine with subtitles for everything else.
-4. **Stretch tolerance** — playing it safe today, or open to stuff outside your usual lane?
+**(a) Invoke the `ask_user` tool once with three chip-shaped questions.** Do not describe the tool call. Do not output the JSON. Do not write "I'll ask you a question" — actually call the tool. The chip card renders client-side once the tool fires; if you write JSON in your message, no card renders.
+
+The three questions to ask in the batch, in this order:
+
+1. *"Any genres, vibes, or tropes you reliably avoid?"* — `multi_select: true`, `allow_other: true`. Suggest options covering Horror, Musicals, Slow burns, Weepies, Graphic gore (or similar — pick what fits the user's hinted register).
+2. *"Languages you're comfortable watching in?"* — `multi_select: true`, `allow_other: true`. Suggest English plus 3–4 other major languages.
+3. *"Stretch tolerance tonight?"* — `multi_select: false`, `allow_other: false`. Three options on a play-it-safe → push-me-out axis.
+
+These are independent (no question's answer changes another's options), all chip-shaped, and all feed the same downstream decision (the rec list). That's exactly the pattern [ADR-0008](../../../../docs/adr/0008-ask-user-batched-asks.md) sanctions for batched `ask_user`.
+
+**(b) In your text reply alongside the tool call, ask the open-ended titles question in one short line.** Titles are unbounded text — they can't fit chip options. Example phrasing (adapt the wording — do not repeat verbatim):
+
+> "Alongside the questions below — if you want to share three films or shows you've loved recently, I'll factor those in too."
+
+Both happen in the same assistant turn. The user sees: a short prose line + a chip card with 3 questions + a Submit. They answer chips, optionally type titles, hit Submit.
+
+### After the user submits
 
 Use the answers for the *current* query only. **Do not record them as Tier-3 document interactions** — they're stated preferences, not reactions to specific titles, and they'd pollute the embedding space for `recall_similar_documents`. If the agent harness fires `extract_now` over the turn transcript at the tail (it usually does), real fact extraction will happen there; the skill doesn't need to force it.
 
@@ -300,3 +302,4 @@ e.g., "What do you think of Oppenheimer?" — answer directly. Do **not** invoke
 - **Calling `extract_now` manually in normal flow.** The harness handles this. Only invoke directly in unusual situations where you've produced a transcript chunk that absolutely must be extracted before the next read.
 - **Writing feedback on unclear reactions.** When in doubt, ask. NULL is a valid state.
 - **Thin doc_summaries.** A weak summary degrades both similarity search and fact extraction simultaneously. Spend the tokens.
+
