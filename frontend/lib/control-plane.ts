@@ -239,3 +239,16 @@ export const titleThread = (threadId: string, message: string) =>
     `/harness/threads/${threadId}/title`,
     { method: "POST", body: JSON.stringify({ message }) },
   );
+
+export interface StaleAgent {
+  agent_id: string;
+  name: string;
+  snapshotted_version: number;
+  current_version: number;
+}
+export interface ThreadAgentVersions {
+  stale: boolean;
+  stale_agents: StaleAgent[];
+}
+export const threadAgentVersions = (threadId: string) =>
+  call<ThreadAgentVersions>(`/harness/threads/${threadId}/agent_versions`);

@@ -11,6 +11,7 @@ import { MessageBubble, type DisplayMessage, type SiblingNav } from "./MessageBu
 import { HitlApprovalCard, type ToolApprovalPayload } from "./HitlApprovalCard";
 import { AskUserCard, type AskUserPayload } from "./AskUserCard";
 import { ActivityPanel } from "./ActivityPanel";
+import { ConfigDriftBanner } from "./ConfigDriftBanner";
 import { useActivityStream } from "./useActivityStream";
 import type { ActivityLogEntry, ActivityTimeline } from "./activityReducer";
 
@@ -315,6 +316,7 @@ export function Chat({ threadId }: Props) {
             shifting layout. Prop-level keying changes only on actual route
             navigation, which is when we *do* want the fade. */}
         <div key={threadId ?? "new"} className="fade-in rf-chat-inner">
+          <ConfigDriftBanner threadId={threadId} />
           {showInitialSkeleton ? <ThreadLoadingSkeleton /> : null}
           {showEmpty ? <EmptyHero /> : null}
 

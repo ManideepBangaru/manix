@@ -268,6 +268,52 @@ def test_skill_crud_roundtrip(client: TestClient) -> None:
         assert r.status_code == 200
 
 
+def test_skill_update_bumps_attached_agent_version(client: TestClient) -> None:
+    """PATCH /skills/{id} must bump version on every agent that attaches it.
+
+    Skill body is baked into the deepagent system prompt at compile time, so
+    a body edit changes agent behaviour. Without the bump, the subagent
+    factory cache (keyed on agent_id + version) would serve a stale graph.
+    """
+    r = client.post("/agents", json=_agent_payload(name="route-skill-bump-agent"))
+    assert r.status_code == 201, r.text
+    aid = r.json()["id"]
+    assert r.json()["version"] == 1
+
+    sid: str | None = None
+    try:
+        r = client.post("/skills", json=_skill_payload(name="route-skill-bump-skill"))
+        assert r.status_code == 201, r.text
+        sid = r.json()["id"]
+
+        r = client.post(
+            f"/agents/{aid}/skills",
+            json={"agent_id": aid, "skill_id": sid, "load_mode": "always"},
+        )
+        assert r.status_code == 200, r.text
+
+        baseline = client.get(f"/agents/{aid}").json()["version"]
+
+        r = client.patch(
+            f"/skills/{sid}",
+            json=_skill_payload(
+                name="route-skill-bump-skill",
+                body="# Test skill\n\nEdited body — should bump attached agents.",
+            ),
+        )
+        assert r.status_code == 200, r.text
+
+        bumped = client.get(f"/agents/{aid}").json()["version"]
+        assert bumped == baseline + 1, (
+            f"agent version should bump after attached skill PATCH "
+            f"(was {baseline}, got {bumped})"
+        )
+    finally:
+        if sid is not None:
+            client.delete(f"/skills/{sid}")
+        client.delete(f"/agents/{aid}")
+
+
 # ---------------------------------------------------------------------------
 # /threads — list (forks/history/title need an actual graph run; out of scope
 # for a route-shape smoke test).

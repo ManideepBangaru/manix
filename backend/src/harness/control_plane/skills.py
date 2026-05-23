@@ -12,8 +12,13 @@ from starlette.routing import Route
 from harness.config import get_settings
 from harness.control_plane._helpers import current_user_id, err, ok, parse_body
 from harness.db import connection, transaction
+from harness.logging_setup import get_logger
 from harness.models import SkillCreate
 from harness.skill_loader import delete_skill_folder, load_skill, write_skill_folder
+from harness.subagent_factory import invalidate_subagent
+from harness.supervisor import invalidate_supervisor
+
+log = get_logger(__name__)
 
 
 async def list_skills(request: Request) -> Response:
@@ -133,8 +138,31 @@ async def update_skill(request: Request) -> Response:
             body=body.body,
             assets=body.assets,
         )
-    # Skills are loaded fresh on every subagent build, so no cache busting needed
-    # beyond what already happens when the agent itself bumps its version.
+        # Skill body is baked into the compiled deepagent system prompt at
+        # build time, so every agent that attaches this skill must bump its
+        # version. The bump invalidates the subagent factory cache on next
+        # build_subagent() and signals lock-config-per-thread drift to any
+        # in-flight thread so the UI can prompt for a fresh chat.
+        affected = (
+            await conn.execute(
+                text(
+                    "UPDATE agent_configs SET version = version + 1 "
+                    "WHERE id IN (SELECT agent_id FROM agent_skills "
+                    "             WHERE skill_id = :s) "
+                    "RETURNING id::text, owner_id"
+                ),
+                {"s": sid},
+            )
+        ).mappings().all()
+    for r in affected:
+        invalidate_subagent(r["id"])
+        invalidate_supervisor(r["owner_id"])
+    log.info(
+        "skill.updated",
+        skill_id=sid,
+        owner=user_id,
+        bumped_agents=[r["id"] for r in affected],
+    )
     return ok(dict(row))
 
 
