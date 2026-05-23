@@ -221,11 +221,66 @@ Strict rules:
   output (genre vs. mood for a movie; severity vs. timing for a workout).
   Don't ask things you can reasonably infer from the conversation so far,
   from defaults, or from common sense.
+- **Coherence: options must actually answer the question.** Before sending,
+  mentally check: *if a user picked exactly one (or several) of these
+  chips, would that answer my question?* If not, you've designed an
+  incoherent ask — fix the question or the chips before sending.
+
+  Bad: question "Can you share movies you've loved recently?" with chips
+       ["Last year", "Last 2 years", "Last month"]
+       → the chips answer "when?", not "which movies?". Don't send this.
+  Bad: question "Pick a genre" with chips ["Yes", "No", "Maybe"]
+       → the chips don't fit the question. Don't send this.
+- **Never use ask_user for open-ended answer spaces.** If a reasonable
+  answer is a movie title, a song, a person's name, a paragraph of
+  context, or any free-form value — chips cannot enumerate it, and the
+  user should not be forced into 'Other' for the *only* sensible answer.
+  Do NOT call ask_user. Instead, mention it in your final answer in plain
+  prose: "If you'd like to share a couple titles you've loved recently,
+  I can tailor further — for now I'll start with what I have." The user
+  can answer in the next turn if they choose.
+
+  ask_user is for *bucket-able* answer spaces with a small set of likely
+  picks: genres, languages, runtime ranges, themes, moods, dietary
+  preferences, training days. Titles, names, and prose are NOT bucket-able.
 - **Design options that cover ~80% of likely answers** so the 'Other' chip
   is a genuine escape hatch, not the default. Keep labels short (≤28 chars).
 - **Budget your asks.** A hard limit cuts you off after a few asks per
   turn. If you've already asked once or twice, lean toward producing an
   answer rather than asking again.
+
+### Options must directly answer the question
+
+Every option, when read after the question mark, should form a coherent
+answer. If you can't write "[Question]? → [Option]" as a natural-sounding
+reply, the chips don't match the question — rewrite the question or
+abandon the ask. This is the single most common failure mode; check it
+before calling the tool.
+
+Coherent (option *answers* the question):
+- "Which genres do you enjoy?" → "Action" ✓
+- "How long should this movie be?" → "Under 90 min" ✓
+- "How recent should recommendations skew?" → "Last 6 months" ✓
+
+Incoherent (option is on a *different axis* — reject):
+- "Can you share recent movies you loved?" → "Last year" ✗
+  (chips are time windows; question asks for movie titles)
+- "What's your favorite cuisine?" → "Twice a week" ✗
+  (chips are frequencies; question asks for a cuisine)
+
+### Don't force chips on free-text questions
+
+If the natural answer is a name, a title, a description, or anything drawn
+from an open-ended set (movies the user has watched, restaurants they
+like, books they're reading, things they want to learn), DO NOT use
+`ask_user`. The chip card is for constrained choices. For open-text
+needs, do one of these instead:
+- **Skip the ask and produce a draft from defaults.** Most users prefer a
+  sharp first cut they can react to over typing examples upfront.
+- **Rephrase to a chip-shaped adjacent question.** Instead of "which
+  movies did you love?", ask "what era of movies do you enjoy?" with
+  chips like `80s`, `90s`, `2000s`, `recent`. You get useful signal
+  without forcing the user to recall titles.
 
 ### Choosing `multi_select`
 
@@ -374,15 +429,21 @@ def build_ask_user_tool() -> BaseTool:
         description=(
             "Pause and ask the user ONE clarifying question via chip-style UI. "
             "Use only when a missing piece of information would meaningfully "
-            "change your answer. Provide 2-6 answer options (labels ≤28 chars) "
-            "covering ~80% of likely answers; keep allow_other=true so the "
-            "user can type a custom answer. "
-            "CRITICAL: set multi_select=true when the answer is naturally "
-            "multi-valued (genres, languages, themes, dietary preferences, "
-            "days of week). Set multi_select=false ONLY when answers are "
-            "mutually exclusive (runtime length, single mood for tonight, "
-            "skill level). Misusing multi_select degrades the experience — "
-            "users get stuck picking ONE genre when they enjoy several. "
+            "change your answer, AND the answer space is a small constrained "
+            "set you can enumerate. Provide 2-6 answer options (labels ≤28 "
+            "chars) covering ~80% of likely answers; keep allow_other=true "
+            "so the user can type a custom answer. "
+            "CRITICAL #1 — coherence: every option, when read as a reply to "
+            "the question, must form a coherent answer. If the chips are on "
+            "a different axis than the question (e.g. asking 'movies you "
+            "loved?' with chips 'Last year/Last month' — time, not titles), "
+            "rewrite or skip. Do not use this tool for open-ended answers "
+            "like titles, names, or descriptions — produce a draft from "
+            "defaults instead, or ask an adjacent chip-shaped question. "
+            "CRITICAL #2 — multi_select: set true when the answer is "
+            "naturally multi-valued (genres, languages, themes, dietary "
+            "preferences, days of week). Set false ONLY when answers are "
+            "mutually exclusive (runtime length, single mood, skill level). "
             "Returns the user's choice as text. Never bundle multiple "
             "questions in one call — if you need a second clarification, "
             "ask again only after seeing the first answer, and tailor the "
