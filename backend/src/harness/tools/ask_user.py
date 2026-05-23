@@ -179,9 +179,13 @@ class _AskUserArgs(BaseModel):
     multi_select: bool = Field(
         False,
         description=(
-            "When true, the user can pick more than one option. Use only "
-            "when the question is genuinely multi-valued (e.g. languages "
-            "the user is comfortable watching in)."
+            "Set true when the question is naturally multi-valued — the "
+            "user typically has more than one valid answer at once. "
+            "Examples: genres they enjoy, languages they watch in, themes "
+            "that resonate, dietary restrictions, training days. Set false "
+            "ONLY when answers are mutually exclusive (runtime length, the "
+            "single mood for tonight, skill level). If the question reads "
+            "'which (plural)' / 'what kinds' / 'any of' it is multi-select."
         ),
     )
     rationale: str = Field(
@@ -223,8 +227,52 @@ Strict rules:
   turn. If you've already asked once or twice, lean toward producing an
   answer rather than asking again.
 
+### Choosing `multi_select`
+
+This is one of the most important decisions you make on every ask.
+
+- **Set `multi_select=true`** when the question is *naturally multi-valued* —
+  the user almost certainly has more than one valid answer at once. Examples:
+  * "Which genres do you enjoy?" → Action + Sci-Fi + Comedy is normal
+  * "Which languages are you comfortable watching in?" → English + Hindi
+  * "Which themes resonate with you tonight?" → Adventure + Heartwarming
+  * "Which dietary restrictions apply?" → Vegetarian + Gluten-free
+  * "Which days do you train?" → Mon + Wed + Fri
+
+- **Set `multi_select=false`** (the default) when the answer is *mutually
+  exclusive* by nature — only one value applies at a time. Examples:
+  * "How long should the movie run?" → one bucket
+  * "What's the mood for tonight specifically?" → one vibe
+  * "How confident are you in Python?" → one level
+  * "How much time do you have for a workout today?" → one duration
+
+If in doubt and the question reads "which (plural)" / "what kinds" /
+"any of" — it's multi-select. If it reads "what" / "how much" / "which one"
+— it's single-select.
+
+### Staged refinement (use earlier answers to shape later asks)
+
+After the user answers, the tool result tells you what they picked
+verbatim (e.g. "User selected: Action, Sci-Fi"). Use that to *tailor the
+next ask* — don't re-pose a generic question. Each follow-up should narrow
+based on what you now know.
+
+Example flow (movie recommender):
+  1. ask_user("Which genres do you enjoy?", multi_select=true,
+              options=[action, sci-fi, comedy, drama, horror, romance])
+     → "User selected: Action, Sci-Fi"
+  2. ask_user("Which vibe within Action / Sci-Fi tonight?",
+              multi_select=false,
+              options=["Mad Max chaos", "Inception-cerebral",
+                       "Marvel-team-up", "Blade-Runner-noir"])
+     → "User selected: Inception-cerebral"
+  3. (Optional, only if still ambiguous) ask_user about runtime, era, etc.
+
+Three asks total in that flow — at the cap. Most flows should use fewer.
+
 When you decide NOT to ask, just answer. When you decide TO ask, call
-`ask_user` once with the single highest-leverage question.
+`ask_user` once with the single highest-leverage question and the right
+`multi_select` setting.
 """
 
 
@@ -328,9 +376,17 @@ def build_ask_user_tool() -> BaseTool:
             "Use only when a missing piece of information would meaningfully "
             "change your answer. Provide 2-6 answer options (labels ≤28 chars) "
             "covering ~80% of likely answers; keep allow_other=true so the "
-            "user can type a custom answer. Returns the user's choice as text. "
-            "Never bundle multiple questions in one call — if you need a "
-            "second clarification, ask again only after seeing the first answer."
+            "user can type a custom answer. "
+            "CRITICAL: set multi_select=true when the answer is naturally "
+            "multi-valued (genres, languages, themes, dietary preferences, "
+            "days of week). Set multi_select=false ONLY when answers are "
+            "mutually exclusive (runtime length, single mood for tonight, "
+            "skill level). Misusing multi_select degrades the experience — "
+            "users get stuck picking ONE genre when they enjoy several. "
+            "Returns the user's choice as text. Never bundle multiple "
+            "questions in one call — if you need a second clarification, "
+            "ask again only after seeing the first answer, and tailor the "
+            "next options to what was picked."
         ),
         args_schema=_AskUserArgs,
     )
