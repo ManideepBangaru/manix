@@ -1,7 +1,7 @@
 "use client";
 
 import { useStream } from "@langchain/langgraph-sdk/react";
-import { useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { env } from "@/lib/env";
 import { listThreads, titleThread } from "@/lib/control-plane";
 import { toast } from "@/components/ui/Toast";
@@ -340,15 +340,15 @@ export function Chat({ threadId, threadTitle }: Props) {
   }, [messages]);
 
   return (
-    <div style={S.shell}>
-      <div style={S.scroll}>
+    <div className="rf-chat">
+      <div className="rf-chat-scroll">
         {/* Key on the URL-level `threadId` prop, NOT `activeThreadId`. The
             SDK assigns an `activeThreadId` mid-run for brand-new chats, and
             keying on that would re-mount the whole transcript at that moment
             — re-playing fade-in on every message, restarting the typewriter,
             shifting layout. Prop-level keying changes only on actual route
             navigation, which is when we *do* want the fade. */}
-        <div key={threadId ?? "new"} className="fade-in" style={S.inner}>
+        <div key={threadId ?? "new"} className="fade-in rf-chat-inner">
           {threadId ? (
             <ThreadHeader title={resolvedTitle} messageCount={messages.length} />
           ) : null}
@@ -445,18 +445,18 @@ export function Chat({ threadId, threadTitle }: Props) {
           )}
 
           {stream.error ? (
-            <div style={S.errorBox}>
+            <div className="rf-error-box">
               <span style={{ flex: 1, wordBreak: "break-word" }}>{String(stream.error)}</span>
               {lastSentRef.current ? (
-                <button onClick={retry} style={S.errorBtn}>Retry</button>
+                <button onClick={retry} className="rf-ghost-btn" style={{ color: "var(--err)", borderColor: "color-mix(in oklab, var(--err) 40%, var(--line))" }}>Retry</button>
               ) : null}
             </div>
           ) : null}
         </div>
       </div>
 
-      <div style={S.composerDock}>
-        <div style={S.composerInner}>
+      <div className="rf-composer-dock">
+        <div className="rf-composer-inner">
           <Composer onSend={send} disabled={stream.isLoading || interruptPending} />
         </div>
       </div>
@@ -466,20 +466,20 @@ export function Chat({ threadId, threadTitle }: Props) {
 
 function ThreadHeader({ title, messageCount }: { title: string | null; messageCount: number }) {
   return (
-    <div style={S.threadHead}>
+    <div className="rf-thread-head">
       <div style={{ display: "flex", flexDirection: "column", gap: 4, minWidth: 0 }}>
         {title ? (
-          <h1 key={title} className="fade-in" style={S.threadTitle}>{title}</h1>
+          <h1 key={title} className="fade-in">{title}</h1>
         ) : (
-          <div className="shimmer" style={{ height: 18, width: 220, borderRadius: 6 }} aria-label="Loading thread title" />
+          <div className="shimmer" style={{ height: 22, width: 220 }} aria-label="Loading thread title" />
         )}
-        <div style={{ display: "flex", alignItems: "center", gap: 10, fontSize: 12, color: "var(--fg-subtle)" }}>
+        <div className="rf-thread-meta">
           <span>{messageCount} message{messageCount === 1 ? "" : "s"}</span>
         </div>
       </div>
-      <div style={{ display: "flex", gap: 6 }}>
-        <button style={S.ghostBtn} title="Fork this thread (coming soon)"><Icons.Branch size={13} /> Fork</button>
-        <button style={S.iconBtn} title="More"><Icons.Dots size={14} /></button>
+      <div className="rf-th-actions">
+        <button className="rf-ghost-btn" title="Fork this thread (coming soon)"><Icons.Branch size={13} /> Fork</button>
+        <button className="rf-icon-btn" title="More"><Icons.Dots size={14} /></button>
       </div>
     </div>
   );
@@ -487,40 +487,35 @@ function ThreadHeader({ title, messageCount }: { title: string | null; messageCo
 
 function EmptyHero() {
   const suggestions = [
-    { icon: Icons.Tool, title: "Investigate a bug", sub: "Engineer reads the repo + traces the issue" },
-    { icon: Icons.Skill, title: "Run a SQL analysis", sub: "Analyst reads the warehouse with approval-gated writes" },
-    { icon: Icons.Sparkle, title: "Research a topic", sub: "Researcher does deep web reads w/ citations" },
-    { icon: Icons.Paper, title: "Draft an internal doc", sub: "Writer produces a structured first draft" },
+    { icon: Icons.Tool, title: "Trace a backend regression", sub: "Engineer reads the repo, follows the call graph, proposes a patch." },
+    { icon: Icons.Stack, title: "Query the warehouse", sub: "Analyst opens a read-only session, writes SQL, charts the result." },
+    { icon: Icons.Sparkle, title: "Research a topic with citations", sub: "Researcher does the deep web reads. You get a summary with footnotes." },
+    { icon: Icons.Paper, title: "Draft an internal doc", sub: "Writer turns your notes into a structured first draft with sections." },
   ];
   return (
-    <div style={{ flex: 1, display: "flex", flexDirection: "column", justifyContent: "center", padding: "60px 0 24px" }}>
-      <div style={{ textAlign: "center", marginBottom: 36 }}>
-        <div
-          style={{
-            width: 48, height: 48, borderRadius: 12,
-            background: "var(--accent-soft)", color: "var(--accent)",
-            display: "inline-grid", placeItems: "center", margin: "0 auto 14px",
-            border: "1px solid color-mix(in oklab, var(--accent) 30%, transparent)",
-          }}
-        >
-          <Icons.Sparkle size={24} />
+    <div className="rf-empty">
+      <div className="rf-empty-hero">
+        <div className="rf-empty-icon">
+          <Icons.Sparkle size={26} />
         </div>
-        <h1 style={{ margin: 0, fontSize: 24, fontWeight: 600, letterSpacing: -0.4 }}>Talk to your supervisor</h1>
-        <p style={{ margin: "8px 0 0", color: "var(--fg-muted)", fontSize: 14 }}>
-          It&apos;ll route to the right subagent. Create more from{" "}
-          <a href="/agents" style={{ color: "var(--accent)" }}>/agents</a>.
-        </p>
+        <h1>What should we work on?</h1>
+        <p className="sub">The supervisor will pick a subagent and brief them. You stay in the loop and approve anything risky.</p>
       </div>
-      <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10, maxWidth: 760, width: "100%", margin: "0 auto" }}>
+      <div className="rf-suggest-grid">
         {suggestions.map((s) => (
-          <div key={s.title} style={S.suggest}>
-            <span style={S.suggestIcon}><s.icon size={14} /></span>
-            <span style={{ display: "flex", flexDirection: "column", textAlign: "left", lineHeight: 1.35 }}>
-              <strong style={{ fontSize: 13.5, fontWeight: 500 }}>{s.title}</strong>
-              <span style={{ fontSize: 12, color: "var(--fg-subtle)" }}>{s.sub}</span>
+          <div key={s.title} className="rf-suggest">
+            <span className="rf-suggest-icon"><s.icon size={14} /></span>
+            <span>
+              <span className="title">{s.title}</span>
+              <div className="sub">{s.sub}</div>
             </span>
           </div>
         ))}
+      </div>
+      <div className="rf-empty-foot">
+        <span>Manix routes to your subagents</span>
+        <span className="dotsep" />
+        <span><kbd>⌘K</kbd> for everything</span>
       </div>
     </div>
   );
@@ -547,45 +542,18 @@ function TypingIndicatorSlot({ active }: { active: boolean }) {
 function AssistantTypingDots() {
   return (
     <div
-      className="fade-in"
-      style={ST.row}
+      className="rf-msg-row asst fade-in"
       aria-live="polite"
       aria-label="Assistant is responding"
     >
-      <div style={ST.chip}>
-        <span style={{ ...ST.dot, animationDelay: "0ms" }} />
-        <span style={{ ...ST.dot, animationDelay: "150ms" }} />
-        <span style={{ ...ST.dot, animationDelay: "300ms" }} />
+      <div className="rf-typing">
+        <span className="d" style={{ animationDelay: "0ms" }} />
+        <span className="d" style={{ animationDelay: "150ms" }} />
+        <span className="d" style={{ animationDelay: "300ms" }} />
       </div>
     </div>
   );
 }
-
-const ST: Record<string, CSSProperties> = {
-  row: {
-    display: "flex",
-    justifyContent: "flex-start",
-    padding: "10px 0",
-  },
-  chip: {
-    display: "inline-flex",
-    alignItems: "center",
-    gap: 5,
-    padding: "10px 14px",
-    background: "var(--bg-elev)",
-    border: "1px solid var(--border-soft)",
-    borderRadius: "calc(var(--radius-lg) + 4px)",
-    borderTopLeftRadius: 6,
-  },
-  dot: {
-    width: 6,
-    height: 6,
-    borderRadius: 999,
-    background: "var(--fg-muted)",
-    display: "inline-block",
-    animation: "typingDot 1.2s ease-in-out infinite",
-  },
-};
 
 function ThreadLoadingSkeleton() {
   const rows: Array<{ side: "right" | "left"; widths: string[] }> = [
@@ -598,14 +566,14 @@ function ThreadLoadingSkeleton() {
   return (
     <div aria-busy="true" aria-label="Loading thread">
       {rows.map((row, i) => (
-        <div key={i} style={{ display: "flex", justifyContent: row.side === "right" ? "flex-end" : "flex-start", padding: "10px 0" }}>
+        <div key={i} className="rf-msg-row" style={{ justifyContent: row.side === "right" ? "flex-end" : "flex-start" }}>
           <div
             style={{
               width: "78%",
               padding: "12px 14px",
-              borderRadius: "var(--radius-lg)",
+              borderRadius: row.side === "right" ? "16px 16px 4px 16px" : "4px 16px 16px 16px",
               background: row.side === "right" ? "color-mix(in oklab, var(--accent) 20%, var(--bg-elev))" : "var(--bg-elev)",
-              border: "1px solid var(--border-soft)",
+              border: "1px solid var(--line-soft)",
             }}
           >
             {row.widths.map((w, j) => (
@@ -617,76 +585,6 @@ function ThreadLoadingSkeleton() {
     </div>
   );
 }
-
-const S: Record<string, CSSProperties> = {
-  shell: { flex: 1, minWidth: 0, minHeight: 0, display: "flex", flexDirection: "column", background: "var(--bg)" },
-  scroll: { flex: 1, minHeight: 0, overflowY: "auto", display: "flex", flexDirection: "column" },
-  inner: {
-    width: "100%", maxWidth: 880, margin: "0 auto",
-    padding: "28px 28px 12px",
-    display: "flex", flexDirection: "column", gap: 6,
-    flex: 1,
-  },
-  composerDock: {
-    flexShrink: 0,
-    borderTop: "1px solid var(--border-soft)",
-    background: "var(--bg)",
-  },
-  composerInner: {
-    width: "100%", maxWidth: 880, margin: "0 auto",
-    padding: "12px 28px 16px",
-  },
-  threadHead: {
-    display: "flex", alignItems: "flex-start", justifyContent: "space-between", gap: 12,
-    padding: "0 0 18px",
-    borderBottom: "1px solid var(--border-soft)",
-    marginBottom: 18,
-  },
-  threadTitle: { margin: 0, fontSize: 18, fontWeight: 600, letterSpacing: -0.2 },
-  ghostBtn: {
-    display: "inline-flex", alignItems: "center", gap: 6,
-    padding: "6px 10px",
-    border: "1px solid var(--border)",
-    borderRadius: "var(--radius)",
-    background: "var(--bg-elev)",
-    color: "var(--fg-muted)",
-    fontSize: 12.5, fontWeight: 500,
-  },
-  iconBtn: {
-    width: 28, height: 28, borderRadius: 7, color: "var(--fg-muted)",
-    display: "inline-flex", alignItems: "center", justifyContent: "center",
-  },
-  suggest: {
-    display: "flex", gap: 10, alignItems: "flex-start",
-    padding: "12px 14px",
-    background: "var(--bg-elev)",
-    border: "1px solid var(--border-soft)",
-    borderRadius: "var(--radius)",
-    textAlign: "left",
-  },
-  suggestIcon: {
-    width: 26, height: 26, borderRadius: 7,
-    background: "var(--accent-soft)", color: "var(--accent)",
-    display: "grid", placeItems: "center", flexShrink: 0,
-  },
-  errorBox: {
-    display: "flex", alignItems: "center", gap: 10,
-    margin: "12px 0",
-    padding: "10px 12px",
-    border: "1px solid color-mix(in oklab, var(--err) 40%, var(--border))",
-    background: "color-mix(in oklab, var(--err) 8%, transparent)",
-    color: "var(--err)",
-    borderRadius: "var(--radius)",
-    fontSize: 13,
-  },
-  errorBtn: {
-    padding: "4px 10px",
-    border: "1px solid color-mix(in oklab, var(--err) 40%, var(--border))",
-    borderRadius: "var(--radius)",
-    color: "var(--err)",
-    fontSize: 12, fontWeight: 500,
-  },
-};
 
 interface MessageMetadata {
   branch?: string;

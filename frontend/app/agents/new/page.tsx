@@ -1,19 +1,20 @@
 import Link from "next/link";
 import { AgentForm } from "@/components/agent-form/AgentForm";
-import { PageHeader, pageStyle } from "@/components/ui/Field";
 
 export default function NewAgentPage() {
   return (
-    <div style={pageStyle}>
-      <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 4 }}>
-        <Link href="/agents" style={{ fontSize: 13, color: "var(--fg-subtle)" }}>Agents</Link>
-        <span style={{ color: "var(--fg-subtle)", fontSize: 13 }}>›</span>
-        <span style={{ color: "var(--fg)", fontSize: 13 }}>New</span>
+    <div className="rf-page">
+      <div className="rf-page-head">
+        <div>
+          <div className="rf-breadcrumb-mini">
+            <Link href="/agents">Agents</Link>
+            <span className="sep">/</span>
+            <span className="leaf">New agent</span>
+          </div>
+          <h1>New agent</h1>
+          <div className="sub">Create the basics first; attach skills, MCP servers, and tools after saving.</div>
+        </div>
       </div>
-      <PageHeader
-        title="New agent"
-        subtitle="Create the basics first; attach skills, MCP servers, and tools after saving."
-      />
       <AgentForm />
     </div>
   );

@@ -132,7 +132,7 @@ export function SkillEditor({ initial }: Props) {
           margin: 0,
           padding: "10px 12px",
           background: "var(--bg-sunken)",
-          border: "1px solid var(--border-soft)",
+          border: "1px solid var(--line-soft)",
           borderRadius: "var(--radius)",
           fontSize: 12, color: "var(--fg-muted)",
           whiteSpace: "pre-wrap",
@@ -207,7 +207,7 @@ export function SkillEditor({ initial }: Props) {
 
 function errorOr(base: CSSProperties, err?: string): CSSProperties {
   return err
-    ? { ...base, borderColor: "color-mix(in oklab, var(--err) 60%, var(--border))" }
+    ? { ...base, borderColor: "color-mix(in oklab, var(--err) 60%, var(--line))" }
     : base;
 }
 
@@ -219,7 +219,7 @@ const editorShell: CSSProperties = {
 };
 
 const editorMain: CSSProperties = {
-  border: "1px solid var(--border-soft)",
+  border: "1px solid var(--line-soft)",
   borderRadius: "var(--radius-lg)",
   overflow: "hidden",
   background: "var(--bg-sunken)",
@@ -231,7 +231,7 @@ const editorHead: CSSProperties = {
   display: "flex", justifyContent: "space-between", alignItems: "center",
   padding: "6px 8px",
   background: "var(--bg-elev)",
-  borderBottom: "1px solid var(--border-soft)",
+  borderBottom: "1px solid var(--line-soft)",
 };
 
 const fileTab: CSSProperties = {
@@ -245,12 +245,12 @@ const fileTab: CSSProperties = {
 const fileTabActive: CSSProperties = {
   background: "var(--bg-sunken)",
   color: "var(--fg)",
-  boxShadow: "inset 0 0 0 1px var(--border-soft)",
+  boxShadow: "inset 0 0 0 1px var(--line-soft)",
 };
 
 const sideSection: CSSProperties = {
   padding: "12px 14px",
-  border: "1px solid var(--border-soft)",
+  border: "1px solid var(--line-soft)",
   borderRadius: "var(--radius)",
   background: "var(--bg-elev)",
 };
