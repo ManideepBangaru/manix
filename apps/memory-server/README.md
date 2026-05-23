@@ -21,7 +21,8 @@ this is a separate app.
 
 - Tool `record_document_interaction(agent_id, doc_summary, ...)` — embeds the
   summary with `text-embedding-3-small` and stores the interaction (feedback
-  starts NULL).
+  starts NULL). Also fires fire-and-forget extraction over the summary per
+  ADR-0004 (the inserted fact, if any, lands in the user's global profile).
 - Tool `update_document_feedback(interaction_id, feedback)` — patches the
   user's reaction (`like` / `dislike` / `neutral`) onto a prior interaction.
 - Tool `recall_recent_documents(agent_id?, k=10)` — newest interactions
@@ -29,10 +30,43 @@ this is a separate app.
 - Tool `recall_similar_documents(query_text, agent_id?, k=5)` — cosine
   similarity over `doc_summary` embeddings (server embeds the query).
 
-Step 2 requires `OPENAI_API_KEY` in the server's environment. The four
-document-interaction tools surface a clear error without it. See
+**Step 6 surface** (background extractor — see
+[ADR-0006](../../docs/adr/0006-defer-step-5-and-trigger-extractor-per-turn.md)):
+
+- Tool `extract_now(thread_id, transcript)` — awaitable extraction over a
+  transcript slice. The harness calls this at the tail of every supervisor
+  turn (`chitchat` and `emit_final`) so the next turn sees fresh memory.
+  Returns telemetry (`inserted_ids`, `superseded_ids`, `skipped`,
+  `skip_reason`) so callers can decide whether to invalidate their
+  profile-block cache.
+
+The extractor is idempotent via a structured `source` cursor on
+`semantic_facts`:
+
+- `doc:{interaction_id}` — one extraction per document interaction, ever.
+- `thread:{thread_id}:up_to_msg:{message_id}` — monotonic per thread.
+
+Conflict policy: never hard-delete. A new fact with strictly higher
+confidence than an existing one sets `superseded_by` on the loser; the
+default `recall_user_facts` filter (`superseded_by IS NULL`) hides the
+older row. Equal-or-lower confidence proposals are dropped, not appended.
+
+Steps 2 and 6 both require `OPENAI_API_KEY` in the server's environment:
+Step 2 for embeddings, Step 6 for the OpenAI structured-output extraction
+call (`MEMORY_EXTRACTOR_MODEL`, default `gpt-4o-mini`). The relevant tools
+surface a clear error without the key. See
 [migrations/002_document_interactions.sql](migrations/002_document_interactions.sql)
-for the schema and [docs/plans/memory-architecture-plan.md §4.2](../../docs/plans/memory-architecture-plan.md#42-storage-inside-the-mcp-server).
+and [migrations/003_superseded_by.sql](migrations/003_superseded_by.sql)
+for the schema and
+[docs/plans/memory-architecture-plan.md §4.2 / §5 Step 6](../../docs/plans/memory-architecture-plan.md).
+
+**Step 5 status — deferred** (see
+[ADR-0006](../../docs/adr/0006-defer-step-5-and-trigger-extractor-per-turn.md)
+and [DEFERRED.md](../../DEFERRED.md)). The harness UI for document
+upload + feedback chips is parked; the four Step-2 tools listed above
+remain reachable from Claude Desktop / Inspector / any MCP client.
+Un-defer when a real driver shows up (in-chat document analysis need,
+or feedback-shaped recommendations).
 
 > ⚠ **Upgrading from Step 1**: the postgres image switched to
 > `pgvector/pgvector:pg16`. If your `pgdata` volume was initialised under
@@ -105,11 +139,23 @@ npx @modelcontextprotocol/inspector
 ### Path B — bundled smoke test (Python client, same surface)
 
 ```bash
+# Step 1 + Step 2 (default — requires OPENAI_API_KEY for Step 2 checks)
 uv run python scripts/verify.py
+
+# Step 1 only (no OpenAI dependency)
+uv run python scripts/verify.py --skip-step2
+
+# Step 1 + Step 2 + Step 6 (also exercises the extractor end-to-end:
+# insert → idempotent rerun via cursor advance → conflict supersede)
+uv run python scripts/verify.py --step6
 ```
 
 Outputs a green checklist if the tool, resource, and bearer-auth all behave.
-Use this in CI; use Inspector for visual confirmation.
+Use this in CI; use Inspector for visual confirmation. `--step6` is the
+gating DoD for the background extractor (ADR-0006) — it asserts the
+cursor advances (skip_reason `too_few_new_messages` on idempotent rerun),
+that the `superseded_by IS NULL` filter hides the loser of a conflict,
+and that `recall_user_facts` surfaces the winner.
 
 ### Path C — Claude Desktop (bonus, NOT a gate — see ADR-0003)
 
@@ -137,7 +183,7 @@ apps/memory-server/
 ├── .env.example
 ├── src/memory_server/
 │   ├── server.py          # FastMCP + Starlette bearer-auth wrapper
-│   ├── tools.py           # @mcp.tool definitions
+│   ├── tools.py           # @mcp.tool definitions (Step 1, 2, 6)
 │   ├── resources.py       # @mcp.resource definitions
 │   ├── auth.py            # bearer token → owner_user_id
 │   ├── config.py          # env-var loader
@@ -145,13 +191,18 @@ apps/memory-server/
 │   ├── migrate.py         # tiny migration runner
 │   ├── seed.py            # CLI: seed semantic facts
 │   ├── embeddings.py      # OpenAI text-embedding-3-small (1536)
-│   └── storage/
-│       ├── semantic.py    # Tier 2 reads
-│       └── episodic.py    # Tier 3 document interactions
+│   ├── storage/
+│   │   ├── semantic.py    # Tier 2 reads + supersede helpers (Step 6)
+│   │   └── episodic.py    # Tier 3 document interactions
+│   └── extractor/         # Step 6 — in-process semantic extractor
+│       ├── prompts.py     # system prompt + closed JSON-schema
+│       ├── llm.py         # OpenAI structured-output call site
+│       └── runner.py      # cursor, pre-LLM guards, supersede adjudication
 ├── migrations/
 │   ├── 001_semantic_store.sql
-│   └── 002_document_interactions.sql
+│   ├── 002_document_interactions.sql
+│   └── 003_superseded_by.sql      # adds superseded_by + current-truth index
 ├── scripts/
-│   └── verify.py          # Inspector-equivalent smoke test
+│   └── verify.py          # Inspector-equivalent smoke test (--step6 gate)
 └── tests/
 ```
