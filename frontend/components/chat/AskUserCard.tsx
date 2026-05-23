@@ -50,19 +50,36 @@ export function AskUserCard({ payload, onResume, preview }: Props) {
   function toggle(id: string) {
     if (preview) return;
     if (id === OTHER_ID) {
-      setOtherMode(true);
-      // Other is mutually exclusive with regular options to keep
-      // resume payload semantics simple.
-      setSelected([OTHER_ID]);
+      if (payload.multi_select) {
+        // Multi-select: Other behaves like any other chip — additive. The
+        // user can pick "Action + Sci-Fi + Other (Anime)" in one go.
+        setOtherMode((on) => {
+          const nextOn = !on;
+          setSelected((s) =>
+            nextOn ? (s.includes(OTHER_ID) ? s : [...s, OTHER_ID]) : s.filter((x) => x !== OTHER_ID),
+          );
+          if (!nextOn) setOtherText("");
+          return nextOn;
+        });
+      } else {
+        // Single-select: Other replaces selection (matches single-select
+        // semantics — only one answer at a time).
+        setOtherMode(true);
+        setSelected([OTHER_ID]);
+      }
       return;
     }
-    if (otherMode) setOtherMode(false);
     if (payload.multi_select) {
+      // Toggle membership; leave otherMode alone so the user can mix
+      // a free-text "Other" with chip selections.
       setSelected((s) =>
-        s.includes(id) ? s.filter((x) => x !== id) : [...s.filter((x) => x !== OTHER_ID), id],
+        s.includes(id) ? s.filter((x) => x !== id) : [...s, id],
       );
     } else {
-      // Single-select with auto-submit. Multi-select uses an explicit Submit.
+      if (otherMode) {
+        setOtherMode(false);
+        setOtherText("");
+      }
       setSelected([id]);
       submit([id], undefined);
     }
@@ -81,6 +98,7 @@ export function AskUserCard({ payload, onResume, preview }: Props) {
   }
 
   function submitOther() {
+    // Single-select-only: Other replaces selection and submits directly.
     const t = otherText.trim();
     if (!t) return;
     submit([OTHER_ID], t);
@@ -88,7 +106,10 @@ export function AskUserCard({ payload, onResume, preview }: Props) {
 
   function submitMulti() {
     if (selected.length === 0) return;
-    submit(selected, undefined);
+    // If Other is in the multi-select mix, it must have non-empty text.
+    if (otherMode && !otherText.trim()) return;
+    const otherPayload = otherMode ? otherText.trim() : undefined;
+    submit(selected, otherPayload);
   }
 
   function skip() {
@@ -109,15 +130,21 @@ export function AskUserCard({ payload, onResume, preview }: Props) {
                 <span style={{ fontSize: 12, color: "var(--fg-muted)" }}>
                   {payload.rationale}
                 </span>
-              ) : (
-                <span style={{ fontSize: 12, color: "var(--fg-subtle)" }}>
-                  {payload.agent} {payload.multi_select ? "· pick any" : "· pick one"}
-                </span>
-              )}
+              ) : null}
+              <span style={{ fontSize: 11.5, color: "var(--fg-subtle)", marginTop: 2 }}>
+                {payload.agent}
+                {payload.multi_select ? " · pick one or more" : " · pick one"}
+              </span>
             </div>
           </div>
-          <span className="mono" style={S.pip}>
-            {preview ? "PREVIEW" : "ASK"}
+          <span
+            className="mono"
+            style={{
+              ...S.pip,
+              ...(payload.multi_select && !preview ? S.pipMulti : null),
+            }}
+          >
+            {preview ? "PREVIEW" : payload.multi_select ? "MULTI" : "ASK"}
           </span>
         </div>
 
@@ -146,29 +173,41 @@ export function AskUserCard({ payload, onResume, preview }: Props) {
                   onKeyDown={(e) => {
                     if (e.key === "Enter") {
                       e.preventDefault();
-                      submitOther();
+                      // Single-select: send directly. Multi-select: submit
+                      // the whole basket (chips + the typed Other text).
+                      if (payload.multi_select) submitMulti();
+                      else submitOther();
                     }
                     if (e.key === "Escape") {
                       e.preventDefault();
                       setOtherMode(false);
                       setOtherText("");
-                      setSelected([]);
+                      // Single-select cleared its selection on Other click;
+                      // multi-select kept the prior chip choices.
+                      if (!payload.multi_select) setSelected([]);
+                      else setSelected((s) => s.filter((x) => x !== OTHER_ID));
                     }
                   }}
-                  placeholder="Type a custom answer…"
+                  placeholder={
+                    payload.multi_select
+                      ? "Type another answer (then click Submit)…"
+                      : "Type a custom answer…"
+                  }
                   style={S.otherInput}
                   disabled={busy || preview}
                   maxLength={500}
                 />
-                <button
-                  type="button"
-                  onClick={submitOther}
-                  disabled={busy || preview || !otherText.trim()}
-                  style={S.otherSendBtn}
-                  aria-label="Send custom answer"
-                >
-                  <Icons.Check size={14} />
-                </button>
+                {!payload.multi_select ? (
+                  <button
+                    type="button"
+                    onClick={submitOther}
+                    disabled={busy || preview || !otherText.trim()}
+                    style={S.otherSendBtn}
+                    aria-label="Send custom answer"
+                  >
+                    <Icons.Check size={14} />
+                  </button>
+                ) : null}
               </div>
             ) : (
               <button
@@ -197,7 +236,12 @@ export function AskUserCard({ payload, onResume, preview }: Props) {
             <button
               type="button"
               onClick={submitMulti}
-              disabled={busy || preview || selected.length === 0 || otherMode}
+              disabled={
+                busy ||
+                preview ||
+                selected.length === 0 ||
+                (otherMode && !otherText.trim())
+              }
               style={S.primaryBtn}
             >
               <Icons.Check size={14} /> Submit ({selected.length})
@@ -261,6 +305,12 @@ const S: Record<string, CSSProperties> = {
     border: "1px solid var(--border-soft)",
     borderRadius: 999,
     flexShrink: 0,
+  },
+  pipMulti: {
+    color: "var(--accent-fg)",
+    background: "var(--accent)",
+    borderColor: "var(--accent)",
+    fontWeight: 600,
   },
   chipsRow: {
     display: "flex",
