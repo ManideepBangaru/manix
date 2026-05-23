@@ -7,7 +7,7 @@ export const inputStyle: CSSProperties = {
   width: "100%",
   padding: "8px 11px",
   background: "var(--bg-elev)",
-  border: "1px solid var(--border-soft)",
+  border: "1px solid var(--line-soft)",
   borderRadius: "var(--radius)",
   fontSize: 13,
   color: "var(--fg)",
@@ -26,7 +26,7 @@ export const primaryBtnStyle: CSSProperties = {
 export const ghostBtnStyle: CSSProperties = {
   display: "inline-flex", alignItems: "center", gap: 6,
   padding: "7px 12px",
-  border: "1px solid var(--border)",
+  border: "1px solid var(--line)",
   borderRadius: "var(--radius)",
   background: "var(--bg-elev)",
   color: "var(--fg-muted)",
@@ -36,7 +36,7 @@ export const ghostBtnStyle: CSSProperties = {
 export const dangerBtnStyle: CSSProperties = {
   display: "inline-flex", alignItems: "center", gap: 6,
   padding: "7px 12px",
-  border: "1px solid color-mix(in oklab, var(--err) 40%, var(--border))",
+  border: "1px solid color-mix(in oklab, var(--err) 40%, var(--line))",
   color: "var(--err)",
   borderRadius: "var(--radius)",
   fontSize: 12.5, fontWeight: 500,
@@ -45,11 +45,11 @@ export const dangerBtnStyle: CSSProperties = {
 
 // Legacy class names kept for components not migrated to inline styles.
 export const inputCls =
-  "w-full rounded-md border border-border bg-bg-elev px-3 py-2 text-sm focus:outline-none focus:ring-1 focus:ring-accent";
+  "w-full rounded-md border border-line bg-bg-elev px-3 py-2 text-sm focus:outline-none focus:ring-1 focus:ring-accent";
 export const buttonCls =
   "rounded-md bg-accent px-4 py-2 text-sm font-medium text-accent-fg disabled:opacity-50";
 export const ghostBtnCls =
-  "rounded-md border border-border px-3 py-1.5 text-sm hover:bg-bg-elev";
+  "rounded-md border border-line px-3 py-1.5 text-sm hover:bg-bg-elev";
 
 interface FieldProps {
   label: string;
@@ -108,7 +108,7 @@ export function Switch({
     <div style={{
       display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: 16,
       padding: "12px 14px",
-      border: "1px solid var(--border-soft)",
+      border: "1px solid var(--line-soft)",
       borderRadius: "var(--radius)",
       background: "var(--bg-elev)",
       marginBottom: 16,
@@ -215,10 +215,10 @@ export function Chip({
       style={{
         display: "inline-flex", alignItems: "center", gap: 6,
         padding: "5px 11px",
-        border: "1px solid var(--border-soft)",
+        border: "1px solid var(--line-soft)",
         borderRadius: 999,
         fontSize: 12, color: "var(--fg-muted)",
-        ...(active ? { background: "var(--bg-elev)", color: "var(--fg)", borderColor: "var(--border)" } : null),
+        ...(active ? { background: "var(--bg-elev)", color: "var(--fg)", borderColor: "var(--line)" } : null),
       }}
     >
       {children}

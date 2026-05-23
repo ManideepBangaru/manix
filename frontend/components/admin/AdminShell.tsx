@@ -3,7 +3,6 @@
 import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
 import {
-  type CSSProperties,
   type ReactNode,
   useCallback,
   useEffect,
@@ -22,10 +21,8 @@ import {
   type ThreadSummary,
 } from "@/lib/control-plane";
 import { toast } from "@/components/ui/Toast";
-
-const SB_PANEL_W = 300;
-const SB_EASE = "cubic-bezier(.32,.72,.2,1)";
-const SB_DUR = 280;
+import { CommandPalette } from "@/components/admin/CommandPalette";
+import { useTweaks } from "@/components/admin/TweaksProvider";
 
 type PanelKey = "chats" | "agents" | "skills" | null;
 
@@ -41,7 +38,9 @@ type RouteName =
   | "settings"
   | "other";
 
-function routeFromPath(path: string | null): { name: RouteName; id?: string } {
+interface RouteInfo { name: RouteName; id?: string }
+
+function routeFromPath(path: string | null): RouteInfo {
   if (!path) return { name: "other" };
   if (path === "/" || path === "/chat") return { name: "chat" };
   if (path.startsWith("/chat/")) return { name: "chat-thread", id: path.slice("/chat/".length) };
@@ -56,8 +55,6 @@ function routeFromPath(path: string | null): { name: RouteName; id?: string } {
 }
 
 function mainKeyForRoute(name: RouteName, path: string | null): string {
-  // Keep /chat and /chat/<id> on the same key so the Chat component instance
-  // survives the replaceState that happens when the first message creates a thread.
   if (name === "chat" || name === "chat-thread") return "chat";
   return path ?? "";
 }
@@ -74,7 +71,6 @@ export function AdminShell({ children }: { children: ReactNode }) {
   const path = usePathname();
   const route = useMemo(() => routeFromPath(path), [path]);
 
-  // Initial panel: persisted, else derived from current route. Settings has no panel.
   const [panel, setPanel] = useState<PanelKey>(() => {
     if (typeof window === "undefined") return null;
     if (route.name === "settings") return null;
@@ -89,19 +85,34 @@ export function AdminShell({ children }: { children: ReactNode }) {
     try { window.localStorage.setItem("manix.sb.panel", panel ?? ""); } catch { /* noop */ }
   }, [panel]);
 
-  // Settings always closes the panel; navigating into a sectioned route reopens
-  // the matching panel only when the rail is currently empty (so the user's
-  // explicit close stays sticky elsewhere).
   useEffect(() => {
-    if (route.name === "settings") {
-      setPanel(null);
-    }
+    if (route.name === "settings") setPanel(null);
   }, [route.name]);
 
-  // ⌘\ collapses / restores
+  const [paletteOpen, setPaletteOpen] = useState(false);
+
+  // Remember the last non-settings path so the Settings button can toggle —
+  // click once to open Settings, click again to return to where you were.
+  const lastNonSettingsRef = useRef<string>("/chat");
+  useEffect(() => {
+    if (route.name !== "settings" && path) lastNonSettingsRef.current = path;
+  }, [path, route.name]);
+
+  function toggleSettings() {
+    if (route.name === "settings") {
+      router.push(lastNonSettingsRef.current as never);
+    } else {
+      router.push("/settings");
+    }
+    setPanel(null);
+  }
+
   useEffect(() => {
     function onKey(e: KeyboardEvent) {
-      if ((e.metaKey || e.ctrlKey) && e.key === "\\") {
+      if ((e.metaKey || e.ctrlKey) && (e.key === "k" || e.key === "K")) {
+        e.preventDefault();
+        setPaletteOpen((o) => !o);
+      } else if ((e.metaKey || e.ctrlKey) && e.key === "\\") {
         e.preventDefault();
         setPanel((p) => (p ? null : defaultPanelForRoute(route.name) ?? "chats"));
       }
@@ -111,92 +122,78 @@ export function AdminShell({ children }: { children: ReactNode }) {
   }, [route.name]);
 
   function railClick(key: Exclude<PanelKey, null>) {
-    // Toggle the side panel only — do not navigate. Main content changes only
-    // when the user clicks a specific thread / agent / skill row.
     setPanel((p) => (p === key ? null : key));
   }
 
   return (
-    <div style={SB_STYLES.shell}>
-      <nav style={SB_STYLES.rail}>
-        <Link href="/chat" style={SB_STYLES.logo} title="Manix">M</Link>
-        <div style={SB_STYLES.railItems}>
-          <RailButton
-            icon={<Icons.Chat size={17} />}
-            label="Chat"
-            active={route.name.startsWith("chat")}
-            panelOpen={panel === "chats"}
-            onClick={() => railClick("chats")}
-          />
-          <RailButton
-            icon={<Icons.Agent size={17} />}
-            label="Agents"
-            active={route.name.startsWith("agent")}
-            panelOpen={panel === "agents"}
-            onClick={() => railClick("agents")}
-          />
-          <RailButton
-            icon={<Icons.Skill size={17} />}
-            label="Skills"
-            active={route.name.startsWith("skill")}
-            panelOpen={panel === "skills"}
-            onClick={() => railClick("skills")}
-          />
-        </div>
-        <div style={{ flex: 1 }} />
+    <div className="rf-shell">
+      <nav className="rf-rail">
+        <Link href="/chat" className="rf-logo" title="Manix">M</Link>
+        <RailButton
+          icon={<Icons.Chat size={17} />}
+          label="Chat"
+          active={route.name.startsWith("chat")}
+          panelOpen={panel === "chats"}
+          onClick={() => railClick("chats")}
+        />
+        <RailButton
+          icon={<Icons.Agent size={17} />}
+          label="Agents"
+          active={route.name.startsWith("agent")}
+          panelOpen={panel === "agents"}
+          onClick={() => railClick("agents")}
+        />
+        <RailButton
+          icon={<Icons.Skill size={17} />}
+          label="Skills"
+          active={route.name.startsWith("skill")}
+          panelOpen={panel === "skills"}
+          onClick={() => railClick("skills")}
+        />
+        <div className="rf-rail-spacer" />
+        <button
+          className="rf-rail-btn"
+          title="Command palette (⌘K)"
+          onClick={() => setPaletteOpen(true)}
+          style={{ height: 36 }}
+        >
+          <Icons.Cmd size={15} />
+        </button>
         <RailButton
           icon={<Icons.Settings size={17} />}
           label="Settings"
           active={route.name === "settings"}
           panelOpen={false}
-          onClick={() => { router.push("/settings"); setPanel(null); }}
+          onClick={toggleSettings}
         />
-        <div style={SB_STYLES.railDivider} />
-        <button
-          onClick={() => setPanel((p) => (p ? null : defaultPanelForRoute(route.name) ?? "chats"))}
-          title={panel ? "Hide sidebar (⌘\\)" : "Show sidebar (⌘\\)"}
-          style={{ ...SB_STYLES.railIcon, color: "var(--fg-subtle)" }}
-        >
-          <span
-            style={{
-              display: "inline-flex",
-              transition: `transform ${SB_DUR}ms ${SB_EASE}`,
-              transform: panel ? "rotate(0deg)" : "rotate(180deg)",
-            }}
-          >
-            <Icons.Sidebar size={15} />
-          </span>
-        </button>
       </nav>
 
       <div
+        className="rf-side"
         style={{
-          width: panel ? SB_PANEL_W : 0,
-          transition: `width ${SB_DUR}ms ${SB_EASE}`,
-          background: "var(--bg-sunken)",
-          borderRight: panel ? "1px solid var(--border-soft)" : "1px solid transparent",
-          overflow: "hidden",
-          position: "relative",
-          flexShrink: 0,
-          height: "100%",
+          width: panel ? 280 : 0,
+          borderRight: panel ? "1px solid var(--line-soft)" : "1px solid transparent",
         }}
       >
-        <SlidePanel show={panel === "chats"}>
+        {panel === "chats" ? (
           <ChatsPanel activeId={route.name === "chat-thread" ? route.id : undefined} />
-        </SlidePanel>
-        <SlidePanel show={panel === "agents"}>
+        ) : null}
+        {panel === "agents" ? (
           <AgentsPanel activeId={route.name === "agent" ? route.id : undefined} />
-        </SlidePanel>
-        <SlidePanel show={panel === "skills"}>
+        ) : null}
+        {panel === "skills" ? (
           <SkillsPanel activeId={route.name === "skill" ? route.id : undefined} />
-        </SlidePanel>
+        ) : null}
       </div>
 
-      <main style={SB_STYLES.main} key={mainKeyForRoute(route.name, path)}>
-        <div className="fade-in" style={{ height: "100%", display: "flex", flexDirection: "column", minHeight: 0 }}>
+      <main className="rf-main" key={mainKeyForRoute(route.name, path)}>
+        <TopBar route={route} onOpenPalette={() => setPaletteOpen(true)} onToggleSettings={toggleSettings} />
+        <div className="fade-in" style={{ flex: 1, minHeight: 0, display: "flex", flexDirection: "column" }}>
           {children}
         </div>
       </main>
+
+      <CommandPalette open={paletteOpen} onClose={() => setPaletteOpen(false)} />
     </div>
   );
 }
@@ -208,59 +205,88 @@ function RailButton({
 }: {
   icon: ReactNode; label: string; active: boolean; panelOpen: boolean; onClick: () => void;
 }) {
-  const [hover, setHover] = useState(false);
   return (
     <button
       onClick={onClick}
-      onMouseEnter={() => setHover(true)}
-      onMouseLeave={() => setHover(false)}
       title={label}
-      style={{
-        ...SB_STYLES.railBtn,
-        color: active || panelOpen ? "var(--fg)" : hover ? "var(--fg-muted)" : "var(--fg-subtle)",
-        background: panelOpen
-          ? "var(--bg-elev)"
-          : hover ? "color-mix(in oklab, var(--fg) 5%, transparent)" : "transparent",
-        boxShadow: panelOpen ? "inset 0 0 0 1px var(--border-soft)" : "none",
-      }}
+      data-active={active || panelOpen}
+      aria-pressed={panelOpen}
+      className="rf-rail-btn"
     >
-      <span
-        style={{
-          position: "absolute", left: -2, top: 8, bottom: 8, width: 2,
-          borderRadius: 2,
-          background: "var(--accent)",
-          opacity: active || panelOpen ? 1 : 0,
-          transform: active || panelOpen ? "scaleY(1)" : "scaleY(.3)",
-          transformOrigin: "center",
-          transition: `opacity ${SB_DUR}ms ${SB_EASE}, transform ${SB_DUR}ms ${SB_EASE}`,
-        }}
-      />
+      <span className="rf-rail-pip" />
       {icon}
-      <span style={SB_STYLES.railLabel}>{label}</span>
+      <span className="lbl">{label}</span>
     </button>
   );
 }
 
-function SlidePanel({ show, children }: { show: boolean; children: ReactNode }) {
-  const [mounted, setMounted] = useState(show);
-  useEffect(() => {
-    if (show) { setMounted(true); return; }
-    const id = setTimeout(() => setMounted(false), SB_DUR + 40);
-    return () => clearTimeout(id);
-  }, [show]);
-  if (!mounted) return null;
+// ── topbar ──────────────────────────────────────────────────────────────────
+
+interface Crumb { label: string; href?: string }
+
+function useCrumbs(route: RouteInfo): Crumb[] {
+  const out: Crumb[] = [];
+  if (route.name.startsWith("chat")) {
+    out.push({ label: "Chat", href: "/chat" });
+    if (route.name === "chat-thread") out.push({ label: "Thread" });
+    else out.push({ label: "New thread" });
+  } else if (route.name.startsWith("agent")) {
+    out.push({ label: "Agents", href: "/agents" });
+    if (route.name === "agent") out.push({ label: route.id ?? "" });
+    else if (route.name === "agent-new") out.push({ label: "New agent" });
+  } else if (route.name.startsWith("skill")) {
+    out.push({ label: "Skills", href: "/skills" });
+    if (route.name === "skill") out.push({ label: route.id ?? "" });
+    else if (route.name === "skill-new") out.push({ label: "New skill" });
+  } else if (route.name === "settings") {
+    out.push({ label: "Settings" });
+  }
+  return out;
+}
+
+function TopBar({ route, onOpenPalette, onToggleSettings }: { route: RouteInfo; onOpenPalette: () => void; onToggleSettings: () => void }) {
+  const crumbs = useCrumbs(route);
+  const { tweaks, setTweak } = useTweaks();
+  const onSettings = route.name === "settings";
   return (
-    <div
-      style={{
-        position: "absolute", inset: 0, width: SB_PANEL_W,
-        display: "flex", flexDirection: "column",
-        transform: show ? "translateX(0)" : "translateX(-24px)",
-        opacity: show ? 1 : 0,
-        transition: `transform ${SB_DUR}ms ${SB_EASE}, opacity ${Math.round(SB_DUR * 0.7)}ms ${SB_EASE}`,
-        willChange: "transform, opacity",
-      }}
-    >
-      {children}
+    <div className="rf-topbar">
+      <div className="rf-crumb">
+        {crumbs.map((c, i) => (
+          <span key={i} style={{ display: "inline-flex", alignItems: "center", gap: 7 }}>
+            {i > 0 ? <span className="sep">/</span> : null}
+            {c.href ? (
+              <Link href={c.href as never} className={i === crumbs.length - 1 ? "leaf" : ""}>{c.label}</Link>
+            ) : (
+              <span className={i === crumbs.length - 1 ? "leaf" : ""}>{c.label}</span>
+            )}
+          </span>
+        ))}
+      </div>
+      <span style={{ flex: 1 }} />
+      <button className="rf-topbar-search" onClick={onOpenPalette}>
+        <Icons.Search size={12} />
+        <span>Search or jump to…</span>
+        <span style={{ marginLeft: 14, display: "inline-flex", gap: 3 }}>
+          <kbd>⌘</kbd><kbd>K</kbd>
+        </span>
+      </button>
+      <button
+        className="rf-topbar-icon-btn"
+        title={tweaks.theme === "dark" ? "Switch to light" : "Switch to dark"}
+        onClick={() => setTweak("theme", tweaks.theme === "dark" ? "light" : "dark")}
+      >
+        {tweaks.theme === "dark" ? <Icons.Sun size={14} /> : <Icons.Moon size={14} />}
+      </button>
+      <button
+        type="button"
+        className="rf-topbar-icon-btn"
+        onClick={onToggleSettings}
+        title={onSettings ? "Close settings" : "Settings"}
+        aria-pressed={onSettings}
+        style={onSettings ? { color: "var(--fg)", background: "color-mix(in oklab, var(--fg) 6%, transparent)" } : undefined}
+      >
+        <Icons.Settings size={14} />
+      </button>
     </div>
   );
 }
@@ -280,7 +306,7 @@ function relTime(d: Date, now: Date = new Date()): string {
 
 interface ChatRow {
   id: string;
-  title: string;
+  title: string | null;
   updated: Date;
   branch: boolean;
 }
@@ -339,7 +365,7 @@ function ChatsPanel({ activeId }: { activeId?: string }) {
       const meta = (t.metadata as { title?: string; parent_thread_id?: string } | null) ?? {};
       return {
         id: t.thread_id,
-        title: meta.title ?? t.thread_id.slice(0, 8),
+        title: meta.title ?? null,
         updated: new Date(t.updated_at),
         branch: !!meta.parent_thread_id,
       };
@@ -347,7 +373,7 @@ function ChatsPanel({ activeId }: { activeId?: string }) {
   }, [threads]);
 
   const filtered = useMemo(
-    () => rows.filter((r) => r.title.toLowerCase().includes(q.toLowerCase())),
+    () => rows.filter((r) => (r.title ?? "").toLowerCase().includes(q.toLowerCase())),
     [rows, q],
   );
   const groups = groupThreads(filtered, now);
@@ -359,7 +385,6 @@ function ChatsPanel({ activeId }: { activeId?: string }) {
       toast("Thread deleted");
       setConfirmingId(null);
       window.dispatchEvent(new CustomEvent("harness:thread-deleted", { detail: id }));
-      // If active thread is the one deleted, route home.
       if (activeId === id) router.push("/chat");
     } catch (e) {
       toast(String(e), "err");
@@ -370,41 +395,36 @@ function ChatsPanel({ activeId }: { activeId?: string }) {
 
   return (
     <>
-      <PanelHead
-        title="Chats"
-        sub={threads ? `${threads.length} thread${threads.length === 1 ? "" : "s"}` : "Loading…"}
-        action={
-          <Link href="/chat" style={SB_STYLES.newBtn} title="New thread">
-            <Icons.Plus size={13} /><span>New</span>
-          </Link>
-        }
-      />
-      <div style={{ padding: "0 12px 8px" }}>
-        <div style={SB_STYLES.search}>
-          <Icons.Search size={13} />
-          <input
-            placeholder="Search threads…"
-            value={q}
-            onChange={(e) => setQ(e.target.value)}
-            style={SB_STYLES.searchInput}
-          />
-          <span className="mono" style={SB_STYLES.kbdHint}>⌘K</span>
+      <div className="rf-side-head">
+        <div style={{ display: "flex", flexDirection: "column", lineHeight: 1.15, minWidth: 0 }}>
+          <h2>Chats</h2>
+          <span className="sub">{threads ? `${threads.length} thread${threads.length === 1 ? "" : "s"}` : "Loading…"}</span>
         </div>
+        <Link href="/chat" className="rf-new-btn" title="New thread">
+          <Icons.Plus size={12} /> New
+        </Link>
+      </div>
+      <div className="rf-search">
+        <Icons.Search size={13} />
+        <input
+          placeholder="Search threads…"
+          value={q}
+          onChange={(e) => setQ(e.target.value)}
+        />
+        <span className="kbdh">⌘K</span>
       </div>
 
-      <nav style={SB_STYLES.list}>
+      <nav className="rf-list">
         {threads === null && !error ? (
-          <div style={{ padding: "4px 8px" }}>
-            {[0, 1, 2, 3, 4].map((i) => <div key={i} className="skeleton" style={{ height: 24, marginBottom: 6 }} />)}
-          </div>
+          [0, 1, 2, 3, 4].map((i) => <div key={i} className="skeleton" style={{ height: 24, marginBottom: 6 }} />)
         ) : null}
         {error ? <div style={{ padding: 12, color: "var(--err)", fontSize: 12 }}>{error}</div> : null}
         {Object.entries(groups).map(([label, items]) =>
           items.length ? (
-            <div key={label} style={{ marginBottom: 14 }}>
-              <div style={SB_STYLES.groupHead}>
+            <div key={label} style={{ marginBottom: 12 }}>
+              <div className="rf-group-head">
                 <span>{label}</span>
-                <span className="mono" style={{ color: "var(--fg-subtle)" }}>{items.length}</span>
+                <span className="mono" style={{ color: "var(--fg-faint)", fontWeight: 500 }}>{items.length}</span>
               </div>
               {items.map((t) => (
                 <ThreadRowSB
@@ -436,66 +456,48 @@ function ThreadRowSB({
   confirming: boolean; deleting: boolean;
   onConfirm: () => void; onCancel: () => void; onDelete: () => void;
 }) {
-  const [hover, setHover] = useState(false);
-  const [delHover, setDelHover] = useState(false);
-  const showDelete = hover || confirming;
   return (
-    <div style={{ position: "relative" }} onMouseEnter={() => setHover(true)} onMouseLeave={() => setHover(false)}>
-      <Link
-        href={`/chat/${t.id}`}
-        style={{
-          ...SB_STYLES.threadRow,
-          ...(active ? SB_STYLES.threadRowActive : null),
-          ...(hover && !active ? { background: "color-mix(in oklab, var(--fg) 5%, transparent)", color: "var(--fg)" } : null),
-        }}
-      >
-        <span style={SB_STYLES.branchTick}>
-          {t.branch ? <Icons.Branch size={11} /> : null}
+    <Link
+      href={`/chat/${t.id}`}
+      className="rf-thread-row"
+      data-active={active}
+    >
+      <span className="tick">{t.branch ? <Icons.Branch size={11} /> : null}</span>
+      {t.title ? (
+        <span className="lbl">{t.title}</span>
+      ) : (
+        <span className="lbl" aria-label="Loading thread title">
+          <span className="shimmer" style={{ display: "inline-block", height: 11, width: 140, verticalAlign: "middle" }} />
         </span>
-        <span style={SB_STYLES.threadLabel}>{t.title}</span>
-        <span
-          className="mono"
-          style={{
-            ...SB_STYLES.threadTime,
-            visibility: showDelete ? "hidden" : "visible",
-          }}
-        >
-          {relTime(t.updated, now)}
-        </span>
-      </Link>
+      )}
       {confirming ? (
-        <div
-          onClick={(e) => e.stopPropagation()}
+        <span
+          onClick={(e) => { e.preventDefault(); e.stopPropagation(); }}
           style={{
-            position: "absolute", right: 4, top: "50%", transform: "translateY(-50%)",
-            display: "flex", gap: 4, alignItems: "center",
-            background: "var(--bg-elev)", border: "1px solid color-mix(in oklab, var(--err) 40%, var(--border))",
+            display: "inline-flex", gap: 4, alignItems: "center",
+            background: "var(--bg-elev)", border: "1px solid color-mix(in oklab, var(--err) 40%, var(--line))",
             borderRadius: 6, padding: "2px 6px", fontSize: 11,
           }}
         >
-          <button onClick={onDelete} disabled={deleting} style={{ color: "var(--err)", fontWeight: 600 }}>
+          <button onClick={(e) => { e.preventDefault(); onDelete(); }} disabled={deleting} style={{ color: "var(--err)", fontWeight: 600 }}>
             {deleting ? "…" : "Delete?"}
           </button>
           <span style={{ color: "var(--fg-subtle)" }}>·</span>
-          <button onClick={onCancel} style={{ color: "var(--fg-muted)" }}>Cancel</button>
-        </div>
+          <button onClick={(e) => { e.preventDefault(); onCancel(); }} style={{ color: "var(--fg-muted)" }}>Cancel</button>
+        </span>
       ) : (
-        <button
-          aria-label="Delete thread"
-          onClick={(e) => { e.preventDefault(); e.stopPropagation(); onConfirm(); }}
-          onMouseEnter={() => setDelHover(true)}
-          onMouseLeave={() => setDelHover(false)}
-          style={{
-            position: "absolute", right: 4, top: "50%", transform: "translateY(-50%)",
-            opacity: hover ? 1 : 0, transition: "opacity .12s, color .12s",
-            color: delHover ? "var(--err)" : "var(--fg-subtle)",
-            padding: 4, borderRadius: 4,
-          }}
-        >
-          <Icons.Trash size={12} />
-        </button>
+        <>
+          <span className="time">{relTime(t.updated, now)}</span>
+          <button
+            className="row-delete"
+            aria-label="Delete thread"
+            onClick={(e) => { e.preventDefault(); e.stopPropagation(); onConfirm(); }}
+          >
+            <Icons.Trash size={12} />
+          </button>
+        </>
       )}
-    </div>
+    </Link>
   );
 }
 
@@ -520,78 +522,57 @@ function AgentsPanel({ activeId }: { activeId?: string }) {
 
   return (
     <>
-      <PanelHead
-        title="Agents"
-        sub={agents ? `${enabled} enabled · ${agents.length} total` : "Loading…"}
-        action={
-          <Link href="/agents/new" style={SB_STYLES.newBtn}>
-            <Icons.Plus size={13} /><span>New</span>
-          </Link>
-        }
-      />
-      <div style={{ padding: "0 12px 8px" }}>
-        <div style={SB_STYLES.search}>
-          <Icons.Search size={13} />
-          <input
-            placeholder="Search agents…"
-            value={q}
-            onChange={(e) => setQ(e.target.value)}
-            style={SB_STYLES.searchInput}
-          />
+      <div className="rf-side-head">
+        <div style={{ display: "flex", flexDirection: "column", lineHeight: 1.15, minWidth: 0 }}>
+          <h2>Agents</h2>
+          <span className="sub">{agents ? `${enabled} on · ${agents.length} total` : "Loading…"}</span>
         </div>
+        <Link href="/agents/new" className="rf-new-btn">
+          <Icons.Plus size={12} /> New
+        </Link>
       </div>
-      <div style={SB_STYLES.list}>
-        <Link
-          href="/agents"
-          style={{ ...SB_STYLES.miniLink }}
-        >
+      <div className="rf-search">
+        <Icons.Search size={13} />
+        <input placeholder="Search agents…" value={q} onChange={(e) => setQ(e.target.value)} />
+      </div>
+      <div className="rf-list">
+        <Link href="/agents" className="rf-mini-link">
           <Icons.Agent size={13} />
           <span>All agents</span>
-          <span className="mono" style={{ marginLeft: "auto", color: "var(--fg-subtle)", fontSize: 11 }}>
+          <span className="mono" style={{ marginLeft: "auto", color: "var(--fg-faint)", fontSize: 11 }}>
             {agents?.length ?? "…"}
           </span>
         </Link>
-        <div style={SB_STYLES.groupHead}>
+        <div className="rf-group-head">
           <span>Available</span>
-          <span className="mono" style={{ color: "var(--fg-subtle)" }}>{list.length}</span>
+          <span className="mono" style={{ color: "var(--fg-faint)", fontWeight: 500 }}>{list.length}</span>
         </div>
         {agents === null ? (
           [0, 1, 2].map((i) => <div key={i} className="skeleton" style={{ height: 36, margin: "4px 8px" }} />)
         ) : (
-          list.map((a) => <AgentRowSB key={a.id} a={a} active={a.id === activeId} />)
+          list.map((a) => (
+            <Link
+              key={a.id}
+              href={`/agents/${a.id}`}
+              className="rf-agent-row"
+              data-active={a.id === activeId}
+            >
+              <span className="rf-disc"><Icons.Agent size={12} /></span>
+              <span className="meta">
+                <span className="name">
+                  {a.name}
+                  {a.require_tool_approval ? <span className="rf-hitl-chip">HITL</span> : null}
+                </span>
+                <span className="sub">{a.model}</span>
+              </span>
+              <span className="rf-pip" data-state={a.subagent_enabled ? "on" : "off"} />
+            </Link>
+          ))
         )}
         {agents && list.length === 0 ? <EmptyHint q={q} fallback="No agents yet." /> : null}
       </div>
       <UserFoot />
     </>
-  );
-}
-
-function AgentRowSB({ a, active }: { a: Agent; active: boolean }) {
-  const [hover, setHover] = useState(false);
-  return (
-    <Link
-      href={`/agents/${a.id}`}
-      onMouseEnter={() => setHover(true)}
-      onMouseLeave={() => setHover(false)}
-      style={{
-        ...SB_STYLES.agentRow,
-        ...(active ? SB_STYLES.threadRowActive : null),
-        ...(hover && !active ? { background: "color-mix(in oklab, var(--fg) 5%, transparent)", color: "var(--fg)" } : null),
-      }}
-    >
-      <span style={SB_STYLES.agentDisc}>
-        <Icons.Agent size={12} />
-      </span>
-      <span style={{ display: "flex", flexDirection: "column", minWidth: 0, lineHeight: 1.25, flex: 1 }}>
-        <span style={{ display: "flex", alignItems: "center", gap: 6 }}>
-          <span style={SB_STYLES.threadLabel}>{a.name}</span>
-          {a.require_tool_approval ? <span style={SB_STYLES.hitlPip} title="Requires approval">HITL</span> : null}
-        </span>
-        <span className="mono" style={{ fontSize: 10.5, color: "var(--fg-subtle)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{a.model}</span>
-      </span>
-      <Icons.Dot size={6} color={a.subagent_enabled ? "var(--ok)" : "var(--fg-subtle)"} />
-    </Link>
   );
 }
 
@@ -614,42 +595,48 @@ function SkillsPanel({ activeId }: { activeId?: string }) {
 
   return (
     <>
-      <PanelHead
-        title="Skills"
-        sub={skills ? `${skills.length} skill${skills.length === 1 ? "" : "s"}` : "Loading…"}
-        action={
-          <Link href="/skills/new" style={SB_STYLES.newBtn}>
-            <Icons.Plus size={13} /><span>New</span>
-          </Link>
-        }
-      />
-      <div style={{ padding: "0 12px 8px" }}>
-        <div style={SB_STYLES.search}>
-          <Icons.Search size={13} />
-          <input
-            placeholder="Search skills…"
-            value={q}
-            onChange={(e) => setQ(e.target.value)}
-            style={SB_STYLES.searchInput}
-          />
+      <div className="rf-side-head">
+        <div style={{ display: "flex", flexDirection: "column", lineHeight: 1.15, minWidth: 0 }}>
+          <h2>Skills</h2>
+          <span className="sub">{skills ? `${skills.length} skill${skills.length === 1 ? "" : "s"}` : "Loading…"}</span>
         </div>
+        <Link href="/skills/new" className="rf-new-btn">
+          <Icons.Plus size={12} /> New
+        </Link>
       </div>
-      <div style={SB_STYLES.list}>
-        <Link href="/skills" style={SB_STYLES.miniLink}>
+      <div className="rf-search">
+        <Icons.Search size={13} />
+        <input placeholder="Search skills…" value={q} onChange={(e) => setQ(e.target.value)} />
+      </div>
+      <div className="rf-list">
+        <Link href="/skills" className="rf-mini-link">
           <Icons.Skill size={13} />
           <span>All skills</span>
-          <span className="mono" style={{ marginLeft: "auto", color: "var(--fg-subtle)", fontSize: 11 }}>
+          <span className="mono" style={{ marginLeft: "auto", color: "var(--fg-faint)", fontSize: 11 }}>
             {skills?.length ?? "…"}
           </span>
         </Link>
-        <div style={SB_STYLES.groupHead}>
+        <div className="rf-group-head">
           <span>Available</span>
-          <span className="mono" style={{ color: "var(--fg-subtle)" }}>{list.length}</span>
+          <span className="mono" style={{ color: "var(--fg-faint)", fontWeight: 500 }}>{list.length}</span>
         </div>
         {skills === null ? (
           [0, 1, 2].map((i) => <div key={i} className="skeleton" style={{ height: 36, margin: "4px 8px" }} />)
         ) : (
-          list.map((s) => <SkillRowSB key={s.id} s={s} active={s.id === activeId} />)
+          list.map((s) => (
+            <Link
+              key={s.id}
+              href={`/skills/${s.id}`}
+              className="rf-skill-row"
+              data-active={s.id === activeId}
+            >
+              <span className="rf-skill-disc"><Icons.Skill size={12} /></span>
+              <span className="meta">
+                <span className="name">{s.name}</span>
+                <span className="sub">v{s.version}</span>
+              </span>
+            </Link>
+          ))
         )}
         {skills && list.length === 0 ? <EmptyHint q={q} fallback="No skills yet." /> : null}
       </div>
@@ -658,55 +645,19 @@ function SkillsPanel({ activeId }: { activeId?: string }) {
   );
 }
 
-function SkillRowSB({ s, active }: { s: Skill; active: boolean }) {
-  const [hover, setHover] = useState(false);
-  return (
-    <Link
-      href={`/skills/${s.id}`}
-      onMouseEnter={() => setHover(true)}
-      onMouseLeave={() => setHover(false)}
-      style={{
-        ...SB_STYLES.agentRow,
-        ...(active ? SB_STYLES.threadRowActive : null),
-        ...(hover && !active ? { background: "color-mix(in oklab, var(--fg) 5%, transparent)", color: "var(--fg)" } : null),
-      }}
-    >
-      <span style={SB_STYLES.skillDisc}>
-        <Icons.Skill size={12} />
-      </span>
-      <span style={{ display: "flex", flexDirection: "column", minWidth: 0, lineHeight: 1.25, flex: 1 }}>
-        <span className="mono" style={{ ...SB_STYLES.threadLabel, fontSize: 12.5 }}>{s.name}</span>
-        <span style={{ fontSize: 10.5, color: "var(--fg-subtle)" }}>v{s.version}</span>
-      </span>
-    </Link>
-  );
-}
-
 // ── shared bits ─────────────────────────────────────────────────────────────
-
-function PanelHead({ title, sub, action }: { title: string; sub?: string; action?: ReactNode }) {
-  return (
-    <div style={SB_STYLES.panelHead}>
-      <div style={{ display: "flex", flexDirection: "column", lineHeight: 1.15, minWidth: 0 }}>
-        <span style={{ fontWeight: 600, letterSpacing: -0.2, fontSize: 14 }}>{title}</span>
-        {sub ? <span style={{ fontSize: 11, color: "var(--fg-subtle)" }} className="mono">{sub}</span> : null}
-      </div>
-      {action}
-    </div>
-  );
-}
 
 function UserFoot() {
   return (
-    <div style={SB_STYLES.foot}>
-      <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0 }}>
-        <div style={SB_STYLES.avatar}>ME</div>
-        <div style={{ display: "flex", flexDirection: "column", lineHeight: 1.15, minWidth: 0 }}>
-          <span style={{ fontSize: 12.5, fontWeight: 500, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>You</span>
-          <span style={{ fontSize: 11, color: "var(--fg-subtle)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>solo · admin</span>
+    <div className="rf-foot">
+      <div style={{ display: "flex", alignItems: "center", gap: 9, minWidth: 0 }}>
+        <div className="rf-avatar">ME</div>
+        <div style={{ display: "flex", flexDirection: "column", lineHeight: 1.2, minWidth: 0 }}>
+          <span className="name">You</span>
+          <span className="sub">solo · admin</span>
         </div>
       </div>
-      <Link href="/settings" style={SB_STYLES.iconBtn} title="Settings">
+      <Link href="/settings" className="iconbtn" title="Settings">
         <Icons.Dots size={14} />
       </Link>
     </div>
@@ -720,170 +671,3 @@ function EmptyHint({ q, fallback }: { q: string; fallback: string }) {
     </div>
   );
 }
-
-// ── styles ──────────────────────────────────────────────────────────────────
-
-const SB_STYLES: Record<string, CSSProperties> = {
-  shell: { display: "flex", height: "100vh", width: "100%" },
-  main: { flex: 1, minWidth: 0, display: "flex", flexDirection: "column", background: "var(--bg)", overflow: "hidden" },
-
-  rail: {
-    width: 56, flexShrink: 0,
-    display: "flex", flexDirection: "column", alignItems: "center",
-    padding: "12px 0",
-    gap: 4,
-    background: "var(--bg-sunken)",
-    borderRight: "1px solid var(--border-soft)",
-    position: "relative",
-    zIndex: 2,
-  },
-  logo: {
-    width: 30, height: 30, borderRadius: 8,
-    background: "var(--accent)", color: "var(--accent-fg)",
-    display: "grid", placeItems: "center",
-    fontWeight: 700, fontSize: 15,
-    boxShadow: "inset 0 -2px 0 color-mix(in oklab, black 18%, transparent)",
-    marginBottom: 8,
-  },
-  railItems: { display: "flex", flexDirection: "column", gap: 2 },
-  railBtn: {
-    width: 44, height: 44, borderRadius: 10,
-    position: "relative",
-    display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center", gap: 2,
-    fontSize: 10,
-    transition: `color ${SB_DUR}ms ${SB_EASE}, background ${SB_DUR}ms ${SB_EASE}, box-shadow ${SB_DUR}ms ${SB_EASE}`,
-  },
-  railLabel: { fontSize: 9.5, letterSpacing: 0.1, fontWeight: 500 },
-  railDivider: { width: 24, height: 1, background: "var(--border-soft)", margin: "6px 0" },
-  railIcon: {
-    width: 36, height: 36, borderRadius: 8,
-    display: "inline-flex", alignItems: "center", justifyContent: "center",
-    transition: `background ${SB_DUR}ms ${SB_EASE}, color ${SB_DUR}ms ${SB_EASE}`,
-  },
-
-  panelHead: {
-    display: "flex", alignItems: "center", justifyContent: "space-between",
-    gap: 8, padding: "14px 14px 10px",
-  },
-  newBtn: {
-    display: "inline-flex", alignItems: "center", gap: 5,
-    padding: "5px 9px", borderRadius: "var(--radius)",
-    background: "var(--bg-elev)",
-    border: "1px solid var(--border)",
-    fontSize: 12, fontWeight: 500,
-    color: "var(--fg-muted)",
-    flexShrink: 0,
-  },
-  search: {
-    display: "flex", alignItems: "center", gap: 8,
-    padding: "6px 8px",
-    background: "var(--bg-elev)",
-    border: "1px solid var(--border-soft)",
-    borderRadius: "var(--radius)",
-    color: "var(--fg-subtle)",
-  },
-  searchInput: {
-    flex: 1, background: "transparent", border: 0, outline: 0,
-    fontSize: 12.5, color: "var(--fg)", minWidth: 0,
-  },
-  kbdHint: {
-    fontSize: 10, color: "var(--fg-subtle)",
-    border: "1px solid var(--border-soft)",
-    padding: "1px 5px", borderRadius: 4,
-  },
-
-  list: { flex: 1, overflowY: "auto", padding: "4px 8px 8px" },
-  groupHead: {
-    display: "flex", justifyContent: "space-between", alignItems: "center",
-    padding: "8px 8px 4px",
-    fontSize: 10.5, fontWeight: 600,
-    color: "var(--fg-subtle)",
-    textTransform: "uppercase", letterSpacing: 0.6,
-  },
-  miniLink: {
-    width: "100%",
-    display: "flex", alignItems: "center", gap: 8,
-    padding: "7px 9px",
-    borderRadius: "var(--radius)",
-    fontSize: 12.5, color: "var(--fg-muted)",
-    textAlign: "left",
-    marginBottom: 2,
-    transition: "background .12s, color .12s",
-  },
-
-  threadRow: {
-    width: "100%",
-    display: "grid",
-    gridTemplateColumns: "16px 1fr auto",
-    alignItems: "center", gap: 6,
-    padding: "6px 8px",
-    borderRadius: "var(--radius)",
-    fontSize: 13, color: "var(--fg-muted)",
-    textAlign: "left",
-    transition: "background .12s, color .12s",
-  },
-  threadRowActive: {
-    background: "var(--bg-elev)", color: "var(--fg)",
-    boxShadow: "inset 0 0 0 1px var(--border)",
-  },
-  branchTick: {
-    width: 16, height: 16,
-    display: "inline-flex", alignItems: "center", justifyContent: "center",
-    color: "var(--accent)",
-  },
-  threadLabel: { overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", fontSize: 13 },
-  threadTime: { fontSize: 10.5, color: "var(--fg-subtle)" },
-
-  agentRow: {
-    width: "100%",
-    display: "flex", alignItems: "center", gap: 9,
-    padding: "7px 8px",
-    borderRadius: "var(--radius)",
-    color: "var(--fg-muted)",
-    textAlign: "left",
-    transition: "background .12s, color .12s",
-    minWidth: 0,
-  },
-  agentDisc: {
-    width: 26, height: 26, borderRadius: 7,
-    background: "var(--accent-soft)", color: "var(--accent)",
-    display: "grid", placeItems: "center",
-    border: "1px solid color-mix(in oklab, var(--accent) 30%, transparent)",
-    flexShrink: 0,
-  },
-  skillDisc: {
-    width: 26, height: 26, borderRadius: 7,
-    background: "color-mix(in oklab, var(--fg) 8%, transparent)",
-    color: "var(--fg-muted)",
-    display: "grid", placeItems: "center",
-    border: "1px solid var(--border-soft)",
-    flexShrink: 0,
-  },
-  hitlPip: {
-    fontSize: 9, fontWeight: 600, letterSpacing: 0.5,
-    padding: "1px 5px", borderRadius: 4,
-    color: "var(--warn)",
-    background: "color-mix(in oklab, var(--warn) 16%, transparent)",
-  },
-
-  foot: {
-    display: "flex", alignItems: "center", justifyContent: "space-between",
-    padding: "10px 12px",
-    borderTop: "1px solid var(--border-soft)",
-    background: "var(--bg-sunken)",
-    gap: 8, minWidth: 0,
-  },
-  avatar: {
-    width: 28, height: 28, borderRadius: 8,
-    background: "color-mix(in oklab, var(--accent) 22%, var(--bg-elev))",
-    color: "var(--accent)",
-    display: "grid", placeItems: "center",
-    fontWeight: 600, fontSize: 11.5,
-    border: "1px solid var(--border-soft)",
-    flexShrink: 0,
-  },
-  iconBtn: {
-    width: 28, height: 28, borderRadius: 7, color: "var(--fg-muted)",
-    display: "inline-flex", alignItems: "center", justifyContent: "center",
-  },
-};

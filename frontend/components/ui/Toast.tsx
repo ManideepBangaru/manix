@@ -35,8 +35,8 @@ export function ToastHost() {
             borderRadius: "var(--radius)",
             fontSize: 13,
             border: t.kind === "ok"
-              ? "1px solid var(--border)"
-              : "1px solid color-mix(in oklab, var(--err) 40%, var(--border))",
+              ? "1px solid var(--line)"
+              : "1px solid color-mix(in oklab, var(--err) 40%, var(--line))",
             background: t.kind === "ok"
               ? "var(--bg-elev)"
               : "color-mix(in oklab, var(--err) 12%, var(--bg-elev))",

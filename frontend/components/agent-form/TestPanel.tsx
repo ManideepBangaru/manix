@@ -147,7 +147,7 @@ export function TestPanel({
 const wrapperStyle: CSSProperties = {
   marginTop: 24,
   paddingTop: 16,
-  borderTop: "1px solid var(--border-soft)",
+  borderTop: "1px solid var(--line-soft)",
 };
 
 const headerStyle: CSSProperties = {
@@ -161,7 +161,7 @@ const headerStyle: CSSProperties = {
 const responseStyle: CSSProperties = {
   marginTop: 14,
   padding: 12,
-  border: "1px solid var(--border-soft)",
+  border: "1px solid var(--line-soft)",
   borderRadius: "var(--radius)",
   background: "var(--bg-elev)",
 };

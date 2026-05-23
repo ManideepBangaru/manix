@@ -221,14 +221,14 @@ const blank: SubSubagent = {
 
 const cardStyle: CSSProperties = {
   padding: "12px 14px",
-  border: "1px solid var(--border-soft)",
+  border: "1px solid var(--line-soft)",
   borderRadius: "var(--radius)",
   background: "var(--bg-elev)",
 };
 
 const editorStyle: CSSProperties = {
   padding: 14,
-  border: "1px dashed var(--border-soft)",
+  border: "1px dashed var(--line-soft)",
   borderRadius: "var(--radius)",
   background: "color-mix(in oklab, var(--bg-elev) 50%, transparent)",
 };
@@ -238,7 +238,7 @@ const toolPillStyle: CSSProperties = {
   alignItems: "center",
   gap: 6,
   padding: "5px 10px",
-  border: "1px solid var(--border-soft)",
+  border: "1px solid var(--line-soft)",
   borderRadius: 999,
   fontSize: 12,
   color: "var(--fg-muted)",

@@ -253,7 +253,7 @@ function ToolsSection({ agentId }: { agentId: string }) {
 const chipStyle: CSSProperties = {
   display: "inline-flex", alignItems: "center", gap: 6,
   padding: "4px 8px",
-  border: "1px solid var(--border-soft)",
+  border: "1px solid var(--line-soft)",
   background: "var(--bg-elev)",
   borderRadius: 999,
   fontSize: 12,
@@ -263,7 +263,7 @@ const chipStyle: CSSProperties = {
 const rowStyle: CSSProperties = {
   display: "flex", justifyContent: "space-between", alignItems: "center", gap: 12,
   padding: "10px 12px",
-  border: "1px solid var(--border-soft)",
+  border: "1px solid var(--line-soft)",
   background: "var(--bg-elev)",
   borderRadius: "var(--radius)",
 };
