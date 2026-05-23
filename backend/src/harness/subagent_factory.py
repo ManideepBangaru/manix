@@ -28,6 +28,8 @@ from harness.config import get_settings
 from harness.db import connection
 from harness.logging_setup import get_logger
 from harness.skill_loader import build_skill_bundle
+from harness.tools.ask_user import INSTRUCTION_BLOCK as ASK_USER_INSTRUCTIONS
+from harness.tools.ask_user import build_ask_user_tool
 from harness.tools.builtin import resolve_builtin_tools
 from harness.tools.defaults import default_subagents
 
@@ -129,7 +131,8 @@ async def _load_agent_full(agent_id: str) -> dict[str, Any] | None:
             await conn.execute(
                 text(
                     "SELECT id::text, owner_id, name, description, provider, model, "
-                    "model_params, system_prompt, require_tool_approval, version "
+                    "model_params, system_prompt, require_tool_approval, "
+                    "ask_user_enabled, version "
                     "FROM agent_configs WHERE id = :id"
                 ),
                 {"id": agent_id},
@@ -300,10 +303,24 @@ async def _compile(cfg: dict[str, Any]) -> Any:
     if cfg["require_tool_approval"]:
         tools = _wrap_for_hitl(tools, cfg["name"])
 
+    # 3b. ask_user — structured clarifying questions via chip-card HITL.
+    # Added AFTER require_tool_approval wrapping on purpose: pausing for a
+    # clarification is itself the human-in-the-loop step; double-wrapping
+    # would require the user to approve the act of being asked.
+    # See docs/adr/0007-ask-user-hitl-via-builtin-tool.md.
+    ask_user_on = bool(cfg.get("ask_user_enabled", True))
+    if ask_user_on:
+        tools = [build_ask_user_tool(), *tools]
+
     # 4. Compose final instructions
     instructions = cfg["system_prompt"].strip()
     if bundle.instruction_appendix:
         instructions = f"{instructions}\n\n{bundle.instruction_appendix}".strip()
+    if ask_user_on:
+        # Strategy block teaches the model *when* (and when not) to ask.
+        # Lives in tools.ask_user.INSTRUCTION_BLOCK so the rule and the
+        # tool stay co-located — change one, you'll see the other.
+        instructions = f"{instructions}\n\n{ASK_USER_INSTRUCTIONS}".strip()
 
     # 5. Build the deepagent
     # `nostream` tag keeps subagent answer tokens out of the outer messages

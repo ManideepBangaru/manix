@@ -33,6 +33,7 @@ type Form = {
   system_prompt: string;
   visibility: "private" | "unlisted" | "public";
   require_tool_approval: boolean;
+  ask_user_enabled: boolean;
   subagent_enabled: boolean;
 };
 
@@ -44,6 +45,7 @@ const blank: Form = {
   system_prompt: "",
   visibility: "private",
   require_tool_approval: false,
+  ask_user_enabled: true,
   subagent_enabled: true,
 };
 
@@ -160,6 +162,12 @@ export function AgentForm({ initial, hideActions }: Props) {
           on={form.subagent_enabled}
           onChange={(v) => set("subagent_enabled", v)}
         />
+        <Switch
+          label="Allow clarifying questions"
+          hint="Lets this agent pause and ask the user a chip-style question when info is missing. The agent decides when to ask."
+          on={form.ask_user_enabled}
+          onChange={(v) => set("ask_user_enabled", v)}
+        />
       </div>
 
       {!hideActions ? (
@@ -190,6 +198,7 @@ function toForm(a: Agent): Form {
     system_prompt: a.system_prompt,
     visibility: a.visibility,
     require_tool_approval: a.require_tool_approval,
+    ask_user_enabled: a.ask_user_enabled ?? true,
     subagent_enabled: a.subagent_enabled,
   };
 }

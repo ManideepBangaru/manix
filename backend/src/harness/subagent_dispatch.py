@@ -34,6 +34,7 @@ from langsmith import tracing_context
 
 from harness.logging_setup import get_logger
 from harness.subagent_factory import SubagentBuild
+from harness.tools.ask_user import ask_user_context
 
 try:  # writer is only available inside a LangGraph node context
     from langgraph.config import get_stream_writer as _get_stream_writer
@@ -207,7 +208,12 @@ async def invoke_subagent(
     seen_tool_call_ids: set[str] = set()
     final_state: dict[str, Any] = {}
 
-    with tracing_context(project_name=project, tags=tags, metadata=metadata):
+    with (
+        tracing_context(project_name=project, tags=tags, metadata=metadata),
+        # Bind contextvars the ask_user tool reads. Re-bound on resume because
+        # invoke_subagent re-enters from the top after Command(resume=...).
+        ask_user_context(call_id=call_id, agent_name=build.name, agent_id=build.id),
+    ):
         astream_iter: Any = build.graph.astream(
             {"messages": [HumanMessage(content=task)]},
             config=child_cfg,

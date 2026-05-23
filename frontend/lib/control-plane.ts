@@ -47,6 +47,7 @@ export interface Agent {
   system_prompt: string;
   visibility: "private" | "unlisted" | "public";
   require_tool_approval: boolean;
+  ask_user_enabled: boolean;
   subagent_enabled: boolean;
   version: number;
   created_at: string;
@@ -70,10 +71,26 @@ export interface TestAgentRequest {
   system_prompt: string;
   message: string;
 }
-export interface TestAgentResponse {
-  content: string;
-  elapsed_ms: number;
+export interface AskUserOption {
+  id: string;
+  label: string;
+  value: string;
 }
+export interface AskUserPayload {
+  type: "ask_user";
+  request_id: string;
+  agent: string;
+  agent_id: string;
+  question: string;
+  options: AskUserOption[];
+  allow_other: boolean;
+  multi_select: boolean;
+  rationale?: string;
+}
+export type TestAgentResponse =
+  | { kind: "content"; content: string; elapsed_ms: number }
+  | { kind: "ask_user"; payload: AskUserPayload; elapsed_ms: number }
+  | { kind: "interrupt"; payload: unknown; elapsed_ms: number };
 export const testAgent = (body: TestAgentRequest) =>
   call<TestAgentResponse>("/agents/test", {
     method: "POST",
