@@ -624,3 +624,37 @@ HITL, PostgresSaver-backed checkpointing, lock-config-per-thread snapshot, LangS
 **Classification.** Tweak — three independent additive features, no topology change, no migrations on existing tables, no breaking API change.
 
 **Deferred (still).** Strict lock-config history table (`agent_config_versions`), HITL via `HumanInTheLoopMiddleware`, semantic-search-then-delegate routing, `@agent-name` direct addressing, reasoning-stream surfacing. See `DEFERRED.md`.
+
+### 2026-05-23 — Supervisor v1.6: Ask-User HITL via builtin tool
+
+**Change.** Every subagent now gets a builtin `ask_user(question, options, allow_other, multi_select, rationale)` tool by default (`agent_configs.ask_user_enabled BOOLEAN NOT NULL DEFAULT TRUE` — migration `003_ask_user.sql`). The tool calls `langgraph.types.interrupt(...)` with `{type: "ask_user", request_id, agent, agent_id, question, options[], allow_other, multi_select, rationale}`; the frontend renders this as chip-style UI; the resume payload (`{selected[], other?}` or `{selected: ["__skip__"]}`) is rendered to a natural-language ToolMessage before the LLM sees it.
+
+Three commitments enforce "ask sparingly":
+1. Tool description teaches restraint ("use only when missing info would meaningfully change your answer", "never bundle multiple questions").
+2. An instruction block (`INSTRUCTION_BLOCK` in `backend/src/harness/tools/ask_user.py`) is appended to the subagent's system prompt when the tool is enabled — teaches *when* and *when not* to ask.
+3. Hard cap of `ASK_USER_HARD_CAP = 3` distinct asks per dispatch. Distinctness is hashed from the args so LangGraph's checkpoint replay (which re-runs the function after `interrupt(...)` returns) doesn't double-count. Past the cap, the tool short-circuits with a directive to answer.
+
+**Why.** Subagents that needed user context were dumping it as a wall of free-text questions in the final answer (e.g. movie-recommender's "tell me 3 movies you've loved, also genres you avoid, also languages, also...") — high friction, bad signal. The chat surface already has HITL machinery for `tool_approval`; reusing it with a different payload variant gives structured elicitation with no new runtime primitive. The instruction block makes future agents inherit the strategy by default — users don't have to teach every new agent to ask intelligently.
+
+**Impact.**
+
+- `backend/migrations/003_ask_user.sql` — additive column on `agent_configs`.
+- `backend/src/harness/tools/ask_user.py` — new module: tool factory, validation, normalisation, decision rendering, replay-safe counter, contextvars binding (per-dispatch identifiers), live custom events.
+- `backend/src/harness/subagent_factory.py` — injects the tool when `ask_user_enabled`; appends `INSTRUCTION_BLOCK` to system prompt; `_load_agent_full` SELECT includes the new column.
+- `backend/src/harness/subagent_dispatch.py` — wraps the astream loop in `ask_user_context(call_id, agent_name, agent_id)` so the tool reads consistent dispatch identifiers across the interrupt/resume boundary.
+- `backend/src/harness/control_plane/agents.py` — pass-through in `create_agent` INSERT + `test_agent` catches `GraphInterrupt` and returns `{kind: "ask_user", payload, elapsed_ms}` so the Test panel can preview the chips. Response shape changed from `{content, elapsed_ms}` to a discriminated union `{kind: "content" | "ask_user" | "interrupt", …}`.
+- `backend/src/harness/models.py` — `AgentConfig` / `AgentConfigCreate` / `AgentConfigUpdate` gain `ask_user_enabled`; new `ActivityEventAskedUser` TypedDict.
+- `backend/tests/test_ask_user.py` — 17 tests covering validation, normalisation, decision rendering, replay-safe hard cap, contextvars cleanup.
+- `frontend/components/chat/AskUserCard.tsx` — new: chips (single + multi-select), "Other"-inline-expands-to-input, "Skip" ghost button, read-only `preview` mode for the Test panel.
+- `frontend/components/chat/Chat.tsx` — discriminated dispatch on `payload.type`: `tool_approval` → `HitlApprovalCard`, `ask_user` → `AskUserCard`. `interruptPending` gates composer + bubble edit + empty/initial states for either variant.
+- `frontend/components/agent-form/AgentForm.tsx` — new "Allow clarifying questions" toggle (default on).
+- `frontend/components/agent-form/TestPanel.tsx` — renders `AskUserCard preview` for `kind:"ask_user"` responses.
+- `frontend/lib/control-plane.ts` — `Agent.ask_user_enabled` field; `TestAgentResponse` becomes a discriminated union; new `AskUserPayload` / `AskUserOption` types.
+- `docs/adr/0007-ask-user-hitl-via-builtin-tool.md` — full ADR.
+- `CONTEXT.md` — "Ask-User card" terminology + design rule.
+
+Locked invariants preserved: shared `PostgresSaver`, supervisor `messages` channel narrating only Human/AI(final), lock-config-per-thread snapshot, ADR-0001 panel-narrates-how-not-what, ADR-0005 per-turn supervisor state. HITL for `tool_approval` is untouched.
+
+**Classification.** Tweak — one additive column, one additive builtin tool, one additive frontend card, one toggle. No topology change, no migrations on existing tables, no breaking API change except the Test panel response shape (consumed only by `TestPanel.tsx` and `test_routes.py`, both updated).
+
+**Deferred (still relevant).** Test-panel cannot exercise multi-turn ask flows (it's one-shot — preview only). Question-history rendering inside `SubagentCard` (the ask shows up as a tool chip via the existing transcript projection, but a richer "Q: ... A: ..." block on cold load is not implemented). LangSmith-driven cadence eval (track how often the hard cap fires) is not yet a dashboard. See `DEFERRED.md`.

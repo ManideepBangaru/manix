@@ -122,6 +122,7 @@ def test_test_agent_returns_final_message(
     )
     assert r.status_code == 200, r.text
     body = r.json()
+    assert body["kind"] == "content"
     assert body["content"] == "ok-from-fake"
     assert isinstance(body["elapsed_ms"], int)
     assert body["elapsed_ms"] >= 0

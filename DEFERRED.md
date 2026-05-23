@@ -18,6 +18,7 @@ We are past v1.0. Treat the items below as deferred *from this baseline*, not fr
 - **v1.1 (shipped)** — Router-Plan-Dispatch supervisor: structured `PlanLLM { stages: list[list[TaskSpec]] }`, parallel fan-out via `Send` edges, direct `invoke_subagent` dispatch with isolated `checkpoint_ns=sub:<name>:<call_id>`. Entries below that reference "v1.1 supports sequential multi-stage delegation" mean *this is already shipped*.
 - **v1.2 (shipped)** — Activity Timeline: `activity_log` channel + persisted subagent transcripts (capped 120 msgs / 4 KB each) + frontend `ActivityTimeline.tsx` / `SubagentCard.tsx`. Entries below referencing "v1.2 ships persisted subagent transcripts" mean *this is already shipped*.
 - **v1.5 (shipped)** — Sharper Orchestration: (a) `POST /agents/test` + inline Test panel, (b) user-configurable sub-sub-agents (`agent_sub_subagents` table + per-agent UI tab), (c) typed inter-stage data channel (`stage_outputs` reducer + `depends_on_stages` on `TaskSpecLLM` + server-side splicing in `fan_out`).
+- **v1.6 (shipped)** — Ask-User HITL: builtin `ask_user(question, options[], allow_other, multi_select, rationale)` tool injected into every subagent (`agent_configs.ask_user_enabled DEFAULT TRUE`), `interrupt(...)`-based chip-card UI in chat (`AskUserCard.tsx`), Skip + Other support, hard cap of 3 distinct asks per dispatch, Test-panel preview via `GraphInterrupt` capture. See [ADR-0007](docs/adr/0007-ask-user-hitl-via-builtin-tool.md).
 - **Lock-config-per-thread (partially shipped)** — version snapshot + drift warning is live; full historical replay is still in this file (see v1.5 section below).
 
 Anything below that does *not* contradict the above is still deferred.
@@ -95,6 +96,40 @@ Supervisor prompt is updated to "always call `find_agent` first if you're unsure
 4. Cache key becomes `(agent_id, version)` — already is. Just plumb the snapshot version through `make_transfer_tool` (the helper exists, it's just ignored on the load side).
 
 **Schema hooks (already present).** `agent_configs.version` column is bumped on every PATCH; `subagent_as_tool._ensure_version_snapshot` already writes the snapshot to thread metadata; `make_transfer_tool` already passes a `snapshot_version` variable through.
+
+---
+
+## v1.7 — Ask-User follow-ups
+
+### Question history in `SubagentCard`
+
+**Why deferred.** v1.6 ships the Ask-User card live and surfaces `ask_user` invocations as tool chips in the Activity Panel (via the existing `extractToolsFromTranscript` projection). That's enough for "you can see this ran"; it's not enough for "what did the agent ask, what did the user pick" rendered as a Q&A block on cold load.
+
+**Trigger.** Dogfooding shows users wanting to scroll up and read the chip Q&A history of past turns without expanding the raw transcript JSON. Or: time-travel forking gets confusing because the user can't tell which checkpoint sits before vs. after an ask.
+
+**Plan.** Extract `ask_user` tool calls + their `ToolMessage` results from `subagent_finished.transcript` in `extractToolsFromTranscript` (or a sibling helper), expose them on `SubagentRow.asks: AskRecord[]`, render an inline Q&A pair under the row in `SubagentCard.tsx`. Backend already persists everything needed (the tool call args carry the question + options; the tool result carries the rendered selection string).
+
+**Schema hooks.** None — purely a frontend projection over data already in `activity_log[*].subagent_finished.transcript`.
+
+### LangSmith eval for ask cadence
+
+**Why deferred.** The hard cap (`ASK_USER_HARD_CAP = 3`) is the floor; the instruction block is the soft preference. We don't yet measure how often the cap fires, or how often agents ask when they shouldn't have. v1.6 ships without instrumentation beyond `log.warning("ask_user.hard_cap_reached", ...)`.
+
+**Trigger.** Any of: cap-reached warnings show up in logs more than occasionally; users complain that an agent asks instead of answering; we want to A/B the instruction block wording.
+
+**Plan.** Dataset of `(user_message, expected_action)` pairs labelled "should_ask" / "should_answer". Run agents over the dataset via the test harness; emit `ask_user` invocations as trace events; LangSmith trajectory eval scores whether the agent did the right thing.
+
+**Schema hooks.** None — leverages existing LangSmith per-agent project tagging.
+
+### Multi-turn Ask flow in Test panel
+
+**Why deferred.** v1.6's `POST /agents/test` is one-shot — it captures the first `GraphInterrupt` and returns the payload as a preview. There's no resume; users can't iterate a multi-question flow inside the test panel.
+
+**Trigger.** Users want to validate that their system prompt produces the *right* second question after a particular first answer.
+
+**Plan.** Promote `POST /agents/test` to a stateful endpoint (or add `POST /agents/test/resume`) that carries a `thread_id` across the interrupt boundary. Test panel UI gains an inline `AskUserCard` (not in `preview` mode) that resumes the run.
+
+**Schema hooks.** None — would reuse the LangGraph SDK's thread/run surface.
 
 ---
 

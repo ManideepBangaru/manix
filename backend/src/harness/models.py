@@ -55,6 +55,7 @@ class AgentConfig(BaseModel):
     system_prompt: str = ""
     visibility: Visibility = Visibility.private
     require_tool_approval: bool = False
+    ask_user_enabled: bool = True
     subagent_enabled: bool = True
     version: int = 1
     created_at: datetime
@@ -70,6 +71,7 @@ class AgentConfigCreate(BaseModel):
     system_prompt: str = ""
     visibility: Visibility = Visibility.private
     require_tool_approval: bool = False
+    ask_user_enabled: bool = True
     subagent_enabled: bool = True
 
 
@@ -82,6 +84,7 @@ class AgentConfigUpdate(BaseModel):
     system_prompt: str | None = None
     visibility: Visibility | None = None
     require_tool_approval: bool | None = None
+    ask_user_enabled: bool | None = None
     subagent_enabled: bool | None = None
 
 
@@ -296,6 +299,36 @@ class ActivityEventChitchatReplied(TypedDict):
     ts: str
     message_id: str
     mode: Literal["chitchat"]
+
+
+class ActivityEventAskedUser(TypedDict, total=False):
+    """A subagent paused to ask a chip-style clarifying question.
+
+    Emitted as a live custom event by the ``ask_user`` builtin tool (see
+    ``harness.tools.ask_user``). The ask itself is also captured in the
+    subagent's ``transcript`` (carried back inside ``subagent_finished``)
+    so cold loads + time-travel render the Q&A the same as a live turn.
+
+    Populated fields differ by lifecycle stage:
+      - On interrupt: kind/ts/call_id/agent_*/request_id/question/options/
+        allow_other/multi_select/rationale
+      - On resume (separate event): kind/ts/call_id/request_id/selected/
+        other_text
+    """
+
+    kind: Literal["subagent_asked_user", "subagent_user_responded"]
+    ts: str
+    call_id: str
+    agent_name: str
+    agent_id: str
+    request_id: str
+    question: str
+    options: list[dict[str, Any]]
+    allow_other: bool
+    multi_select: bool
+    rationale: str
+    selected: list[str]
+    other_text: str | None
 
 
 class SupervisorConfigurable(TypedDict, total=False):

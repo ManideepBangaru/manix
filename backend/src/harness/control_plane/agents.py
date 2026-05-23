@@ -73,10 +73,12 @@ async def create_agent(request: Request) -> Response:
                     """
                     INSERT INTO agent_configs
                       (owner_id, name, description, provider, model, model_params,
-                       system_prompt, visibility, require_tool_approval, subagent_enabled)
+                       system_prompt, visibility, require_tool_approval,
+                       ask_user_enabled, subagent_enabled)
                     VALUES (:owner_id, :name, :description, :provider, :model,
                             CAST(:model_params AS jsonb), :system_prompt, :visibility,
-                            :require_tool_approval, :subagent_enabled)
+                            :require_tool_approval, :ask_user_enabled,
+                            :subagent_enabled)
                     RETURNING *
                     """
                 ),
@@ -90,6 +92,7 @@ async def create_agent(request: Request) -> Response:
                     "system_prompt": body.system_prompt,
                     "visibility": body.visibility.value,
                     "require_tool_approval": body.require_tool_approval,
+                    "ask_user_enabled": body.ask_user_enabled,
                     "subagent_enabled": body.subagent_enabled,
                 },
             )
@@ -539,6 +542,10 @@ async def test_agent(request: Request) -> Response:
         "model_params": body.model_params,
         "system_prompt": body.system_prompt,
         "require_tool_approval": False,
+        # Mirror the saved agent's ask_user_enabled when an agent_id is given;
+        # otherwise default-on so the test panel surfaces the chip UI for
+        # unsaved configs too.
+        "ask_user_enabled": True,
         "version": 0,
         "skills": [],
         "mcps": [],
@@ -555,6 +562,7 @@ async def test_agent(request: Request) -> Response:
         cfg["mcps"] = saved["mcps"]
         cfg["builtins"] = saved["builtins"]
         cfg["sub_subagents"] = saved.get("sub_subagents", [])
+        cfg["ask_user_enabled"] = bool(saved.get("ask_user_enabled", True))
 
     started = time.monotonic()
     try:
@@ -572,10 +580,50 @@ async def test_agent(request: Request) -> Response:
     except ValueError as e:
         # init_chat_model raises ValueError on unknown provider/model combos.
         return err(f"invalid provider/model: {e}", 400)
+    except BaseException as exc:
+        # GraphInterrupt fires when the model called ask_user (or another
+        # interrupt-shaped tool). The test panel is one-shot and doesn't
+        # carry the resume machinery, so we surface the payload directly so
+        # the user can preview what the chip card would look like in chat.
+        payload = _maybe_interrupt_payload(exc)
+        if payload is None:
+            raise
+        elapsed_ms = int((time.monotonic() - started) * 1000)
+        if isinstance(payload, dict) and payload.get("type") == "ask_user":
+            return ok(
+                {"kind": "ask_user", "payload": payload, "elapsed_ms": elapsed_ms}
+            )
+        return ok(
+            {"kind": "interrupt", "payload": payload, "elapsed_ms": elapsed_ms}
+        )
     elapsed_ms = int((time.monotonic() - started) * 1000)
 
     content = _extract_final_content(result)
-    return ok({"content": content, "elapsed_ms": elapsed_ms})
+    return ok({"kind": "content", "content": content, "elapsed_ms": elapsed_ms})
+
+
+def _maybe_interrupt_payload(exc: BaseException) -> Any:
+    """Extract the interrupt value from a langgraph ``GraphInterrupt``.
+
+    The exception type lives at ``langgraph.errors.GraphInterrupt`` (or under
+    ``langgraph.types`` in some versions). To avoid an import-time coupling
+    that breaks if the symbol moves, we duck-type via class name and pluck
+    the value out of ``e.args[0]`` defensively.
+    """
+    if type(exc).__name__ != "GraphInterrupt":
+        return None
+    args = getattr(exc, "args", None) or ()
+    if not args:
+        return None
+    head = args[0]
+    # Newer LangGraph: a tuple/list of Interrupt objects (each with `.value`).
+    if isinstance(head, (list, tuple)):
+        if not head:
+            return None
+        first = head[0]
+        return getattr(first, "value", first)
+    # Older shape: the raw value.
+    return getattr(head, "value", head)
 
 
 def _extract_final_content(result: Any) -> str:
