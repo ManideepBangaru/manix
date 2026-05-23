@@ -19,7 +19,7 @@ The pulse/shimmer/caret animations that signal "the agent is still alive" during
 _Avoid_: "loading state", "spinner", "thinking animation".
 
 **Ask-User card**:
-The inline chip-card a subagent uses to ask the user a single clarifying question instead of dumping a wall of free-text questions in its final answer. Renders 2–6 chips, an optional "Other" chip that inline-expands to a text input, and a "Skip" ghost button. Backed by `interrupt({type: "ask_user", …})` and `Command(resume=…)` — the same primitive as `HitlApprovalCard`, a different payload type. Implemented in `frontend/components/chat/AskUserCard.tsx`; backend tool at `backend/src/harness/tools/ask_user.py`.
+The inline chip-card a subagent uses to ask the user 1–3 chip-shaped clarifying questions in one card, instead of dumping a wall of free-text questions in its final answer. Each question renders 2–6 chips, an optional "Other" chip that inline-expands to a text input, and a "Skip" ghost button; a global "Submit" commits the whole batch. Backed by `interrupt({type: "ask_user", …})` and `Command(resume=…)` — the same primitive as `HitlApprovalCard`, a different payload type. Implemented in `frontend/components/chat/AskUserCard.tsx`; backend tool at `backend/src/harness/tools/ask_user.py`. See [ADR-0008](docs/adr/0008-ask-user-batched-asks.md) for the batching rules (1–3 questions, all chip-shaped, all independent, all feeding the same decision).
 _Avoid_: "questionnaire", "form card", "clarification modal".
 
 ## Design rules (Activity Panel)
@@ -30,9 +30,9 @@ _Avoid_: "questionnaire", "form card", "clarification modal".
 
 ## Design rules (Ask-User card)
 
-- **One question per ask.** Subagents must not bundle. If two facts matter, ask the higher-leverage one first and wait for the answer. Enforced softly by the tool description + `INSTRUCTION_BLOCK`; floored by `ASK_USER_HARD_CAP = 3` distinct asks per dispatch (defined in `backend/src/harness/tools/ask_user.py`).
+- **1–3 questions per batch, one batch per dispatch.** A batch is permitted only when every question is chip-shaped (no open-ended titles/names), all questions are independent (none depends on another's answer), and all feed the same downstream decision. Don't pad — three is the ceiling, not the goal. Enforced softly by the tool description + `INSTRUCTION_BLOCK`; floored by `ASK_USER_BATCH_CAP = 1` batch per dispatch with schema-enforced 1 ≤ len(questions) ≤ 3. Defined in `backend/src/harness/tools/ask_user.py`. See [ADR-0008](docs/adr/0008-ask-user-batched-asks.md).
 - **Prefer not asking.** If the agent can produce a reasonable answer and confirm in the response, it should. The card is for the cases where a missing fact would meaningfully change the answer — not as a safety blanket.
-- **Final answer must not contain a questionnaire.** If elicitation is needed, the subagent calls `ask_user`. Re-introducing the wall-of-questions pattern requires an ADR superseding [ADR-0007](docs/adr/0007-ask-user-hitl-via-builtin-tool.md).
+- **Final answer must not contain a questionnaire.** If elicitation is needed, the subagent calls `ask_user`. Re-introducing the wall-of-questions pattern — or expanding batches past 3 questions, or bundling open-ended questions — requires a new ADR superseding [ADR-0007](docs/adr/0007-ask-user-hitl-via-builtin-tool.md) and [ADR-0008](docs/adr/0008-ask-user-batched-asks.md).
 - **"Other" is the escape hatch, not the default.** Options should cover ~80% of likely answers; "Other" exists for the long tail.
 
 ## Example dialogue
