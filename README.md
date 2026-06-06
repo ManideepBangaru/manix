@@ -6,6 +6,22 @@ system prompt, skills, MCP servers, and tools — all from a NextJS frontend.
 A single supervisor agent fronts every conversation and routes to one or more
 of your subagents based on the query.
 
+## Install
+
+```bash
+git clone <this repo> manix && cd manix
+make setup          # checks Docker, writes .env, prompts for keys, launches
+```
+
+`make setup` walks you from a clean clone to a running stack at
+**http://localhost:3000** — it checks Docker, scaffolds `.env`, prompts for the
+required keys, and brings the containers up. On first boot a ready-to-use
+`assistant` agent is seeded automatically, so you can start chatting right away.
+
+Prerequisites, the manual path, and the no-Docker dev setup are in
+[Quick start](#quick-start-docker--recommended) below. Run `make doctor` any
+time to preflight your environment (Docker, keys, ports, Ollama).
+
 **Status:** **harness v1.7 shipped** — router-plan-dispatch supervisor with
 parallel/sequential stage fan-out, persisted activity timeline, typed
 inter-stage data channel, user-configurable sub-sub-agents, an inline Test
