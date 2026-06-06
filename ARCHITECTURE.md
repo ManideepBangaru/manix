@@ -761,3 +761,29 @@ Locked invariants preserved: shared `PostgresSaver`, supervisor `messages` chann
 **Impact.** `backend/src/harness/router_prompt.py` (routing rules) + `supervisor.py` router node.
 
 **Classification.** Tweak — routing-rule change; no schema or topology change.
+
+### 2026-06-07 — Smooth first-install experience
+
+**Change.** Four additive pieces that close the gap between `git clone` and a working chat:
+
+1. **First-boot agent autoseed.** On backend boot, if the owner has zero agents *and* a cloud provider key (anthropic/openai/google) is set, one general-purpose `assistant` agent is seeded so `/chat` works on the first message. Gated by `HARNESS_AUTOSEED_AGENT_IF_EMPTY` (default `true`); idempotent; wrapped so a seeding failure can never take down the backend (migrations + checkpointer remain the only critical-path boot steps).
+2. **Frontend onboarding gate.** The empty-chat hero now resolves agents + providers and shows one of three states: *no cloud provider* → "add a key in `.env`"; *provider but no agents* → "create your first agent" CTA; *has agents* → the original aspirational suggestions. Holds render until data resolves so the hero never flashes before swapping.
+3. **`ops/setup.sh` (`make setup`).** Interactive bootstrap: checks Docker, scaffolds `.env` from the template, prompts for keys (LangSmith required; provider recommended), generates a random `MEMORY_SERVER_BEARER_TOKEN`, offers to launch. Idempotent — keeps already-set values.
+4. **`ops/doctor.sh` (`make doctor`).** Preflight: Docker daemon, `docker compose`, `.env` + required keys, host-port availability (3000/2024/5432/8765, distinguishing our own running containers from foreign processes), Ollama reachability. Exit non-zero on hard failures.
+
+**Why.** A fresh install landed on `/chat` with an empty registry and an aspirational hero advertising capabilities that didn't exist — the supervisor had nothing to route to, and nothing told the user they had to create an agent first. The mandatory `LANGSMITH_API_KEY` and unguided `.env` editing surfaced only as late boot failures.
+
+**Key decision — "usable provider" excludes Ollama, defined once across slices 1 + 2.** `/providers` reports Ollama as always-configured, but boot can't verify a local model is pulled. So autoseed never seeds an Ollama agent (would recreate the broken-default cliff), and the gate's "add a key" card uses the same exclusion. An Ollama-only install is steered to create the agent manually and pick Ollama in the form. Verified live: the seed description ("owns any substantive request no other specialist handles…") makes the router *delegate* "explain DNS" / "write a function" to `assistant` while keeping "hi" / "thanks" as chitchat — confirming the seed actually buys a working first turn, not just a row in the table.
+
+**Impact.**
+
+- `backend/src/harness/seed.py` — new: `autoseed_default_agent(owner_id)` + `_pick_configured_provider()`. Defensively upserts the `users` row so the `agent_configs.owner_id` FK holds for non-`me` owners.
+- `backend/src/harness/config.py` — `Settings.autoseed_agent_if_empty` from `HARNESS_AUTOSEED_AGENT_IF_EMPTY`.
+- `backend/src/harness/control_plane/app.py` — lifespan calls autoseed after `get_checkpointer()`, wrapped in try/except (never fatal).
+- `backend/tests/test_seed.py` — provider-pick (incl. Ollama-exclusion) + insert/skip-when-exists/skip-without-provider.
+- `frontend/components/chat/ChatEmptyState.tsx` — new: three-way empty-state decision. `Chat.tsx` swaps inline `EmptyHero` for it. `globals.css` — onboarding-card styles.
+- `ops/setup.sh`, `ops/doctor.sh`, `Makefile` — new. `.env.example` — documents the autoseed flag. `README.md` — `make setup`/`make doctor` quick-start + autoseed first-run flow.
+
+**Classification.** Tweak — one new boot-time convenience behavior + one env var, additive scripts/docs, one frontend component swap. No schema change, no topology change, no API change. LangSmith remains a hard runtime dependency (deliberately deferred — see `DEFERRED.md`).
+
+**Deferred (still relevant).** Making LangSmith optional for a true offline-local boot. Autoseed picks a fixed mini-class model per provider — no UI to choose the seed model.

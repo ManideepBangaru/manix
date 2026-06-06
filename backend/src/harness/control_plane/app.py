@@ -43,6 +43,7 @@ from starlette.responses import Response
 from starlette.routing import Route
 
 from harness.checkpoint import get_checkpointer
+from harness.config import get_settings
 from harness.control_plane import agents, settings, skills, threads
 from harness.control_plane._helpers import ok
 from harness.logging_setup import configure_logging, get_logger
@@ -57,6 +58,21 @@ async def lifespan(_app: Starlette) -> AsyncIterator[None]:
     log.info("harness.boot")
     await run_migrations()  # bootstraps the DB if missing, then applies migrations
     await get_checkpointer()  # eager setup so the first request doesn't pay for it
+
+    # First-boot convenience: seed one default agent so /chat works out of the
+    # box. Wrapped so a seeding failure can NEVER take down the backend —
+    # migrations + checkpointer above are critical path; this is not.
+    settings = get_settings()
+    if settings.autoseed_agent_if_empty:
+        try:
+            from harness.seed import autoseed_default_agent
+
+            inserted = await autoseed_default_agent(settings.owner_id)
+            if inserted:
+                log.info("harness.autoseed_agent", inserted=inserted)
+        except Exception:  # noqa: BLE001 — convenience step, never fatal
+            log.warning("harness.autoseed_agent_failed", exc_info=True)
+
     log.info("harness.ready")
     yield
     log.info("harness.shutdown")

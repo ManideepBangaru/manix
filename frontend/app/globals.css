@@ -691,6 +691,40 @@ kbd {
 }
 .rf-empty-foot .dotsep { width: 2px; height: 2px; border-radius: 999px; background: var(--fg-faint); }
 
+/* first-run onboarding cards (see ChatEmptyState.tsx) */
+.rf-onboard-card {
+  max-width: 560px; width: 100%; margin: 0 auto;
+  padding: 18px 20px;
+  background: var(--bg-elev);
+  border: 1px solid var(--line-soft);
+  border-radius: 12px;
+  font-size: 13.5px; color: var(--fg-muted); line-height: 1.55;
+}
+.rf-onboard-steps { margin: 0; padding-left: 20px; display: flex; flex-direction: column; gap: 10px; }
+.rf-onboard-steps li { color: var(--fg); }
+.rf-onboard-card code {
+  font-family: var(--font-mono, ui-monospace, monospace);
+  font-size: 12px;
+  padding: 1px 5px; border-radius: 5px;
+  background: color-mix(in oklab, var(--accent) 8%, var(--bg));
+  border: 1px solid var(--line-soft);
+  color: var(--fg);
+}
+.rf-onboard-note { margin: 14px 0 0; padding-top: 12px; border-top: 1px solid var(--line-soft); font-size: 12.5px; color: var(--fg-subtle); }
+.rf-onboard-note a, .rf-onboard-card a { color: var(--accent); text-decoration: none; }
+.rf-onboard-note a:hover, .rf-onboard-card a:hover { text-decoration: underline; }
+.rf-onboard-card--cta { display: flex; flex-direction: column; gap: 16px; align-items: flex-start; }
+.rf-onboard-card--cta p { margin: 0; }
+.rf-onboard-btn {
+  display: inline-flex; align-items: center; gap: 7px;
+  padding: 9px 15px;
+  background: var(--accent); color: var(--accent-fg, #fff);
+  border-radius: 9px; font-size: 13.5px; font-weight: 600;
+  text-decoration: none !important;
+  transition: filter .15s, transform .15s;
+}
+.rf-onboard-btn:hover { filter: brightness(1.06); transform: translateY(-1px); }
+
 /* activity panel */
 .rf-activity {
   margin: 8px 0 14px;
