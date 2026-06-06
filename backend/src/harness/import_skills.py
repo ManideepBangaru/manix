@@ -28,21 +28,29 @@ from harness.logging_setup import configure_logging, get_logger
 log = get_logger(__name__)
 
 
-def _parse_frontmatter(raw: str) -> str:
-    """Return the markdown body (sans YAML frontmatter) from a SKILL.md file."""
+def _parse_frontmatter(raw: str) -> tuple[str, str, str, str]:
+    """Return (name, description, version, body) from a SKILL.md file."""
     if not raw.startswith("---"):
-        return raw.lstrip("\n")
+        return ("", "", "1.0.0", raw.lstrip("\n"))
     parts = raw.split("---", 2)
     if len(parts) < 3:
-        return raw.lstrip("\n")
-    # Validate the frontmatter parses (ignored — DB already has name/desc/version).
-    yaml.safe_load(parts[1])
-    return parts[2].lstrip("\n")
+        return ("", "", "1.0.0", raw.lstrip("\n"))
+    fm = yaml.safe_load(parts[1]) or {}
+    if not isinstance(fm, dict):
+        fm = {}
+    return (
+        str(fm.get("name", "")),
+        str(fm.get("description", "")),
+        str(fm.get("version", "1.0.0")),
+        parts[2].lstrip("\n"),
+    )
 
 
-def _read_skill_folder(folder: Path) -> tuple[str, dict[str, str]]:
+def _read_skill_folder(folder: Path) -> tuple[str, str, str, str, dict[str, str]]:
     skill_md = folder / "SKILL.md"
-    body = _parse_frontmatter(skill_md.read_text(encoding="utf-8"))
+    name, description, version, body = _parse_frontmatter(
+        skill_md.read_text(encoding="utf-8")
+    )
     assets: dict[str, str] = {}
     for path in folder.rglob("*"):
         if not path.is_file() or path.name == "SKILL.md":
@@ -51,7 +59,7 @@ def _read_skill_folder(folder: Path) -> tuple[str, dict[str, str]]:
             assets[str(path.relative_to(folder))] = path.read_text(encoding="utf-8")
         except UnicodeDecodeError:
             continue  # binary asset — VFS is text-only
-    return body, assets
+    return name, description, version, body, assets
 
 
 async def run() -> None:
@@ -69,26 +77,36 @@ async def run() -> None:
                 skill_id = skill_dir.name
                 if not (skill_dir / "SKILL.md").exists():
                     continue
-                body, assets = _read_skill_folder(skill_dir)
-                result = await conn.execute(
+                name, description, version, body, assets = _read_skill_folder(skill_dir)
+                # UPSERT by id: fills the body of an existing row, or recreates
+                # the row from disk if it's missing (e.g. the DB was reset but
+                # the SKILL.md files persisted). Preserves the original skill id
+                # so any agent_skills references stay intact. Name/description
+                # are NOT overwritten on conflict — avoids a (owner_id, name)
+                # unique violation if the row was renamed since.
+                await conn.execute(
                     text(
-                        "UPDATE skills SET body = :body, assets = CAST(:assets AS JSONB) "
-                        "WHERE id = :id AND owner_id = :u"
+                        "INSERT INTO skills (id, owner_id, name, description, version, body, assets) "
+                        "VALUES (CAST(:id AS UUID), :u, :n, :d, :v, :body, CAST(:assets AS JSONB)) "
+                        "ON CONFLICT (id) DO UPDATE SET "
+                        "  version = EXCLUDED.version, "
+                        "  body = EXCLUDED.body, "
+                        "  assets = EXCLUDED.assets"
                     ),
                     {
                         "id": skill_id,
                         "u": owner_id,
+                        "n": name or skill_id,
+                        "d": description,
+                        "v": version,
                         "body": body,
                         "assets": json.dumps(assets),
                     },
                 )
-                if result.rowcount:
-                    imported += 1
-                    log.info("import_skills.row", owner=owner_id, skill_id=skill_id)
-                else:
-                    log.warning(
-                        "import_skills.no_match", owner=owner_id, skill_id=skill_id
-                    )
+                imported += 1
+                log.info(
+                    "import_skills.row", owner=owner_id, skill_id=skill_id, name=name
+                )
     log.info("import_skills.done", imported=imported)
 
 
