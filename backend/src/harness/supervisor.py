@@ -323,7 +323,9 @@ async def build_supervisor(user_id: str | None = None) -> Any:
     async def router_node(state: _SupervisorState) -> dict[str, Any]:
         history = state.get("messages") or []
         # Pass the trailing window only — router does not need full history.
-        trailing = [m for m in history if not isinstance(m, SystemMessage)][-6:]
+        # Wide enough (10) that a refinement turn ("re-ask my preferences")
+        # can still see the specialist exchange it refers to (Rule 5).
+        trailing = [m for m in history if not isinstance(m, SystemMessage)][-10:]
         plan_llm: PlanLLM = await router_model.ainvoke(
             [SystemMessage(content=router_system), *trailing]
         )
