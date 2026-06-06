@@ -2,8 +2,8 @@
 
 A self-hosted multi-agent platform built on LangGraph + deepagents. Single user (solo mode) for v1, designed so that flipping it to a multi-tenant subscription model later is additive, not a rebuild.
 
-**Status:** Design locked at **v1.0**. Implementation pending.
-**Source of truth:** Read `ARCHITECTURE.md` for the full design with rationale and diagrams. Read `DEFERRED.md` before touching anything that smells like it might be in scope — many things are intentionally postponed.
+**Status:** Implemented and shipped — **harness v1.7** (router-plan-dispatch supervisor, parallel/sequential fan-out, persisted activity timeline, user-configurable sub-sub-agents, inline Test panel, batched Ask-User HITL) plus a **standalone memory MCP server** (`apps/memory-server/`, Steps 1/2/6: semantic facts + episodic document interactions + per-turn extractor). Still solo mode.
+**Source of truth:** Read `ARCHITECTURE.md` for the full design + the **Design changelog** at the bottom (the v1.1→v1.7 diff log). Read `DEFERRED.md`'s **Current shipped baseline** + postponed-scope list before touching anything that smells like it might be in scope. The "v1.0 locked decisions" section below is the *original lock* — several decisions evolved post-v1.0 (supervisor topology, memory), so check the changelog before assuming a v1.0 bullet still holds verbatim.
 
 ---
 
@@ -34,11 +34,19 @@ A self-hosted multi-agent platform built on LangGraph + deepagents. Single user 
 - `agent-chat-ui` (forked) as the chat surface
 - `@langchain/langgraph-sdk/react` (`useStream`, `useThreads`)
 
+**Memory server (`apps/memory-server/`, Python 3.12+ via `uv`):**
+- Standalone MCP server (`FastMCP` + Starlette, streamable HTTP at `/mcp` on `:8765`) — NOT a LangChain graph, NOT embedded in the harness. See `ADR-0001` (memory-as-standalone-mcp-server).
+- Owns long-term memory tiers: `semantic_facts` (Tier 2) + `document_interactions` (Tier 3, pgvector embeddings)
+- OpenAI `text-embedding-3-small` (1536-dim) for episodic similarity; OpenAI structured-output extractor (`gpt-4o-mini` default) for fact extraction
+- Bearer-token auth; owner derived from the token (solo: `MEMORY_SERVER_OWNER_ID=me`)
+- The harness consumes it as a plain MCP client (`harness/memory_client.py`): `recall_user_facts` pre-model in chitchat, `extract_now` fire-and-forget post-turn
+
 **Data:**
-- PostgreSQL 16 — single instance holds checkpoints + control-plane tables
+- One `pgvector/pgvector:pg16` Postgres container hosts **two logical databases**: `harness` (PostgresSaver checkpoints + control-plane tables) and `memory` (the memory server's `semantic_facts` + `document_interactions`)
+- `redis:7` container — required by the LangGraph production runtime image
 
 **Deploy:**
-- Docker Compose, local-only for v1
+- Docker Compose, local-only for v1 — services: `postgres`, `redis`, `backend` (host `:2024` → container `:8000`), `memory-server` (`:8765`), `frontend` (`:3000`)
 - Ollama reachable from backend via `host.docker.internal:11434`
 - Containers are cloud-ready (no local-only assumptions baked in)
 
@@ -47,8 +55,8 @@ A self-hosted multi-agent platform built on LangGraph + deepagents. Single user 
 ## v1.0 locked decisions (rationale in `ARCHITECTURE.md`)
 
 ### Topology
-- **Supervisor** (plain `langchain.agents.create_agent`) sits above **N user-created subagents** (each a `create_deep_agent`)
-- Subagents are wrapped as `transfer_to_<name>(task: str)` tools on the supervisor
+- **Supervisor** sits above **N user-created subagents** (each a `create_deep_agent`)
+- ⚠️ **Superseded v1.1:** the supervisor is no longer a plain `create_agent` ReAct loop with `transfer_to_<name>` tools. It is an explicit `langgraph.StateGraph` (`router → chitchat | stage_runner → run_subagent ⇉ collect_stage → emit_final`); subagents are dispatched directly via `harness.subagent_dispatch.invoke_subagent` under an isolated `checkpoint_ns = sub:<agent>:<call_id>`. See ARCHITECTURE.md Design changelog (2026-05-12, Supervisor v1.1).
 - Supervisor and all subagents share the same `PostgresSaver` so HITL interrupts unwind cleanly across the boundary
 
 ### Supervisor
@@ -59,11 +67,11 @@ A self-hosted multi-agent platform built on LangGraph + deepagents. Single user 
 ### Subagents
 - Each user-created agent is a `create_deep_agent(...)` instance — gets planning (`write_todos`), virtual filesystem (`ls`/`read_file`/`write_file`/`edit_file`), and sub-sub-agent delegation built in
 - Each subagent has its own configured: provider + model, system prompt, attached skills, attached MCP servers, attached builtin tools
-- **Sub-sub-agents** are FIXED defaults for v1: `research-agent`, `summarizer`. Baked into the deepagent factory. User-configurable in v1.5 (see `DEFERRED.md`).
+- **Sub-sub-agents:** `research-agent` + `summarizer` ship as baked-in defaults, and (since v1.5) users can add/override per-agent helpers via the `agent_sub_subagents` table + the agent-form "sub-agents" tab. User entries override defaults on name collision.
 
 ### Parallel / sequential subagent invocation
-- Native — `create_agent` + LangGraph `ToolNode` execute parallel tool calls in parallel, sequential tool calls across react loop turns
-- The supervisor model just needs to be smart enough to decide; that's why we picked Haiku 4.5 over a nano-class model
+- ⚠️ **Superseded v1.1:** no longer via `ToolNode` parallel tool calls. The router emits a structured `PlanLLM { stages: list[list[TaskSpec]] }` — outer list = sequential stages, inner list = parallel fan-out via LangGraph `Send` edges. v1.5 added a typed inter-stage data channel (`depends_on_stages` + server-side `_splice_dependencies`).
+- The supervisor model still just needs to be smart enough to decide the plan; that's why we picked Haiku 4.5 over a nano-class model
 
 ### Skills
 - **Anthropic-style markdown packs:** a folder containing `SKILL.md` (YAML frontmatter with `name` + `description` + `version`, then markdown body) plus optional asset files (`references/`, `scripts/`, etc.)
@@ -99,8 +107,8 @@ A self-hosted multi-agent platform built on LangGraph + deepagents. Single user 
 - This protects time travel (the past actually stayed the past) and avoids surprising mid-conversation behavior changes
 
 ### Subagent registry build
-- v1: **naive list-all** — load every owned/subscribed agent as a `transfer_to_*` tool on the supervisor
-- Will swap to `find_agent` + `transfer_to_agent` semantic-search pattern in v1.5 when subagent count or system-prompt size justifies it (see `DEFERRED.md`)
+- **Naive list-all** — every owned/subscribed agent is listed in the router prompt's specialist registry (no `transfer_to_*` tools post-v1.1; the router picks agents by name and dispatch is direct)
+- Will swap to `find_agent` + `transfer_to_agent` semantic-search pattern when subagent count or system-prompt size justifies it (still deferred — see `DEFERRED.md`)
 
 ### Observability
 - **LangSmith from day one.** Every supervisor run + subagent invocation traces. Per-agent project naming so traces are filterable.
@@ -109,57 +117,79 @@ A self-hosted multi-agent platform built on LangGraph + deepagents. Single user 
 
 ---
 
-## Project structure (target — to be generated)
+## Project structure (current)
 
 ```
 .
-├─ backend/                       # Python via uv
+├─ backend/                       # Python via uv — the harness (LangGraph Server)
 │  ├─ pyproject.toml
-│  ├─ langgraph.json              # registers supervisor graph + custom HTTP routes
+│  ├─ langgraph.json              # registers supervisor graph + control-plane http app
 │  ├─ src/harness/
-│  │  ├─ supervisor.py            # build_supervisor(user_id) — dynamic registry
-│  │  ├─ subagent_factory.py      # build_subagent(config) — create_deep_agent
-│  │  ├─ subagent_as_tool.py      # wraps compiled subagent as supervisor tool
+│  │  ├─ supervisor.py            # router-plan-dispatch StateGraph (make_supervisor_graph)
+│  │  ├─ router_prompt.py         # PlanLLM / TaskSpecLLM schemas + router/chitchat prompts
+│  │  ├─ subagent_factory.py      # build_subagent / build_transient — create_deep_agent + caching
+│  │  ├─ subagent_dispatch.py     # invoke_subagent under isolated checkpoint_ns (replaced subagent-as-tool)
+│  │  ├─ memory_client.py         # MCP client to memory-server: get_user_profile_block + trigger_extract
 │  │  ├─ skill_loader.py          # SKILL.md folder reader + load-mode dispatch
-│  │  ├─ models.py                # Pydantic schemas
+│  │  ├─ models.py                # Pydantic schemas + SupervisorState TypedDict (channels)
 │  │  ├─ db.py                    # SQLAlchemy + asyncpg
 │  │  ├─ checkpoint.py            # PostgresSaver setup
+│  │  ├─ bootstrap.py             # startup: migrations + checkpoint setup
+│  │  ├─ migrate.py               # tiny SQL migration runner
+│  │  ├─ config.py                # env-var settings (owner, db url, memory server, langsmith, ollama)
+│  │  ├─ logging_setup.py         # structlog config
 │  │  ├─ control_plane/
-│  │  │  ├─ agents.py             # CRUD on agents
+│  │  │  ├─ app.py                # Starlette ASGI app mounted via langgraph.json#http
+│  │  │  ├─ agents.py             # CRUD + /agents/test + sub-subagents + skills/mcps/tools attach
 │  │  │  ├─ skills.py             # CRUD on skills + filesystem sync
-│  │  │  ├─ mcp.py                # CRUD on MCP server configs
-│  │  │  └─ threads.py            # list / fork / delete threads
+│  │  │  ├─ threads.py            # list / history / title / delete-cascade / agent_versions (drift)
+│  │  │  ├─ settings.py           # supervisor settings + providers + builtin-tools catalogs
+│  │  │  └─ _helpers.py
 │  │  └─ tools/
-│  │     ├─ builtin.py            # web_search, code_exec, etc.
-│  │     └─ defaults.py           # fixed sub-sub-agents
-│  ├─ migrations/
-│  │  └─ 001_init.sql
+│  │     ├─ builtin.py            # web_search, python_exec, http_get
+│  │     ├─ ask_user.py           # batched Ask-User HITL tool (interrupt-based, ADR-0007/0008)
+│  │     └─ defaults.py           # default sub-sub-agents (research-agent, summarizer)
+│  ├─ migrations/                 # 001_init, 002_sub_subagents, 003_ask_user
 │  ├─ data/skills/me/             # solo user's skill folders
 │  ├─ tests/
 │  └─ Dockerfile
+├─ apps/
+│  └─ memory-server/              # standalone MCP memory server (Python via uv) — ADR-0001
+│     ├─ src/memory_server/
+│     │  ├─ server.py             # FastMCP + Starlette bearer-auth wrapper (:8765 /mcp)
+│     │  ├─ tools.py              # recall_user_facts, record/recall/update doc interactions, extract_now
+│     │  ├─ resources.py          # memory://user/profile
+│     │  ├─ embeddings.py         # OpenAI text-embedding-3-small (1536)
+│     │  ├─ storage/              # semantic.py (Tier 2 facts) + episodic.py (Tier 3 docs)
+│     │  ├─ extractor/            # runner/llm/prompts — in-process fact extractor (ADR-0004/0006)
+│     │  └─ auth.py db.py config.py migrate.py seed.py
+│     ├─ migrations/              # 001_semantic_store, 002_document_interactions, 003_superseded_by
+│     └─ scripts/verify.py        # Inspector-equivalent smoke test (--step6 gate)
 ├─ frontend/                      # NextJS via pnpm
 │  ├─ package.json
-│  ├─ app/
-│  │  ├─ page.tsx                 # → /chat
-│  │  ├─ chat/[threadId]/page.tsx # main chat (forked agent-chat-ui)
-│  │  ├─ agents/                  # list, new, [id]
-│  │  ├─ skills/                  # list, [id]
-│  │  └─ settings/page.tsx
+│  ├─ app/                        # /chat, /chat/[threadId], /agents(+new/[id]), /skills(+new/[id]), /settings
 │  ├─ components/
-│  │  ├─ chat/                    # forked agent-chat-ui pieces with inline HITL
-│  │  ├─ time-travel-rail.tsx
-│  │  ├─ agent-form/
-│  │  ├─ skill-form/              # SKILL.md editor (monaco)
-│  │  └─ engagement/              # skeletons, optimistic UI, streaming
-│  ├─ lib/
-│  │  ├─ langgraph-client.ts
-│  │  └─ control-plane.ts
+│  │  ├─ chat/                    # Chat.tsx, ActivityPanel.tsx, activityReducer.ts, useActivityStream.ts,
+│  │  │                           # AskUserCard.tsx, HitlApprovalCard.tsx, MessageBubble.tsx, Composer.tsx,
+│  │  │                           # ConfigDriftBanner.tsx  (time-travel is SDK-native — no rail component)
+│  │  ├─ admin/                   # AdminShell.tsx, CommandPalette.tsx, TweaksProvider.tsx
+│  │  ├─ agent-form/              # AgentForm, Attachments, SubSubagents, TestPanel
+│  │  ├─ skill-form/              # SkillEditor.tsx (monaco)
+│  │  └─ ui/                      # Field, Toast
+│  ├─ lib/                        # langgraph-client.ts, control-plane.ts, env.ts, mock-data.ts
 │  └─ Dockerfile
-├─ docker-compose.yml
+├─ ops/postgres/postgres-init.sh  # creates the `memory` database alongside `harness`
+├─ docker-compose.yml             # postgres (pgvector) + redis + backend + memory-server + frontend
 ├─ ARCHITECTURE.md
 ├─ CLAUDE.md
+├─ CONTEXT.md                     # domain glossary (chat-surface language)
 ├─ DEFERRED.md
-└─ README.md
+├─ HOW_TO_RESUME.md
+├─ README.md
+└─ docs/
+   ├─ adr/                        # 0001-0009 (two streams merged; see 0009 renumber note)
+   ├─ plans/memory-architecture-plan.md
+   └─ agents/                     # domain.md, issue-tracker.md, triage-labels.md
 ```
 
 ---
@@ -192,9 +222,15 @@ pnpm dev                         # NextJS dev server on :3000
 pnpm test                        # vitest
 pnpm typecheck
 
+# Memory server (standalone MCP server)
+cd apps/memory-server
+uv sync
+uv run memory-server             # self-bootstraps (creates `memory` db, migrates, seeds), serves :8765
+uv run python scripts/verify.py --step6   # Inspector-equivalent smoke test (extractor DoD gate)
+
 # Full stack
-docker compose up                # starts postgres, backend, frontend
-docker compose down -v           # nuke volumes (resets DB)
+docker compose up                # postgres (pgvector) + redis + backend + memory-server + frontend
+docker compose down -v           # nuke volumes (resets BOTH harness + memory DBs)
 ```
 
 ---

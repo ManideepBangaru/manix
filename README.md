@@ -6,12 +6,13 @@ system prompt, skills, MCP servers, and tools — all from a NextJS frontend.
 A single supervisor agent fronts every conversation and routes to one or more
 of your subagents based on the query.
 
-**Status:** **v1.5 shipped** on `build-v0.3` — router-plan-dispatch
-supervisor with parallel/sequential stage fan-out, persisted subagent
-transcripts, activity-log UI, **typed inter-stage data channel**,
-**user-configurable sub-sub-agents**, and an **inline Test panel** on the
-agent-config page. Single-user (solo mode); multi-tenant schema in place so
-flipping it later is additive.
+**Status:** **harness v1.7 shipped** — router-plan-dispatch supervisor with
+parallel/sequential stage fan-out, persisted activity timeline, typed
+inter-stage data channel, user-configurable sub-sub-agents, an inline Test
+panel, and **batched Ask-User HITL** (chip-card clarifications). Plus a
+**standalone memory MCP server** (`apps/memory-server/`) for long-term
+semantic facts + episodic document memory. Single-user (solo mode);
+multi-tenant schema in place so flipping it later is additive.
 
 For the full design + design changelog, read `ARCHITECTURE.md`. For
 postponed scope, read `DEFERRED.md`. Don't implement anything in
@@ -19,7 +20,7 @@ postponed scope, read `DEFERRED.md`. Don't implement anything in
 
 ### Current status / next phase
 
-**Shipped (v1.0 → v1.5):**
+**Shipped (harness v1.0 → v1.7):**
 - v1.0 — initial scaffold, supervisor + deepagent subagents, HITL,
   PostgresSaver, control plane, NextJS admin + chat
 - v1.1 — router-plan supervisor: structured `PlanLLM` (sequential ×
@@ -29,30 +30,47 @@ postponed scope, read `DEFERRED.md`. Don't implement anything in
 - v1.2 — persisted subagent transcripts in the activity log (transcript
   capped at 120 msgs / 4k chars per msg)
 - v1.3 — activity timeline UI: per-turn grouping (router_decided →
-  final_emitted), in-progress shimmer, expandable SubagentCards with
-  tool-call visibility
+  final_emitted), in-progress shimmer, expandable subagent rows with
+  tool-call visibility (the panel narrates the *how*, never the *what* —
+  ADR-0009)
 - v1.5 — sharper orchestration (three PRs): inline Test panel
   (`POST /agents/test`) for unsaved-config one-shot runs; user-configurable
   sub-sub-agents (`agent_sub_subagents` table + `sub-agents` tab); typed
   inter-stage data channel (`stage_outputs` reducer + `depends_on_stages`
   on `TaskSpecLLM`, with server-side splicing of upstream outputs into
   downstream task bodies)
+- v1.6 — Ask-User HITL: builtin `ask_user` tool on every subagent, rendered
+  as an inline chip-card via `interrupt(...)`; teaches agents to ask
+  sparingly (ADR-0007)
+- v1.7 — batched Ask-User: 1–3 chip-shaped questions per call in one
+  round-trip (ADR-0008); router routes preference-refinement turns back to
+  the owning specialist
 - Lock-config-per-thread snapshot + drift warning is live (the full
   historical replay table is still deferred — see `DEFERRED.md`)
 
+**Shipped (memory, parallel track — Steps 1 / 2 / 6):**
+- Standalone **memory MCP server** (`apps/memory-server/`, FastMCP + Starlette
+  on `:8765`, bearer auth) — its own `memory` database on the shared Postgres
+- Tier 2 `semantic_facts` (user-global + agent-scoped, confidence +
+  supersession) and Tier 3 `document_interactions` (pgvector similarity)
+- In-process extractor (OpenAI structured output) fired fire-and-forget at
+  the tail of every supervisor turn; harness recalls a profile block into
+  chitchat. ADRs 0001/0002/0004/0006; Step 5 (doc-feedback UI) deferred.
+
 **Next phase (deferred — see `DEFERRED.md` for plans + triggers):**
 - Reasoning Stream — per-agent opt-in extended-thinking blocks
-  surfaced in the Activity Panel (ADR-0001 sanctioned path)
+  surfaced in the Activity Panel (ADR-0009 sanctioned path)
 - Semantic-search-then-delegate routing (`find_agent` + `transfer_to_agent`)
 - `@agent-name` direct addressing as an escape hatch
 - Strict lock-config-per-thread: `agent_config_versions` history table
   + historical replay (snapshot+warn already shipped)
 - HITL via LangChain v1 `HumanInTheLoopMiddleware` (today: custom
   per-tool interrupt wrapper)
+- Memory Step 5 — in-chat document-upload + feedback-chip UI (the Tier-3
+  tools already exist; the UI driver is parked)
 
 **Deferred to v2 / future:** per-step subagent drill-down for time
-travel, real persistence/memory layer (LangGraph `Store`), NextAuth +
-subscriptions, pluggable secret backend, cloud deploy.
+travel, NextAuth + subscriptions, pluggable secret backend, cloud deploy.
 
 ---
 
@@ -60,13 +78,14 @@ subscriptions, pluggable secret backend, cloud deploy.
 
 | Layer | Choice |
 |---|---|
-| Orchestration | LangChain supervisor (`langchain.agents.create_agent`) over `deepagents` subagents |
+| Orchestration | Router-plan-dispatch supervisor (`langgraph.StateGraph`) over `deepagents` subagents |
 | Provider abstraction | `init_chat_model` (Anthropic / OpenAI / Google / Ollama) |
 | Persistence + time travel | `PostgresSaver` (one shared instance — non-negotiable for HITL) |
 | MCP integration | `langchain-mcp-adapters` per agent |
 | Backend runtime | LangGraph Server (production runtime image `langchain/langgraph-api`) + custom HTTP routes (Starlette via `langgraph.json#http`) |
 | Frontend | NextJS 15 App Router + `@langchain/langgraph-sdk/react` (`useStream` with `fetchStateHistory: true` for branching) |
-| DB | PostgreSQL 16 — checkpoints + control plane in one engine |
+| DB | `pgvector/pgvector:pg16` — two logical DBs: `harness` (checkpoints + control plane) and `memory` (facts + doc interactions) |
+| Long-term memory | Standalone memory MCP server (`apps/memory-server/`) — semantic facts + episodic docs; OpenAI embeddings + extraction |
 | Pub/sub | Redis 7 — required by the production runtime to stream output from background runs |
 | Observability | LangSmith from day one + structlog JSON |
 | Deploy | Docker Compose, local-only for v1 (containers are cloud-ready) |
@@ -77,25 +96,36 @@ subscriptions, pluggable secret backend, cloud deploy.
 
 ```
 .
-├─ ARCHITECTURE.md       # full design, diagrams, rationale
+├─ ARCHITECTURE.md       # full design, diagrams, rationale, design changelog
 ├─ CLAUDE.md             # project memory for Claude Code
+├─ CONTEXT.md            # domain glossary
 ├─ DEFERRED.md           # postponed scope (DO NOT silently implement)
+├─ HOW_TO_RESUME.md      # runbook for picking the project back up
 ├─ docker-compose.yml
 ├─ .env.example          # backend env template
-├─ backend/              # Python via uv
+├─ backend/              # Python via uv — the harness (LangGraph Server)
 │  ├─ pyproject.toml
 │  ├─ langgraph.json     # graph + http app registration
-│  ├─ migrations/001_init.sql
+│  ├─ migrations/        # 001_init, 002_sub_subagents, 003_ask_user
 │  ├─ src/harness/
-│  │  ├─ supervisor.py             # build_supervisor(user_id)
+│  │  ├─ supervisor.py             # router-plan-dispatch StateGraph
+│  │  ├─ router_prompt.py          # PlanLLM / TaskSpecLLM + router prompts
 │  │  ├─ subagent_factory.py       # build_subagent(id) → deepagent
-│  │  ├─ subagent_as_tool.py       # transfer_to_<name>(task) wrapper
+│  │  ├─ subagent_dispatch.py      # invoke_subagent (isolated checkpoint_ns)
+│  │  ├─ memory_client.py          # MCP client → memory-server
 │  │  ├─ skill_loader.py           # SKILL.md folder I/O + load-mode dispatch
 │  │  ├─ checkpoint.py             # shared AsyncPostgresSaver
-│  │  ├─ control_plane/            # /agents /skills /mcps /threads /settings
-│  │  └─ tools/                    # builtin catalog + fixed sub-sub-agents
+│  │  ├─ control_plane/            # /agents /skills /threads /settings (+test, sub-subagents)
+│  │  └─ tools/                    # builtin catalog + ask_user + default sub-sub-agents
 │  ├─ data/skills/me/              # solo user's SKILL.md folders
 │  └─ tests/
+├─ apps/
+│  └─ memory-server/     # standalone MCP memory server (Python via uv) — ADR-0001
+│     ├─ src/memory_server/{server,tools,resources,embeddings,auth,db,config,seed}.py
+│     ├─ src/memory_server/{storage,extractor}/...
+│     └─ migrations/     # 001_semantic_store, 002_document_interactions, 003_superseded_by
+├─ ops/postgres/postgres-init.sh   # creates the `memory` db alongside `harness`
+├─ docs/{adr,plans,agents}/        # ADRs 0001-0009, memory plan, agent runbooks
 └─ frontend/             # NextJS via pnpm
    ├─ app/{chat,agents,skills,settings}/...
    ├─ components/{chat,admin,agent-form,skill-form,ui}/...
@@ -116,7 +146,9 @@ cp .env.example .env
 # Edit .env — REQUIRED:
 #   - LANGSMITH_API_KEY  (free; production runtime won't boot without it)
 #   - ANTHROPIC_API_KEY  (default supervisor model)
-# Optional: OPENAI_API_KEY, GOOGLE_API_KEY.
+#   - OPENAI_API_KEY     (memory-server embeddings + fact extraction)
+#   - MEMORY_SERVER_BEARER_TOKEN (shared harness↔memory secret; defaults to a dev token)
+# Optional: GOOGLE_API_KEY.
 
 docker compose up --build
 ```
@@ -132,7 +164,8 @@ Services:
 - **Backend (LangGraph Server + control plane):** http://localhost:2024
   (host port 2024 → container port 8000, so `NEXT_PUBLIC_API_URL` stays
   unchanged)
-- **Postgres:** `localhost:5432` user/pass/db = `harness`
+- **Memory server (MCP):** http://localhost:8765/mcp (`/healthz` unauthed)
+- **Postgres:** `localhost:5432` user/pass = `harness`; two databases — `harness` + `memory`
 - **Redis:** internal only (no host port exposed)
 
 First-run flow:
@@ -247,11 +280,15 @@ browser ──useStream──▶ LangGraph Server ──▶ Postgres (threads + 
                        │     each run_subagent runs under checkpoint_ns=sub:<name>:<call_id>
                        │
                        ├── subagents (create_deep_agent, one per agent_config)
-                       │     └─ tools = builtins + MCP + always/discoverable skills
-                       │     └─ sub-sub-agents = fixed: research-agent, summarizer
+                       │     └─ tools = builtins + MCP + always/discoverable skills + ask_user
+                       │     └─ sub-sub-agents = research-agent, summarizer (+ user-configured)
                        │     └─ HITL: custom interrupt() wrapper per tool
                        │
-                       └── /agents /skills /mcps /threads /settings (Starlette)
+                       ├── memory_client ──MCP──▶ memory-server (:8765)
+                       │     recall profile block (chitchat) · extract_now (post-turn, fire-and-forget)
+                       │     memory-server ──▶ db: memory (semantic_facts + document_interactions)
+                       │
+                       └── /agents /skills /threads /settings (Starlette)
 ```
 
 - **Lock-config-per-thread**: editing an agent bumps `agent_configs.version`

@@ -20,6 +20,7 @@ We are past v1.0. Treat the items below as deferred *from this baseline*, not fr
 - **v1.5 (shipped)** — Sharper Orchestration: (a) `POST /agents/test` + inline Test panel, (b) user-configurable sub-sub-agents (`agent_sub_subagents` table + per-agent UI tab), (c) typed inter-stage data channel (`stage_outputs` reducer + `depends_on_stages` on `TaskSpecLLM` + server-side splicing in `fan_out`).
 - **v1.6 (shipped)** — Ask-User HITL: builtin `ask_user(question, options[], allow_other, multi_select, rationale)` tool injected into every subagent (`agent_configs.ask_user_enabled DEFAULT TRUE`), `interrupt(...)`-based chip-card UI in chat (`AskUserCard.tsx`), Skip + Other support, hard cap of 3 distinct asks per dispatch, Test-panel preview via `GraphInterrupt` capture. See [ADR-0007](docs/adr/0007-ask-user-hitl-via-builtin-tool.md).
 - **v1.7 (shipped)** — Batched Ask-User: `ask_user(questions[], rationale)` now takes a batch of 1–3 chip-shaped questions per call (`ASK_USER_BATCH_CAP = 1` batch per dispatch; same total 3-question budget as v1.6, collapsed from up to 3 sequential interrupts into one round-trip). Position-matched answers (`{answers: [{selected, other?}, ...]}`); per-question Skip with global Submit gated on all-questions-touched; dual V1/V2 type guards in `AskUserCard.tsx` (`isAskUserV1` + `isAskUserV2`) with a defensive shape-mismatch notice; whole-batch validation reject before the cap counter ticks. Activity events emit one row per batch (`questions[]` + `answers[]`). Movie-recommender SKILL.md cold-start migrated to one-prose-ask-for-titles + one batched `ask_user`. See [ADR-0008](docs/adr/0008-ask-user-batched-asks.md).
+- **Memory server (shipped, parallel track — Steps 1 / 2 / 6)** — standalone MCP server `apps/memory-server/` owning Tier 2 `semantic_facts` + Tier 3 `document_interactions` in a separate `memory` database; per-turn fire-and-forget extractor; harness recalls a profile block into chitchat via `memory_client.py`. ADRs 0001/0002/0004/0006. The "Real persistence / semantic memory layer" entry below is *superseded* by this. **Step 5** (document-feedback UI) remains deferred.
 - **Lock-config-per-thread (partially shipped)** — version snapshot + drift warning is live; full historical replay is still in this file (see v1.5 section below).
 
 Anything below that does *not* contradict the above is still deferred.
@@ -34,17 +35,17 @@ Anything below that does *not* contradict the above is still deferred.
 
 ### ~~Live token streaming inside running subagent cards~~ — withdrawn
 
-**Status.** Withdrawn by [ADR-0001](docs/adr/0001-subagent-panel-narrates-how-not-what.md). The direction was reversed: instead of plumbing live answer-tokens into the panel, subagent chat models are now tagged `nostream` so their tokens are explicitly omitted from `stream_mode="messages"`. The panel narrates the *how* (agents, stages, tool calls, timing), not the *what* (the answer). Reasoning-block streaming is the v1.5 replacement — see "Reasoning Stream" below.
+**Status.** Withdrawn by [ADR-0009](docs/adr/0009-subagent-panel-narrates-how-not-what.md). The direction was reversed: instead of plumbing live answer-tokens into the panel, subagent chat models are now tagged `nostream` so their tokens are explicitly omitted from `stream_mode="messages"`. The panel narrates the *how* (agents, stages, tool calls, timing), not the *what* (the answer). Reasoning-block streaming is the v1.5 replacement — see "Reasoning Stream" below.
 
 ### Reasoning Stream — per-agent opt-in extended thinking
 
-**Why deferred.** ADR-0001 makes the Activity Panel status-only by default. For subagents whose work is mostly model-internal (not many tool calls), the panel can feel quiet during long runs. Surfacing the model's *reasoning* (Anthropic extended-thinking blocks, OpenAI reasoning summaries — both exposed by LangChain as `content_blocks` of type `"reasoning"`) is the principled way to add liveness without re-introducing answer-text duplication. Deferred because (a) it requires per-agent opt-in (real schema + UI), (b) most subagent models don't support it, (c) it adds latency and token cost, and (d) the v1.0 fix doesn't need it.
+**Why deferred.** ADR-0009 makes the Activity Panel status-only by default. For subagents whose work is mostly model-internal (not many tool calls), the panel can feel quiet during long runs. Surfacing the model's *reasoning* (Anthropic extended-thinking blocks, OpenAI reasoning summaries — both exposed by LangChain as `content_blocks` of type `"reasoning"`) is the principled way to add liveness without re-introducing answer-text duplication. Deferred because (a) it requires per-agent opt-in (real schema + UI), (b) most subagent models don't support it, (c) it adds latency and token cost, and (d) the v1.0 fix doesn't need it.
 
 **Trigger.** Any of: dogfooding shows the panel feels too quiet for non-tool-heavy subagents; users explicitly ask to see why an agent took 30s before answering; an agent's poor decisions can only be debugged by seeing its reasoning.
 
 **Plan.** Add `reasoning_enabled bool` and `reasoning_budget int?` columns to `agent_configs`. In `subagent_factory.py`, when `reasoning_enabled`, configure the model with provider-appropriate flags (e.g. `thinking={"type": "enabled", "budget_tokens": reasoning_budget}` for Anthropic) **before** applying the `nostream` tag. Extend `_emit_message_chunk` in `subagent_dispatch.py` to detect `content_blocks` of type `"reasoning"` on streamed chunks and emit a new `subagent_reasoning_chunk` event (call_id, delta, node) via the custom-event channel. Frontend reducer adds a `reasoningPreview: string` field to `SubagentRow`; `ActivityPanel` renders it inside the existing per-row container under the tool chips, with natural-growth cap matching the previously-defined ~360px rule (re-introduce the rule in CONTEXT.md when this ships). Agent-form UI gets a toggle + budget slider gated by provider capability detection.
 
-**Schema hooks.** None — additive columns on `agent_configs` only. ADR-0001 enforces that this is the *only* sanctioned path back to streaming text in the panel.
+**Schema hooks.** None — additive columns on `agent_configs` only. ADR-0009 enforces that this is the *only* sanctioned path back to streaming text in the panel.
 
 ### Semantic-search-then-delegate routing
 
@@ -167,7 +168,7 @@ Supervisor prompt is updated to "always call `find_agent` first if you're unsure
 
 ### ~~Real persistence / semantic memory layer~~ — superseded 2026-05-21
 
-**Status.** Rebuilt as a standalone MCP server (`apps/memory-server/`), not an embedded LangGraph `Store`. See [ADR-0001](docs/adr/0001-memory-as-standalone-mcp-server.md) and [docs/plans/memory-architecture-plan.md](docs/plans/memory-architecture-plan.md). Steps 1–4 shipped; Step 6 in progress; Step 5 (document feedback UI) deferred — see entry below.
+**Status.** Rebuilt as a standalone MCP server (`apps/memory-server/`), not an embedded LangGraph `Store`. See [ADR-0001](docs/adr/0001-memory-as-standalone-mcp-server.md) and [docs/plans/memory-architecture-plan.md](docs/plans/memory-architecture-plan.md). **Shipped: Step 1** (Tier 2 fact reads + `memory://user/profile`), **Step 2** (Tier 3 document interactions + pgvector similarity), and **Step 6** (in-process per-turn extractor with supersession; gated by `scripts/verify.py --step6`). **Step 5** (document-feedback UI in the harness) is deferred — see entry below.
 
 ### Step 5 — Document feedback UI in the harness
 

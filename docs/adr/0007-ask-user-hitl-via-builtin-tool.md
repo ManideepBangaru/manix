@@ -189,7 +189,7 @@ if elicitation is needed, `ask_user` is the path.
 
 - LangGraph `interrupt(...)` / `Command(resume=...)`:
   https://docs.langchain.com/oss/python/langgraph/persistence#interrupt-and-resume
-- ADR-0001 (subagent panel narrates *how*, not *what*) — this ADR follows
+- ADR-0009 (subagent panel narrates *how*, not *what*) — this ADR follows
   the same principle: chips are part of the *how* (a structured
   elicitation), not a competing channel for the *what* (the final answer).
 - ADR-0006 (defer Step 5 + per-turn extractor) — sets the precedent for

@@ -1,4 +1,8 @@
-# ADR-0001: Subagent Activity Panel narrates the *how*, never the *what*
+# ADR-0009: Subagent Activity Panel narrates the *how*, never the *what*
+
+> **Renumbered.** Originally filed as ADR-0001, which collided with the memory-server's
+> [ADR-0001](0001-memory-as-standalone-mcp-server.md). The two ADR sequences were merged into
+> one monotonic series; this decision moved to 0009. Cross-references updated 2026-06-07.
 
 **Status:** accepted
 

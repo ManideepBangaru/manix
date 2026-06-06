@@ -1,8 +1,10 @@
 # Personal Agent Harness — Architecture
 
-**Status:** v1.0 design locked; **shipped through v1.2** (Router-Plan-Dispatch supervisor + Activity Timeline) on branch `build-v0.3`. Subsequent design changes are tracked in the **Design changelog** at the bottom of this file.
+**Status:** v1.0 design locked; **implemented and shipped through harness v1.7** (router-plan-dispatch supervisor, parallel/sequential fan-out, persisted activity timeline, user-configurable sub-sub-agents, inline Test panel, batched Ask-User HITL) **plus a standalone memory MCP server** (`apps/memory-server/`, Steps 1/2/6). All post-v1.0 evolution is tracked in the **Design changelog** at the bottom of this file.
 **Audience:** future you, future Claude, any engineer joining the project.
-**Companion docs:** `CLAUDE.md` (terse facts + conventions), `DEFERRED.md` (postponed scope), `README.md` (current status + next-phase summary).
+**Companion docs:** `CLAUDE.md` (terse facts + conventions), `DEFERRED.md` (postponed scope + shipped baseline), `README.md` (current status + next-phase summary), `CONTEXT.md` (domain glossary).
+
+> ⚠️ **Reading guide — the narrative + diagrams below describe the v1.0 *design as locked*.** The system has since evolved. Where the body shows `transfer_to_*` supervisor tools, a "plain `create_agent`" supervisor, or "FIXED sub-sub-agents", treat that as historical: the **current** behaviour is a router-plan-dispatch `StateGraph`, direct `invoke_subagent` dispatch, user-configurable sub-sub-agents, and a separate memory MCP server. The **System context** and **Memory subsystem** sections and the **Design changelog** at the bottom are kept current and are authoritative where they conflict with the v1.0 narrative.
 
 ---
 
@@ -29,9 +31,9 @@ Designed so that flipping to a multi-tenant subscription model later is additive
 **Non-goals (v1):**
 - Authentication, multi-user
 - Public agent marketplace
-- Long-term semantic / episodic memory layer (raw conversation persistence only)
+- ~~Long-term semantic / episodic memory layer~~ — **shipped** post-v1.0 as a standalone memory MCP server (`apps/memory-server/`, Steps 1/2/6). See **Memory subsystem** below + the changelog.
 - Per-step subagent time travel (supervisor message-boundary only)
-- User-configurable sub-sub-agents
+- ~~User-configurable sub-sub-agents~~ — **shipped** in v1.5 (`agent_sub_subagents`).
 - Per-agent prompt templating language
 - Cloud deploy (containers are cloud-ready, but v1 ships local Docker Compose)
 
@@ -59,13 +61,19 @@ graph TB
       UI["NextJS App Router<br/>chat (forked agent-chat-ui) + admin (CRUD)"]
     end
 
-    subgraph "Backend (single Docker container)"
-      LGS["LangGraph Server<br/>• supervisor + subagent runtime<br/>• custom HTTP routes for /agents, /skills, /mcps, /threads"]
+    subgraph "Harness container (LangGraph Server)"
+      LGS["LangGraph Server<br/>• supervisor (router-plan-dispatch) + subagent runtime<br/>• control-plane HTTP routes (/agents, /skills, /threads, /settings)<br/>• memory_client → memory-server (MCP)"]
       FS["data/skills/me/...<br/>(SKILL.md folders + assets)"]
     end
 
-    subgraph "Data"
-      PG[("PostgreSQL 16<br/>• checkpoints (PostgresSaver-managed)<br/>• agent_configs, skills, agent_skills, agent_mcp_servers, agent_builtin_tools<br/>• users (1 row), subscriptions (empty in v1)<br/>• user_supervisor_settings")]
+    subgraph "Memory container"
+      MEM["memory-server<br/>FastMCP + Starlette · :8765 /mcp (bearer)<br/>• semantic facts + episodic docs<br/>• in-process extractor + OpenAI embeddings"]
+    end
+
+    subgraph "Data (one pgvector/pg16 Postgres + redis)"
+      PG[("db: harness<br/>• checkpoints (PostgresSaver)<br/>• agent_configs, skills, agent_skills, agent_mcp_servers,<br/>  agent_builtin_tools, agent_sub_subagents<br/>• users, subscriptions, user_supervisor_settings")]
+      MDB[("db: memory<br/>• semantic_facts<br/>• document_interactions (pgvector)")]
+      RED[("redis 7<br/>LangGraph runtime")]
     end
 
     subgraph External
@@ -79,16 +87,22 @@ graph TB
 
     User -->|HTTPS| UI
     UI -->|"useStream / useThreads (SDK)"| LGS
-    UI -->|"REST: /agents, /skills, /mcps"| LGS
+    UI -->|"REST: /agents, /skills, /threads, /settings"| LGS
     LGS --> OAI
     LGS --> ANT
     LGS --> GOO
     LGS --> OLL
     LGS -->|"tool calls"| MCP
+    LGS -->|"MCP: recall_user_facts / extract_now"| MEM
     LGS -.->|traces| LS
     LGS <--> PG
+    LGS <--> RED
     LGS <--> FS
+    MEM <--> MDB
+    MEM -->|"embeddings + extraction"| OAI
 ```
+
+> The harness and memory-server are **separate containers** sharing one Postgres server but **separate logical databases** (`harness` vs `memory`). `redis` backs the LangGraph production runtime. OpenAI is a hard dependency of the memory-server (embeddings + extraction) independent of which provider any agent uses.
 
 ---
 
@@ -145,7 +159,9 @@ graph TB
     style DA3 fill:#dbeafe,stroke:#2563eb,color:#000
 ```
 
-Yellow = supervisor (plain react). Blue = user-created deep-agents. **Crucially, supervisor and all subagents share one `PostgresSaver` instance** — that's what makes HITL interrupts unwind cleanly across the boundary.
+Yellow = supervisor. Blue = user-created deep-agents. **Crucially, supervisor and all subagents share one `PostgresSaver` instance** — that's what makes HITL interrupts unwind cleanly across the boundary.
+
+> ⚠️ **Superseded (v1.1).** This diagram shows the original `transfer_to_*` ReAct topology. As of v1.1 the supervisor is a `StateGraph` (`router → chitchat | stage_runner → run_subagent ⇉ collect_stage → emit_final`) and subagents are dispatched directly via `invoke_subagent` under isolated `checkpoint_ns`, not via `transfer_to_*` tools. Sub-sub-agents are user-configurable (v1.5), not fixed. See the **Design changelog**.
 
 ---
 
@@ -177,6 +193,49 @@ Blue = comes free with `deepagents`. White = user-defined config.
 
 ---
 
+## Memory subsystem (added post-v1.0)
+
+Long-term memory was an explicit v1.0 *non-goal*; it shipped afterward as a **standalone MCP server** (`apps/memory-server/`) rather than an embedded LangGraph `Store`. See `ADR-0001` (memory lives in a standalone MCP server), `ADR-0002` (browser memory writes flow through the harness), `ADR-0004` (extractor runs in-process, no Redis/arq), `ADR-0006` (defer Step 5 doc-feedback UI; fire the extractor per supervisor turn), and `docs/plans/memory-architecture-plan.md` for the full tier plan.
+
+**What.** A separate `FastMCP` + Starlette service (`:8765`, streamable HTTP at `/mcp`, bearer auth) that owns the long-term memory tiers and exposes them as MCP tools/resources. Any MCP client (the harness, Claude Desktop, MCP Inspector) can use it. It owns its own logical database (`memory`) on the shared Postgres server.
+
+**Why standalone, not embedded.** Memory is reusable across clients and has a different lifecycle, dependency set (OpenAI SDK for embeddings + extraction, pgvector), and failure domain than the harness. Keeping it behind the MCP boundary means the harness depends on a protocol, not a library, and the same memory is reachable from non-harness clients. It also fails soft: every memory call in the harness returns empty on error, so the chat turn never breaks.
+
+**Tiers + storage.**
+- **Tier 2 — `semantic_facts`:** user-global (`scope='global'`) and agent-scoped durable facts with `confidence`, a structured `source` cursor (for idempotent extraction), and `superseded_by` (never hard-delete; a strictly-higher-confidence fact supersedes the loser, and the default read filters `superseded_by IS NULL`).
+- **Tier 3 — `document_interactions`:** episodic event log of document summaries with optional like/dislike feedback and a `VECTOR(1536)` embedding (`text-embedding-3-small`, ivfflat cosine index) for similarity recall.
+
+**Tools / resource.** `recall_user_facts(scope?, agent_id?)`, `record_document_interaction(...)`, `update_document_feedback(...)`, `recall_recent_documents(...)`, `recall_similar_documents(query_text, ...)`, `extract_now(thread_id, transcript)`; resource `memory://user/profile`.
+
+**The extractor (Step 6, ADR-0006).** An in-process, OpenAI structured-output orchestrator (`gpt-4o-mini` default). Pre-LLM guards: ≥2 new messages, ≥1 user message, and a 30s per-thread rate limit. Idempotency via the `source` cursor (`thread:{thread_id}:up_to_msg:{message_id}` monotonic per thread; `doc:{interaction_id}` once per document). It returns telemetry (`inserted_ids`, `superseded_ids`, `skipped`, `skip_reason`) so callers can invalidate caches.
+
+**Harness wiring (`harness/memory_client.py`).** The harness is a plain MCP client over the bearer-authed HTTP transport:
+- **Recall (pre-model):** the `chitchat` node calls `get_user_profile_block(user_id)` and splices the assembled fact block into its system prompt (60s TTL cache; fail-soft to empty).
+- **Write (post-turn):** both `chitchat` and `emit_final` schedule `trigger_extract` **fire-and-forget** (an `asyncio` task tied to no node return) over the trailing transcript slice, so the next turn sees fresh memory with no added user-perceived latency.
+
+```mermaid
+graph LR
+    subgraph Harness
+      CH[chitchat node]
+      EF[emit_final node]
+      MC[memory_client]
+    end
+    MEM["memory-server (MCP, :8765)"]
+    MDB[("db: memory<br/>semantic_facts + document_interactions")]
+    OAI[OpenAI]
+
+    CH -->|"get_user_profile_block (recall)"| MC
+    EF -->|"trigger_extract — fire & forget (write)"| MC
+    CH -.->|"trigger_extract"| MC
+    MC -->|"recall_user_facts / extract_now"| MEM
+    MEM <--> MDB
+    MEM -->|"embeddings + extraction"| OAI
+```
+
+**Deferred (Step 5).** The in-chat document-upload + feedback-chip UI is parked (ADR-0006); the four Tier-3 tools remain reachable from any MCP client. See `DEFERRED.md`.
+
+---
+
 ## Component selection
 
 | Subsystem | Choice | Why this | Rejected | Why not |
@@ -186,11 +245,11 @@ Blue = comes free with `deepagents`. White = user-defined config.
 | LLM abstraction | `init_chat_model` | Unified API for all four providers | Direct SDKs | 4× the code, 4× the divergent APIs |
 | Subagent invocation | Compiled subagent graph wrapped as `transfer_to_*` tool | Cleanest LangGraph pattern; both ends share checkpointer; HITL bubbles correctly | `langgraph-supervisor` library | Younger API, deepagent worker support uncertain — wrap manually |
 | Checkpointer | `PostgresSaver` | Production-grade, gives time-travel and persistence for free | `MemorySaver` | Loses everything on restart |
-| Cross-thread memory (deferred) | LangGraph `Store` (Postgres-backed) | Future hook for the real persistence layer | Bolt-on now | Premature for v1 |
+| Long-term memory | **Standalone memory MCP server** (`apps/memory-server/`) | Reusable across MCP clients; isolated deps + failure domain; fails soft | Embedded LangGraph `Store` | Library coupling; not reachable from non-harness clients (ADR-0001) |
 | Tools — MCP | `MultiServerMCPClient` from `langchain-mcp-adapters` | Per-agent MCP server list, one client | Custom MCP plumbing | Reinventing |
 | Tools — builtin | LangChain community tools registered by name | Frontend toggles by name, backend resolves to instance | Hard-coded list per agent | Doesn't scale |
 | Subagent registry build | Naive list-all (all owned/subscribed agents become tools) | Fine for ≤10 agents, simplest path to v1 | Semantic-search-then-delegate | Overkill for v1 (deferred to v1.5) |
-| Sub-sub-agents | Fixed defaults (`research-agent`, `summarizer`) | Simple, useful, no UX rabbit hole | User-configurable | Deferred to v1.5 |
+| Sub-sub-agents | Defaults (`research-agent`, `summarizer`) **+ user-configurable** (`agent_sub_subagents`, shipped v1.5) | Useful out of the box; per-agent override when needed | Fixed-only | Single biggest ceiling on subagent depth |
 | Backend runtime | Self-hosted LangGraph Server (`langgraph build` → Docker) | `useStream`/`useThreads`/agent-chat-ui work unchanged; thread/run/checkpoint REST surface is free | Custom FastAPI | Loses SDK hooks |
 | | | | LangGraph Platform managed | Vendor lock for a personal harness |
 | Control plane | Custom HTTP routes inside LangGraph Server | One service, one Postgres pool | Separate FastAPI app | Needless second service |
@@ -653,8 +712,52 @@ Three commitments enforce "ask sparingly":
 - `docs/adr/0007-ask-user-hitl-via-builtin-tool.md` — full ADR.
 - `CONTEXT.md` — "Ask-User card" terminology + design rule.
 
-Locked invariants preserved: shared `PostgresSaver`, supervisor `messages` channel narrating only Human/AI(final), lock-config-per-thread snapshot, ADR-0001 panel-narrates-how-not-what, ADR-0005 per-turn supervisor state. HITL for `tool_approval` is untouched.
+Locked invariants preserved: shared `PostgresSaver`, supervisor `messages` channel narrating only Human/AI(final), lock-config-per-thread snapshot, ADR-0009 panel-narrates-how-not-what, ADR-0005 per-turn supervisor state. HITL for `tool_approval` is untouched.
 
 **Classification.** Tweak — one additive column, one additive builtin tool, one additive frontend card, one toggle. No topology change, no migrations on existing tables, no breaking API change except the Test panel response shape (consumed only by `TestPanel.tsx` and `test_routes.py`, both updated).
 
 **Deferred (still relevant).** Test-panel cannot exercise multi-turn ask flows (it's one-shot — preview only). Question-history rendering inside `SubagentCard` (the ask shows up as a tool chip via the existing transcript projection, but a richer "Q: ... A: ..." block on cold load is not implemented). LangSmith-driven cadence eval (track how often the hard cap fires) is not yet a dashboard. See `DEFERRED.md`.
+
+
+### 2026-05-23 — Long-term memory: standalone MCP server (Steps 1 / 2 / 6)
+
+**Change.** Long-term memory — an explicit v1.0 non-goal — shipped as a new standalone service `apps/memory-server/` (FastMCP + Starlette, `:8765`, streamable-HTTP `/mcp`, bearer auth), NOT an embedded LangGraph `Store`. It owns a separate logical database (`memory`, on the shared `pgvector/pgvector:pg16` Postgres) with `semantic_facts` (Tier 2: user-global + agent-scoped durable facts, `confidence`, `source` cursor, `superseded_by`) and `document_interactions` (Tier 3: episodic doc events + like/dislike + `VECTOR(1536)` embeddings, ivfflat cosine index). Tools: `recall_user_facts`, `record_document_interaction`, `update_document_feedback`, `recall_recent_documents`, `recall_similar_documents`, `extract_now`; resource `memory://user/profile`. An in-process extractor (Step 6) runs OpenAI structured-output (`gpt-4o-mini` default) with pre-LLM guards (≥2 new msgs, ≥1 user msg, 30s/thread rate limit) and source-cursor idempotency, applying strictly-higher-confidence supersession.
+
+**Why.** Memory is reusable across MCP clients (harness, Claude Desktop, Inspector), has its own dependency set (OpenAI embeddings/extraction, pgvector) and failure domain, and must fail soft so a memory outage never breaks a chat turn. The MCP boundary makes the harness depend on a protocol, not a library.
+
+**Impact.**
+- New app `apps/memory-server/` (`server.py`, `tools.py`, `resources.py`, `storage/{semantic,episodic}.py`, `extractor/{runner,llm,prompts}.py`, `embeddings.py`, `auth.py`, `db.py`, `config.py`, `migrate.py`, `seed.py`); migrations `001_semantic_store`, `002_document_interactions`, `003_superseded_by`; `scripts/verify.py` (`--step6` DoD gate).
+- New harness module `backend/src/harness/memory_client.py` — MCP client: `get_user_profile_block` (recall, 60s TTL cache, fail-soft) + `trigger_extract` (fire-and-forget post-turn).
+- `supervisor.py` — `chitchat` splices the profile block into its system prompt; both `chitchat` and `emit_final` schedule `_schedule_post_turn_extract` (fire-and-forget `asyncio` task).
+- `config.py` — `MEMORY_SERVER_URL`, `MEMORY_SERVER_BEARER_TOKEN`. `docker-compose.yml` — new `memory-server` service + `redis`; `ops/postgres/postgres-init.sh` creates the `memory` db.
+- ADRs `0001`, `0002`, `0003`, `0004`, `0006`; `docs/plans/memory-architecture-plan.md`.
+
+**Classification.** Addition — a new standalone service behind an MCP boundary. Additive to the harness (one client module + two call sites); no change to the supervisor topology, checkpointing, or HITL.
+
+**Deferred.** Step 5 — in-chat document-upload + feedback-chip UI (ADR-0006). The Tier-3 tools remain reachable from any MCP client meanwhile. See `DEFERRED.md`.
+
+### 2026-05-23 — Ask-User v1.7: batched asks (ADR-0008)
+
+**Change.** The Ask-User tool (v1.6) went from one question per `interrupt(...)` to a **batch of 1–3 chip-shaped questions per call**: `ask_user(questions[], rationale)`. `ASK_USER_BATCH_CAP = 1` batch per dispatch (same total 3-question budget as v1.6, collapsed from up to 3 sequential interrupts into one round-trip). Resume payload is position-matched (`{answers: [{selected, other?}, ...]}`); per-question Skip with a global Submit gated on all-questions-touched; whole-batch validation rejects before the cap counter ticks. Activity events emit one row per batch.
+
+**Why.** Asking three things across three sequential interrupts is three UI round-trips for one decision. A batch is permitted only when every question is chip-shaped, independent, and feeds the same downstream decision — keeping the "ask sparingly" discipline while removing needless turns.
+
+**Impact.**
+- `backend/src/harness/tools/ask_user.py` — `questions[]` schema (1 ≤ len ≤ 3), batch cap, replay-safe counter.
+- `frontend/components/chat/AskUserCard.tsx` — dual V1/V2 type guards (`isAskUserV1` / `isAskUserV2`) with a defensive shape-mismatch notice; per-question sub-cards; global Submit / per-question Skip.
+- `CONTEXT.md` "Ask-User card" terminology + design rules; movie-recommender SKILL.md cold-start migrated to one prose ask + one batched `ask_user`.
+- ADR `0008`.
+
+**Classification.** Tweak — payload shape change on one tool + one card; no topology change.
+
+> **On version numbers:** the in-code supervisor graph tag stays `supervisor_version: "1.5"`. Ask-User v1.6/v1.7 were additive tool + column changes, not graph changes, so they did not bump the graph tag. "Harness v1.7" (used across the docs) counts shipped feature phases; the `1.5` you will find in `supervisor.py` is the graph-topology version. They are not in conflict.
+
+### 2026-06-06 — Router fix: preference-refinement routes to the owning specialist
+
+**Change.** A turn that refines, recalibrates, or re-asks a specialist's prior work now routes back to that **same specialist** (where the Ask-User card lives), not to the supervisor's `chitchat` path. The router reads conversation history to identify which specialist owned the prior work.
+
+**Why.** Elicitation is subagent-only; the supervisor's chitchat path cannot render chips and must never emit a wall of clarifying questions. Routing a "refine my recommendations" turn to chitchat reproduced exactly the question-wall failure mode ADR-0007/ADR-0008 exist to prevent. See `CONTEXT.md` "Ask-User card" design rule.
+
+**Impact.** `backend/src/harness/router_prompt.py` (routing rules) + `supervisor.py` router node.
+
+**Classification.** Tweak — routing-rule change; no schema or topology change.
