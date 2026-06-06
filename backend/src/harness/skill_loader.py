@@ -1,8 +1,10 @@
-"""Skill folder reader + load-mode dispatch.
+"""Skill rendering + load-mode dispatch.
 
-A skill is a folder under ``data/skills/<owner_id>/<skill_id>/`` containing:
-  - SKILL.md  : YAML frontmatter (name, description, version) + markdown body
-  - optional asset files / sub-folders (references/, scripts/, …)
+Skill bodies live in Postgres (``skills.body`` + ``skills.assets`` JSONB), not
+on the filesystem — see ADR-0010. The control-plane routes read/write those
+columns directly; ``subagent_factory._load_agent_full`` fetches them alongside
+the agent config. This module is now pure: it turns already-loaded skills into
+a deepagent instruction appendix, VFS seed files, and discoverable tools.
 
 Two load modes (per ``agent_skills.load_mode``):
   - ``always``       : body appended to deepagent instructions; assets preloaded into VFS
@@ -12,14 +14,9 @@ Two load modes (per ``agent_skills.load_mode``):
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from pathlib import Path
-from typing import Any
 
-import yaml
 from langchain_core.tools import StructuredTool
 from pydantic import BaseModel
-
-from harness.config import get_settings
 
 
 @dataclass
@@ -29,96 +26,6 @@ class LoadedSkill:
     version: str
     body: str
     assets: dict[str, str] = field(default_factory=dict)  # relative path -> text contents
-
-
-def _skill_dir(owner_id: str, skill_id: str) -> Path:
-    return get_settings().skills_root / owner_id / skill_id
-
-
-def write_skill_folder(
-    owner_id: str,
-    skill_id: str,
-    *,
-    name: str,
-    description: str,
-    version: str,
-    body: str,
-    assets: dict[str, str] | None = None,
-) -> Path:
-    """Persist a skill to disk. Filesystem is the source of truth."""
-    folder = _skill_dir(owner_id, skill_id)
-    folder.mkdir(parents=True, exist_ok=True)
-    frontmatter = yaml.safe_dump(
-        {"name": name, "description": description, "version": version},
-        sort_keys=False,
-    )
-    skill_md = f"---\n{frontmatter}---\n\n{body.lstrip()}\n"
-    (folder / "SKILL.md").write_text(skill_md, encoding="utf-8")
-
-    for rel, content in (assets or {}).items():
-        target = folder / rel
-        if not target.resolve().is_relative_to(folder.resolve()):
-            raise ValueError(f"asset path escapes skill folder: {rel}")
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(content, encoding="utf-8")
-    return folder
-
-
-def delete_skill_folder(owner_id: str, skill_id: str) -> None:
-    folder = _skill_dir(owner_id, skill_id)
-    if not folder.exists():
-        return
-    for child in sorted(folder.rglob("*"), reverse=True):
-        if child.is_file():
-            child.unlink()
-        elif child.is_dir():
-            child.rmdir()
-    folder.rmdir()
-
-
-def load_skill(owner_id: str, skill_id: str) -> LoadedSkill:
-    folder = _skill_dir(owner_id, skill_id)
-    skill_md = folder / "SKILL.md"
-    if not skill_md.exists():
-        raise FileNotFoundError(f"SKILL.md missing at {skill_md}")
-    raw = skill_md.read_text(encoding="utf-8")
-
-    name, description, version, body = _parse_frontmatter(raw)
-
-    assets: dict[str, str] = {}
-    for path in folder.rglob("*"):
-        if not path.is_file() or path.name == "SKILL.md":
-            continue
-        rel = str(path.relative_to(folder))
-        try:
-            assets[rel] = path.read_text(encoding="utf-8")
-        except UnicodeDecodeError:
-            # binary asset — skip; deepagent VFS is text-only
-            continue
-    return LoadedSkill(
-        name=name, description=description, version=version, body=body, assets=assets
-    )
-
-
-def _parse_frontmatter(raw: str) -> tuple[str, str, str, str]:
-    if not raw.startswith("---"):
-        raise ValueError("SKILL.md must start with YAML frontmatter (---)")
-    parts = raw.split("---", 2)
-    if len(parts) < 3:
-        raise ValueError("SKILL.md frontmatter not terminated")
-    fm_text, body = parts[1], parts[2]
-    fm: Any = yaml.safe_load(fm_text) or {}
-    if not isinstance(fm, dict):
-        raise ValueError("SKILL.md frontmatter must be a YAML mapping")
-    try:
-        return (
-            str(fm["name"]),
-            str(fm.get("description", "")),
-            str(fm.get("version", "1.0.0")),
-            body.lstrip("\n"),
-        )
-    except KeyError as e:
-        raise ValueError(f"SKILL.md frontmatter missing key: {e.args[0]}") from e
 
 
 # ---------------------------------------------------------------------------
@@ -140,15 +47,14 @@ class _LoadSkillArgs(BaseModel):
 
 
 def build_skill_bundle(
-    owner_id: str,
-    assignments: list[tuple[str, str]],  # (skill_id, load_mode)
+    skills: list[tuple[LoadedSkill, str]],  # (loaded_skill, load_mode)
 ) -> SkillBundle:
+    """Assemble the bundle from already-loaded skills (bodies from the DB)."""
     appendix_parts: list[str] = []
     initial_files: dict[str, str] = {}
     tools: list[StructuredTool] = []
 
-    for skill_id, load_mode in assignments:
-        skill = load_skill(owner_id, skill_id)
+    for skill, load_mode in skills:
         if load_mode == "always":
             appendix_parts.append(_render_always(skill))
             for rel, content in skill.assets.items():

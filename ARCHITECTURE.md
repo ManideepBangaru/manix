@@ -530,6 +530,38 @@ GET    /providers                   # list of supported providers + their models
 
 ## Design changelog (post-lock)
 
+### 2026-06-07 — All agent-shaping text + skills move into Postgres
+
+**Change.** Two converging requirements: (1) no prompt hardcoded in code, and
+(2) new/edited prompts and skills must take effect immediately with no docker
+rebuild — and work across replicas. Delivered as one principle: **Postgres is
+the single source of truth for every agent-shaping string and every skill body.**
+
+- **Prompt registry (ADR-0009).** New `prompts` table seeded by
+  `migrations/004_prompt_registry.sql`. The router base prompt, chitchat prompt,
+  thread-title prompt, `ask_user` instruction + tool description, builtin tool
+  descriptions, and the router structured-output field descriptions all move
+  out of `.py` into seeded rows. Code reads only via
+  `harness.prompt_registry.get_prompt`. Per-owner overrides; runtime-editable
+  via `GET/PATCH/DELETE /prompts`.
+- **Skills in Postgres (ADR-0010).** `skills` gains `body`/`assets`;
+  `migrations/005_skills_in_db.sql` + a one-shot `python -m harness.import_skills`
+  backfill. `skill_loader` is now a pure renderer; bodies are fetched in
+  `_load_agent_full`. Docker bind mount + `.dockerignore` skills rules removed.
+  Fixes the `delete_skill` cache-invalidation bug.
+
+**Why.** The filesystem skill store broke horizontal scaling
+(`FileNotFoundError` on a replica that didn't write the file), and the hardcoded
+prompts forced a rebuild to tune behaviour. Both fought the "additive,
+cloud-ready" posture.
+
+**Impact.** No prompt text remains in Python. Edits land on the next turn
+(prompt-cache + supervisor/subagent-cache invalidation on write). Cross-process
+instant invalidation (LISTEN/NOTIFY) is deferred — see `DEFERRED.md`.
+
+**Classification.** Refactor — additive schema (2 tables / column adds), new
+loader + routes, ~12 files; no topology change.
+
 ### 2026-05-09 — LangChain v1 alignment
 
 **Change.** Supervisor migrated from `langgraph.prebuilt.create_react_agent` to `langchain.agents.create_agent` (LangChain v1 LTS, released 2026-04-20). The deepagents internal runtime now wraps `create_agent` rather than `create_react_agent` (transitive — deepagents 0.5.x).

@@ -1,61 +1,36 @@
-"""Skill folder I/O — happy-path tests, no DB required."""
+"""Skill rendering — pure build_skill_bundle over DB-loaded skills (ADR-0010).
+
+Bodies live in Postgres now; skill_loader is a pure renderer, so these tests
+need no filesystem and no DB — they pass already-loaded skills directly.
+"""
 
 from __future__ import annotations
 
 import pytest
 
-from harness.skill_loader import (
-    build_skill_bundle,
-    delete_skill_folder,
-    load_skill,
-    write_skill_folder,
-)
+from harness.skill_loader import LoadedSkill, build_skill_bundle
 
 
-def test_write_then_load_roundtrip() -> None:
-    write_skill_folder(
-        "me",
-        "skill-1",
-        name="movie-taste",
-        description="The user's movie preferences",
-        version="1.0.0",
-        body="Prefers slow cinema. No horror.",
-        assets={"references/canon.md": "# Canon\n- Tarkovsky"},
+def _skill(name: str, body: str, **kw: object) -> LoadedSkill:
+    return LoadedSkill(
+        name=name,
+        description=kw.get("description", "desc"),  # type: ignore[arg-type]
+        version=kw.get("version", "1.0.0"),  # type: ignore[arg-type]
+        body=body,
+        assets=kw.get("assets", {}),  # type: ignore[arg-type]
     )
-    loaded = load_skill("me", "skill-1")
-    assert loaded.name == "movie-taste"
-    assert loaded.description == "The user's movie preferences"
-    assert loaded.version == "1.0.0"
-    assert "slow cinema" in loaded.body
-    assert loaded.assets["references/canon.md"].startswith("# Canon")
-
-
-def test_missing_skill_md_raises() -> None:
-    with pytest.raises(FileNotFoundError):
-        load_skill("me", "does-not-exist")
 
 
 def test_build_bundle_always_vs_discoverable() -> None:
-    write_skill_folder(
-        "me", "s-always",
-        name="always-skill",
+    always = _skill(
+        "always-skill",
+        "rule: be terse",
         description="loaded into every prompt",
-        version="1",
-        body="rule: be terse",
         assets={"refs/r.md": "ref body"},
     )
-    write_skill_folder(
-        "me", "s-disc",
-        name="disc-skill",
-        description="loaded on demand",
-        version="1",
-        body="rule: be verbose",
-    )
+    disc = _skill("disc-skill", "rule: be verbose", description="loaded on demand")
 
-    bundle = build_skill_bundle(
-        "me",
-        [("s-always", "always"), ("s-disc", "discoverable")],
-    )
+    bundle = build_skill_bundle([(always, "always"), (disc, "discoverable")])
 
     assert "be terse" in bundle.instruction_appendix
     assert "be verbose" not in bundle.instruction_appendix
@@ -64,11 +39,14 @@ def test_build_bundle_always_vs_discoverable() -> None:
     assert bundle.discoverable_tools[0].name == "load_skill_disc_skill"
 
 
-def test_delete_skill_folder() -> None:
-    write_skill_folder(
-        "me", "s-del",
-        name="del", description="x", version="1", body="bye",
+def test_always_skill_renders_metadata() -> None:
+    bundle = build_skill_bundle(
+        [(_skill("movie-taste", "Prefers slow cinema.", version="2.1"), "always")]
     )
-    delete_skill_folder("me", "s-del")
-    with pytest.raises(FileNotFoundError):
-        load_skill("me", "s-del")
+    assert "## Skill: movie-taste (v2.1)" in bundle.instruction_appendix
+    assert "slow cinema" in bundle.instruction_appendix
+
+
+def test_unknown_load_mode_raises() -> None:
+    with pytest.raises(ValueError):
+        build_skill_bundle([(_skill("x", "y"), "sometimes")])

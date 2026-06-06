@@ -206,6 +206,29 @@ export const updateSupervisorSettings = (body: Partial<SupervisorSettings>) =>
     body: JSON.stringify(body),
   });
 
+// ---- Prompt registry (ADR-0009) -------------------------------------------
+
+export interface PromptEntry {
+  key: string;
+  category: string;
+  description: string;
+  editable: boolean;
+  default_body: string;
+  body: string;
+  is_override: boolean;
+}
+export const listPrompts = () => call<PromptEntry[]>("/prompts");
+export const updatePrompt = (key: string, body: string) =>
+  call<{ key: string; is_override: boolean }>(
+    `/prompts/${encodeURIComponent(key)}`,
+    { method: "PATCH", body: JSON.stringify({ body }) },
+  );
+export const revertPrompt = (key: string) =>
+  call<{ key: string; is_override: boolean }>(
+    `/prompts/${encodeURIComponent(key)}`,
+    { method: "DELETE" },
+  );
+
 export interface ProviderInfo {
   id: string;
   name: string;

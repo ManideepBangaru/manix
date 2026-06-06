@@ -337,7 +337,8 @@ def test_skill_crud_roundtrip(client: TestClient) -> None:
     created = r.json()
     sid = created["id"]
     assert created["name"] == "route-test-skill-crud"
-    assert created["folder_path"]  # populated after second UPDATE inside create_skill
+    # Body lives in Postgres now (ADR-0010) — returned inline, no folder_path.
+    assert "Test skill" in created["body"]
 
     try:
         r = client.get(f"/skills/{sid}")
@@ -464,3 +465,104 @@ def test_list_builtin_tools(client: TestClient) -> None:
     r = client.get("/tools/builtin")
     assert r.status_code == 200
     assert isinstance(r.json(), list)
+
+
+# ---------------------------------------------------------------------------
+# /prompts — prompt registry CRUD (ADR-0009)
+# ---------------------------------------------------------------------------
+
+
+def test_list_prompts_includes_seeded_keys(client: TestClient) -> None:
+    r = client.get("/prompts")
+    assert r.status_code == 200
+    by_key = {p["key"]: p for p in r.json()}
+    # A representative key from each category should be seeded.
+    for key in (
+        "supervisor.router_base",
+        "supervisor.chitchat",
+        "thread.title",
+        "tool.ask_user.instruction",
+        "tool.web_search.description",
+        "schema.plan.mode",
+    ):
+        assert key in by_key, f"missing seeded prompt {key}"
+    assert by_key["supervisor.chitchat"]["is_override"] is False
+
+
+def test_prompt_override_save_and_revert(client: TestClient) -> None:
+    key = "supervisor.chitchat"
+    custom = "You are a custom front for the team. Be terse."
+    # Save an override.
+    r = client.patch(f"/prompts/{key}", json={"body": custom})
+    assert r.status_code == 200, r.text
+    assert r.json()["is_override"] is True
+    try:
+        got = client.get(f"/prompts/{key}").json()
+        assert got["body"] == custom
+        assert got["is_override"] is True
+        assert got["default_body"] != custom  # default still preserved
+    finally:
+        r = client.delete(f"/prompts/{key}")
+        assert r.status_code == 200
+        assert r.json()["is_override"] is False
+    # After revert, the resolved body is the default again.
+    assert client.get(f"/prompts/{key}").json()["is_override"] is False
+
+
+def test_prompt_empty_body_rejected(client: TestClient) -> None:
+    r = client.patch("/prompts/thread.title", json={"body": "   "})
+    assert r.status_code == 400
+
+
+def test_prompt_unknown_key_404(client: TestClient) -> None:
+    assert client.get("/prompts/does.not.exist").status_code == 404
+    assert client.patch("/prompts/does.not.exist", json={"body": "x"}).status_code == 404
+
+
+# ---------------------------------------------------------------------------
+# Build path — exercises subagent_factory._compile end to end (ADR-0009/0010).
+# This is the one path CRUD/unit tests don't reach: get_prompt fan-out
+# (ask_user instruction + description, default sub-sub-agent prompts), builtin
+# descriptions, default_subagents factory arity, the skills JOIN, and the
+# JSONB assets round-trip. Uses provider 'ollama' so construction +
+# create_deep_agent stay offline (no API key needed; never invokes the model).
+# ---------------------------------------------------------------------------
+
+
+async def test_build_subagent_smoke(client: TestClient) -> None:
+    from harness.db import get_engine
+    from harness.subagent_factory import build_subagent, invalidate_subagent
+
+    aid = client.post(
+        "/agents",
+        json=_agent_payload(name="build-smoke", provider="ollama", model="llama3.2"),
+    ).json()["id"]
+    sid = client.post(
+        "/skills",
+        json=_skill_payload(
+            name="build-smoke-skill",
+            assets={"refs/notes.md": "# Notes\n- remember this"},
+        ),
+    ).json()["id"]
+    try:
+        r = client.post(
+            f"/agents/{aid}/skills",
+            json={"agent_id": aid, "skill_id": sid, "load_mode": "always"},
+        )
+        assert r.status_code in (200, 201), r.text
+        r = client.post(f"/agents/{aid}/tools", json={"tool_name": "web_search"})
+        assert r.status_code in (200, 201), r.text
+
+        invalidate_subagent(aid)
+        # The sync TestClient bound the lru-cached async engine to its portal
+        # loop; rebind it to THIS test's loop so build_subagent's reads run on
+        # the same loop (otherwise: "Future attached to a different loop").
+        get_engine.cache_clear()
+        build = await build_subagent(aid)
+        assert build.graph is not None
+        assert build.name == "build-smoke"
+    finally:
+        invalidate_subagent(aid)
+        get_engine.cache_clear()  # let the portal-loop client calls rebind
+        client.delete(f"/agents/{aid}")
+        client.delete(f"/skills/{sid}")

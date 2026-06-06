@@ -43,7 +43,7 @@ from starlette.responses import Response
 from starlette.routing import Route
 
 from harness.checkpoint import get_checkpointer
-from harness.control_plane import agents, settings, skills, threads
+from harness.control_plane import agents, prompts, settings, skills, threads
 from harness.control_plane._helpers import ok
 from harness.logging_setup import configure_logging, get_logger
 from harness.migrate import run as run_migrations
@@ -72,6 +72,7 @@ _routes: list[Route] = [
     *skills.routes,
     *threads.routes,
     *settings.routes,
+    *prompts.routes,
 ]
 
 app = Starlette(routes=_routes, lifespan=lifespan)

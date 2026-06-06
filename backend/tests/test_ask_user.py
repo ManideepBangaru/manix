@@ -303,7 +303,7 @@ async def test_batch_cap_after_distinct_batches(monkeypatch: pytest.MonkeyPatch)
         )[1],
     )
 
-    tool = build_ask_user_tool()
+    tool = build_ask_user_tool("ask the user clarifying questions")
 
     with ask_user_context(call_id="cap-test", agent_name="t", agent_id="t-id"):
         # 1st batch — counted.
@@ -339,7 +339,7 @@ async def test_malformed_batch_does_not_consume_cap(
             {"answers": [{"selected": ["opt-0"]}]},
         )[1],
     )
-    tool = build_ask_user_tool()
+    tool = build_ask_user_tool("ask the user clarifying questions")
 
     with ask_user_context(call_id="recovery", agent_name="t", agent_id="t-id"):
         # Malformed: 1 option (under the 2-option minimum). Whole-batch reject.
@@ -366,7 +366,7 @@ async def test_validation_errors_reach_tool_result(
         "harness.tools.ask_user.interrupt",
         lambda _payload: {"answers": [{"selected": ["opt-0"]}]},
     )
-    tool = build_ask_user_tool()
+    tool = build_ask_user_tool("ask the user clarifying questions")
     with ask_user_context(call_id="val-test", agent_name="t", agent_id="t-id"):
         # Empty question text in the only question.
         out = await tool.ainvoke(

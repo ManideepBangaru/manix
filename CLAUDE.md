@@ -2,7 +2,7 @@
 
 A self-hosted multi-agent platform built on LangGraph + deepagents. Single user (solo mode) for v1, designed so that flipping it to a multi-tenant subscription model later is additive, not a rebuild.
 
-**Status:** Design locked at **v1.0**. Implementation pending.
+**Status:** Design locked at **v1.0**; **implemented and shipped through v1.7** (see `README.md` and the `ARCHITECTURE.md` design changelog). All agent-shaping prompts and skill bodies now live in Postgres (ADR-0009 / ADR-0010) — nothing is hardcoded, and edits hot-reload with no docker rebuild.
 **Source of truth:** Read `ARCHITECTURE.md` for the full design with rationale and diagrams. Read `DEFERRED.md` before touching anything that smells like it might be in scope — many things are intentionally postponed.
 
 ---

@@ -55,9 +55,11 @@ from harness.config import get_settings
 from harness.db import connection
 from harness.logging_setup import get_logger
 from harness.memory_client import get_user_profile_block, trigger_extract
+from harness.prompt_registry import get_prompt
 from harness.router_prompt import (
-    CHITCHAT_SYSTEM_PROMPT,
+    PLAN_SCHEMA_PROMPT_KEYS,
     PlanLLM,
+    build_plan_schema,
     build_router_system_prompt,
 )
 from harness.subagent_dispatch import invoke_subagent
@@ -308,10 +310,19 @@ async def build_supervisor(user_id: str | None = None) -> Any:
         model=settings["supervisor_model"],
         model_provider=_provider_for(settings["supervisor_model"]),
     )
-    router_model = model.with_structured_output(PlanLLM)
+    # Structured-output schema + router prompt are stitched from the prompt
+    # registry (Postgres) at build time — no prompt text is hardcoded. The
+    # supervisor cache (keyed on settings.updated_at + TTL) means we pay this
+    # once per build; /prompts edits bust the cache via invalidate_supervisor.
+    schema_descriptions = {
+        key: await get_prompt(key, user_id) for key in PLAN_SCHEMA_PROMPT_KEYS
+    }
+    router_model = model.with_structured_output(build_plan_schema(schema_descriptions))
     checkpointer = await get_checkpointer()
 
+    router_base = await get_prompt("supervisor.router_base", user_id)
     router_system = build_router_system_prompt(
+        base=router_base,
         routing_prompt_extra=settings["routing_prompt"] or "",
         registry=[(b.name, b.description) for b in builds],
     )
@@ -422,10 +433,11 @@ async def build_supervisor(user_id: str | None = None) -> Any:
         # returns ``""`` if the memory server is unreachable; chitchat then
         # behaves exactly as it did pre-Step-4.
         profile_block = await get_user_profile_block(user_id)
+        chitchat_prompt = await get_prompt("supervisor.chitchat", user_id)
         system_content = (
-            f"{profile_block}\n{CHITCHAT_SYSTEM_PROMPT}"
+            f"{profile_block}\n{chitchat_prompt}"
             if profile_block
-            else CHITCHAT_SYSTEM_PROMPT
+            else chitchat_prompt
         )
         # Stream the reply via ``astream`` so the frontend receives per-chunk
         # ``AIMessageChunk`` deltas through LangGraph's ``messages`` stream

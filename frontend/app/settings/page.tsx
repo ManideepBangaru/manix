@@ -10,6 +10,7 @@ import {
   type SupervisorSettings,
 } from "@/lib/control-plane";
 import { toast } from "@/components/ui/Toast";
+import PromptsPanel from "@/components/admin/PromptsPanel";
 import { useTweaks } from "@/components/admin/TweaksProvider";
 import type { Accent, ChatStyle, Density, FontMono, FontSans, Theme } from "@/components/admin/TweaksProvider";
 
@@ -221,6 +222,8 @@ export default function SettingsPage() {
               </div>
             </div>
           </section>
+
+          <PromptsPanel />
 
           <section className="rf-settings-section">
             <h3>Providers</h3>

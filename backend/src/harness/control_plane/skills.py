@@ -1,24 +1,46 @@
-"""CRUD on skills. Filesystem is the source of truth; DB is the index."""
+"""CRUD on skills. Postgres is the source of truth — body + assets live in the
+``skills`` row (ADR-0010); there is no filesystem dependency."""
 
 from __future__ import annotations
 
-import asyncio
+import json
 
 from sqlalchemy import text
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
 
-from harness.config import get_settings
 from harness.control_plane._helpers import current_user_id, err, ok, parse_body
 from harness.db import connection, transaction
 from harness.logging_setup import get_logger
 from harness.models import SkillCreate
-from harness.skill_loader import delete_skill_folder, load_skill, write_skill_folder
 from harness.subagent_factory import invalidate_subagent
 from harness.supervisor import invalidate_supervisor
 
 log = get_logger(__name__)
+
+
+async def _invalidate_attached_agents(conn, skill_id: str) -> list[dict[str, str]]:
+    """Bump version + collect owners of every agent that attaches this skill.
+
+    The skill body is baked into the compiled deepagent at build time, so any
+    change (edit OR delete) must bump those agents' versions and bust the
+    caches. Returns the affected (id, owner_id) rows for cache invalidation by
+    the caller (outside the transaction).
+    """
+    return list(
+        (
+            await conn.execute(
+                text(
+                    "UPDATE agent_configs SET version = version + 1 "
+                    "WHERE id IN (SELECT agent_id FROM agent_skills "
+                    "             WHERE skill_id = :s) "
+                    "RETURNING id::text, owner_id"
+                ),
+                {"s": skill_id},
+            )
+        ).mappings().all()
+    )
 
 
 async def list_skills(request: Request) -> Response:
@@ -26,7 +48,11 @@ async def list_skills(request: Request) -> Response:
     async with connection() as conn:
         rows = (
             await conn.execute(
-                text("SELECT * FROM skills WHERE owner_id = :u ORDER BY name"),
+                text(
+                    "SELECT id, owner_id, name, description, version, "
+                    "created_at, updated_at FROM skills "
+                    "WHERE owner_id = :u ORDER BY name"
+                ),
                 {"u": user_id},
             )
         ).mappings().all()
@@ -45,9 +71,9 @@ async def create_skill(request: Request) -> Response:
             await conn.execute(
                 text(
                     """
-                    INSERT INTO skills (owner_id, name, description, version, folder_path)
-                    VALUES (:u, :n, :d, :v, :p)
-                    RETURNING *
+                    INSERT INTO skills (owner_id, name, description, version, body, assets)
+                    VALUES (:u, :n, :d, :v, :body, CAST(:assets AS JSONB))
+                    RETURNING id, owner_id, name, description, version, created_at, updated_at
                     """
                 ),
                 {
@@ -55,26 +81,12 @@ async def create_skill(request: Request) -> Response:
                     "n": body.name,
                     "d": body.description,
                     "v": body.version,
-                    "p": "",  # filled after we know the id
+                    "body": body.body,
+                    "assets": json.dumps(body.assets or {}),
                 },
             )
         ).mappings().first()
-        skill_id = str(row["id"])
-        folder = await asyncio.to_thread(
-            write_skill_folder,
-            user_id,
-            skill_id,
-            name=body.name,
-            description=body.description,
-            version=body.version,
-            body=body.body,
-            assets=body.assets,
-        )
-        await conn.execute(
-            text("UPDATE skills SET folder_path = :p WHERE id = :id"),
-            {"p": str(folder), "id": skill_id},
-        )
-    return ok({**dict(row), "folder_path": str(folder)}, 201)
+    return ok({**dict(row), "body": body.body, "assets": body.assets}, 201)
 
 
 async def get_skill(request: Request) -> Response:
@@ -89,13 +101,9 @@ async def get_skill(request: Request) -> Response:
         ).mappings().first()
     if row is None:
         return err("not found", 404)
-    try:
-        loaded = await asyncio.to_thread(load_skill, user_id, sid)
-        return ok(
-            {**dict(row), "body": loaded.body, "assets": loaded.assets}
-        )
-    except FileNotFoundError:
-        return ok({**dict(row), "body": "", "assets": {}})
+    out = dict(row)
+    out["assets"] = dict(out.get("assets") or {})
+    return ok(out)
 
 
 async def update_skill(request: Request) -> Response:
@@ -112,9 +120,10 @@ async def update_skill(request: Request) -> Response:
                 text(
                     """
                     UPDATE skills
-                       SET name = :n, description = :d, version = :v
+                       SET name = :n, description = :d, version = :v,
+                           body = :body, assets = CAST(:assets AS JSONB)
                      WHERE id = :id AND owner_id = :u
-                     RETURNING *
+                     RETURNING id, owner_id, name, description, version, created_at, updated_at
                     """
                 ),
                 {
@@ -123,37 +132,14 @@ async def update_skill(request: Request) -> Response:
                     "n": body.name,
                     "d": body.description,
                     "v": body.version,
+                    "body": body.body,
+                    "assets": json.dumps(body.assets or {}),
                 },
             )
         ).mappings().first()
         if row is None:
             return err("not found", 404)
-        await asyncio.to_thread(
-            write_skill_folder,
-            user_id,
-            sid,
-            name=body.name,
-            description=body.description,
-            version=body.version,
-            body=body.body,
-            assets=body.assets,
-        )
-        # Skill body is baked into the compiled deepagent system prompt at
-        # build time, so every agent that attaches this skill must bump its
-        # version. The bump invalidates the subagent factory cache on next
-        # build_subagent() and signals lock-config-per-thread drift to any
-        # in-flight thread so the UI can prompt for a fresh chat.
-        affected = (
-            await conn.execute(
-                text(
-                    "UPDATE agent_configs SET version = version + 1 "
-                    "WHERE id IN (SELECT agent_id FROM agent_skills "
-                    "             WHERE skill_id = :s) "
-                    "RETURNING id::text, owner_id"
-                ),
-                {"s": sid},
-            )
-        ).mappings().all()
+        affected = await _invalidate_attached_agents(conn, sid)
     for r in affected:
         invalidate_subagent(r["id"])
         invalidate_supervisor(r["owner_id"])
@@ -163,25 +149,40 @@ async def update_skill(request: Request) -> Response:
         owner=user_id,
         bumped_agents=[r["id"] for r in affected],
     )
-    return ok(dict(row))
+    return ok({**dict(row), "body": body.body, "assets": body.assets})
 
 
 async def delete_skill(request: Request) -> Response:
     sid = request.path_params["id"]
     user_id = current_user_id(request)
     async with transaction() as conn:
-        result = await conn.execute(
+        # Verify ownership first so we don't bump agents for a skill we won't delete.
+        owned = (
+            await conn.execute(
+                text("SELECT 1 FROM skills WHERE id = :id AND owner_id = :u"),
+                {"id": sid, "u": user_id},
+            )
+        ).first()
+        if owned is None:
+            return err("not found", 404)
+        # Bump/collect attached agents BEFORE the delete cascades agent_skills,
+        # so a deleted skill never lingers in a cached graph and then crashes on
+        # rebuild (the v1 bug this fixes — delete used to skip invalidation).
+        affected = await _invalidate_attached_agents(conn, sid)
+        await conn.execute(
             text("DELETE FROM skills WHERE id = :id AND owner_id = :u"),
             {"id": sid, "u": user_id},
         )
-    if result.rowcount == 0:
-        return err("not found", 404)
-    await asyncio.to_thread(delete_skill_folder, user_id, sid)
+    for r in affected:
+        invalidate_subagent(r["id"])
+        invalidate_supervisor(r["owner_id"])
+    log.info(
+        "skill.deleted",
+        skill_id=sid,
+        owner=user_id,
+        bumped_agents=[r["id"] for r in affected],
+    )
     return ok({"deleted": sid})
-
-
-# Sanity touch — silence the unused-import linter if ever pruned.
-_ = get_settings
 
 
 routes: list[Route] = [

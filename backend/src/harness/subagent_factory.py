@@ -27,11 +27,15 @@ from sqlalchemy import text
 from harness.config import get_settings
 from harness.db import connection
 from harness.logging_setup import get_logger
-from harness.skill_loader import build_skill_bundle
-from harness.tools.ask_user import INSTRUCTION_BLOCK as ASK_USER_INSTRUCTIONS
+from harness.prompt_registry import get_prompt
+from harness.skill_loader import LoadedSkill, build_skill_bundle
 from harness.tools.ask_user import build_ask_user_tool
-from harness.tools.builtin import resolve_builtin_tools
-from harness.tools.defaults import default_subagents
+from harness.tools.builtin import builtin_descriptions, resolve_builtin_tools
+from harness.tools.defaults import (
+    DEFAULT_SUBSUBAGENT_PROMPT_KEYS,
+    DEFAULT_SUBSUBAGENT_TOOLS,
+    default_subagents,
+)
 
 log = get_logger(__name__)
 
@@ -144,8 +148,10 @@ async def _load_agent_full(agent_id: str) -> dict[str, Any] | None:
         skills = (
             await conn.execute(
                 text(
-                    "SELECT skill_id::text AS skill_id, load_mode "
-                    "FROM agent_skills WHERE agent_id = :id"
+                    "SELECT s.id::text AS skill_id, ax.load_mode, "
+                    "s.name, s.description, s.version, s.body, s.assets "
+                    "FROM agent_skills ax JOIN skills s ON s.id = ax.skill_id "
+                    "WHERE ax.agent_id = :id"
                 ),
                 {"id": agent_id},
             )
@@ -180,7 +186,18 @@ async def _load_agent_full(agent_id: str) -> dict[str, Any] | None:
 
         return {
             **dict(row),
-            "skills": [(r["skill_id"], r["load_mode"]) for r in skills],
+            "skills": [
+                {
+                    "skill_id": r["skill_id"],
+                    "load_mode": r["load_mode"],
+                    "name": r["name"],
+                    "description": r["description"],
+                    "version": r["version"],
+                    "body": r["body"] or "",
+                    "assets": dict(r["assets"] or {}),
+                }
+                for r in skills
+            ],
             "mcps": [dict(r) for r in mcps],
             "builtins": [(r["tool_name"], dict(r["config"] or {})) for r in builtins],
             "sub_subagents": [
@@ -291,11 +308,38 @@ def _wrap_tool(tool: BaseTool, agent_name: str) -> BaseTool:
 
 
 async def _compile(cfg: dict[str, Any]) -> Any:
-    # 1. Skills → instruction appendix + VFS files + discoverable tools
-    bundle = build_skill_bundle(cfg["owner_id"], cfg["skills"])
+    owner_id = cfg.get("owner_id")
 
-    # 2. Tools: builtin + MCP + discoverable skill loaders
-    builtin_tools = resolve_builtin_tools(cfg["builtins"])
+    # 1. Skills → instruction appendix + VFS files + discoverable tools.
+    # Bodies were fetched from Postgres in _load_agent_full (ADR-0010); build
+    # LoadedSkill objects from them — no filesystem access.
+    loaded_skills = [
+        (
+            LoadedSkill(
+                name=s["name"],
+                description=s["description"],
+                version=s["version"],
+                body=s["body"],
+                assets=dict(s["assets"] or {}),
+            ),
+            s["load_mode"],
+        )
+        for s in cfg["skills"]
+    ]
+    bundle = build_skill_bundle(loaded_skills)
+
+    # 2. Tools: builtin + MCP + discoverable skill loaders. Builtin tool
+    # descriptions are resolved from the prompt registry (per-owner override →
+    # global default) — no tool description is hardcoded. Resolve for both the
+    # agent's own builtins and any sub-sub-agent builtins in one fetch.
+    sub_subagents = cfg.get("sub_subagents") or []
+    needed_builtins = (
+        {name for name, _ in cfg["builtins"]}
+        | {t for ss in sub_subagents for t in (ss.get("tools") or [])}
+        | set(DEFAULT_SUBSUBAGENT_TOOLS)  # the fixed research-agent/summarizer tools
+    )
+    desc_map = await builtin_descriptions(needed_builtins, owner_id or "")
+    builtin_tools = resolve_builtin_tools(cfg["builtins"], desc_map)
     mcp_tools = await _build_mcp_tools(cfg["mcps"])
     tools: list[BaseTool] = [*builtin_tools, *mcp_tools, *bundle.discoverable_tools]
 
@@ -310,17 +354,19 @@ async def _compile(cfg: dict[str, Any]) -> Any:
     # See docs/adr/0007-ask-user-hitl-via-builtin-tool.md.
     ask_user_on = bool(cfg.get("ask_user_enabled", True))
     if ask_user_on:
-        tools = [build_ask_user_tool(), *tools]
+        ask_user_desc = await get_prompt("tool.ask_user.description", owner_id)
+        tools = [build_ask_user_tool(ask_user_desc), *tools]
 
     # 4. Compose final instructions
     instructions = cfg["system_prompt"].strip()
     if bundle.instruction_appendix:
         instructions = f"{instructions}\n\n{bundle.instruction_appendix}".strip()
     if ask_user_on:
-        # Strategy block teaches the model *when* (and when not) to ask.
-        # Lives in tools.ask_user.INSTRUCTION_BLOCK so the rule and the
-        # tool stay co-located — change one, you'll see the other.
-        instructions = f"{instructions}\n\n{ASK_USER_INSTRUCTIONS}".strip()
+        # Strategy block teaches the model *when* (and when not) to ask. It
+        # lives in the prompt registry (key ``tool.ask_user.instruction``) so
+        # it can be edited at runtime with no rebuild.
+        ask_user_instructions = await get_prompt("tool.ask_user.instruction", owner_id)
+        instructions = f"{instructions}\n\n{ask_user_instructions}".strip()
 
     # 5. Build the deepagent
     # `nostream` tag keeps subagent answer tokens out of the outer messages
@@ -350,11 +396,17 @@ async def _compile(cfg: dict[str, Any]) -> Any:
     # top-level run, which is what was creating ghost rows in the sidebar.
     # Refs: https://docs.langchain.com/oss/python/langchain/multi-agent/subagents#checkpointing-and-state-inspection
     #       https://docs.langchain.com/oss/python/langgraph/use-subgraphs#subgraph-persistence
+    # Default sub-sub-agent prompts/descriptions come from the registry too.
+    ss_prompts = {
+        key: await get_prompt(key, owner_id) for key in DEFAULT_SUBSUBAGENT_PROMPT_KEYS
+    }
     graph = create_deep_agent(
         tools=tools,
         system_prompt=instructions,
         model=model,
-        subagents=_merge_sub_subagents(default_subagents(), cfg.get("sub_subagents") or []),
+        subagents=_merge_sub_subagents(
+            default_subagents(desc_map, ss_prompts), sub_subagents, desc_map
+        ),
     )
 
     # Preload virtual filesystem files via the deepagent's "files" state slot.
@@ -367,13 +419,15 @@ async def _compile(cfg: dict[str, Any]) -> Any:
 def _merge_sub_subagents(
     defaults: list[dict[str, Any]],
     user: list[dict[str, Any]],
+    descriptions: dict[str, str],
 ) -> list[dict[str, Any]]:
     """Combine built-in defaults with user-configured sub-sub-agents.
 
     User entries override defaults on name collision (e.g. user redefines
     "research-agent"). Tool names are resolved via the builtin REGISTRY at
     this point — unknown names are silently dropped to avoid crashing the
-    parent agent on a stale config.
+    parent agent on a stale config. ``descriptions`` carries the registry-
+    sourced LLM-facing tool descriptions for any builtins these agents use.
     """
     user_compiled: list[dict[str, Any]] = []
     user_names: set[str] = set()
@@ -383,7 +437,7 @@ def _merge_sub_subagents(
             continue
         user_names.add(name)
         tool_names: list[str] = list(entry.get("tools") or [])
-        resolved = resolve_builtin_tools([(t, {}) for t in tool_names])
+        resolved = resolve_builtin_tools([(t, {}) for t in tool_names], descriptions)
         if name in {d.get("name") for d in defaults}:
             log.warning("sub_subagent.override_default", name=name)
         user_compiled.append(

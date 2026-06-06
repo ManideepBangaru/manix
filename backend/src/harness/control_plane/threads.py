@@ -31,16 +31,9 @@ from starlette.routing import Route
 from harness.control_plane._helpers import current_user_id, err, ok
 from harness.db import connection
 from harness.logging_setup import get_logger
+from harness.prompt_registry import get_prompt
 
 log = get_logger(__name__)
-
-_TITLE_SYSTEM = (
-    "You generate short, descriptive titles for chat threads. "
-    "Given the user's first message, reply with a 3-6 word title — "
-    "no quotes, no trailing punctuation, no preamble. "
-    "Use Title Case."
-)
-
 
 @lru_cache(maxsize=1)
 def _client() -> LangGraphClient:
@@ -221,10 +214,11 @@ async def title_thread(request: Request) -> Response:
 
     snippet = message[:600]
     try:
+        title_system = await get_prompt("thread.title", current_user_id(request))
         model = _title_model()
         result = await model.ainvoke(
             [
-                {"role": "system", "content": _TITLE_SYSTEM},
+                {"role": "system", "content": title_system},
                 {"role": "user", "content": snippet},
             ]
         )

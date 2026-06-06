@@ -105,9 +105,6 @@ services:
       # Map host :2024 → container :8000 so the frontend's existing
       # NEXT_PUBLIC_API_URL keeps working.
       - "2024:8000"
-    volumes:
-      # Persist user-authored skill folders across container restarts.
-      - ./backend/data/skills:/deps/harness/data/skills
     extra_hosts:
       # Required on Linux to reach the host's Ollama. No-op on Mac/Windows.
       - "host.docker.internal:host-gateway"

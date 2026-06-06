@@ -239,6 +239,43 @@ Supervisor prompt is updated to "always call `find_agent` first if you're unsure
 
 ---
 
+## Future — Cross-process cache invalidation (multi-replica instant propagation)
+
+**Why deferred.** The harness keeps in-process caches: the subagent graph cache
+(`subagent_factory._cache`, keyed on `(agent_id, version)`), the supervisor
+graph cache (keyed on `user_supervisor_settings.updated_at`), and the prompt
+registry cache (`prompt_registry._cache`, TTL + explicit invalidation). On a
+single backend process every write invalidates synchronously, so edits to
+agents, skills (ADR-0010), and prompts (ADR-0009) take effect on the next turn.
+
+Correctness across replicas already holds for anything tied to a version/stamp:
+`build_subagent` reads `version` fresh from the DB every call and rebuilds on
+mismatch, and the supervisor cache keys on `updated_at`. The genuine gap is
+prompt-registry keys with **no** associated version bump (e.g. `thread.title`):
+on a *second* replica that hasn't been written to, the only thing that refreshes
+its prompt cache is the TTL (≤60s). So today multi-replica propagation is
+"correct, ≤60s" rather than "instant".
+
+This is the single-process assumption flagged in `ASSESSMENT.md` §4b — tracked
+here so it's a known follow-up, not a surprise in production.
+
+**Trigger.** Running more than one backend replica AND a sub-TTL propagation
+delay on a prompt edit is observed/unacceptable; or the same applies to agent/
+skill edits once those caches are shown to lag under a load balancer.
+
+**Plan.** Add a pub/sub invalidation bus. Two viable backends:
+1. **Postgres `LISTEN/NOTIFY`** — the write handlers `NOTIFY cache_invalidate,
+   '<kind>:<id|key>:<owner>'`; each replica `LISTEN`s and pops the matching
+   in-process cache entry. No new infra.
+2. **Redis pub/sub** — Redis is already in the stack (run-stream pub/sub).
+   Publish the same invalidation messages on a dedicated channel.
+Wire `invalidate_subagent` / `invalidate_supervisor` / `invalidate_prompt` to
+also broadcast; on receipt, call the local pop. Keep the TTL as the backstop.
+
+**Schema hooks.** None — both mechanisms are runtime-only.
+
+---
+
 ## How to use this file
 
 When the owner asks to add a feature, check this file first. If it's listed:
