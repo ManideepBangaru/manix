@@ -21,6 +21,7 @@ class Settings(BaseModel):
     langsmith_project: str
     memory_server_url: str
     memory_server_bearer_token: str
+    autoseed_agent_if_empty: bool
 
 
 @lru_cache(maxsize=1)
@@ -78,4 +79,11 @@ def get_settings() -> Settings:
         memory_server_bearer_token=os.environ.get(
             "MEMORY_SERVER_BEARER_TOKEN", ""
         ),
+        # On first boot, seed one general-purpose agent if the owner has none
+        # (and a cloud provider key is set) so /chat works immediately. Set to
+        # false once you've curated your own agents. See harness/seed.py.
+        autoseed_agent_if_empty=os.environ.get(
+            "HARNESS_AUTOSEED_AGENT_IF_EMPTY", "true"
+        ).lower()
+        in {"1", "true", "yes"},
     )

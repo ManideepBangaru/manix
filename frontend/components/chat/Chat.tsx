@@ -5,13 +5,13 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { env } from "@/lib/env";
 import { titleThread } from "@/lib/control-plane";
 import { toast } from "@/components/ui/Toast";
-import { Icons } from "@/components/icons";
 import { Composer } from "./Composer";
 import { MessageBubble, type DisplayMessage, type SiblingNav } from "./MessageBubble";
 import { HitlApprovalCard, type ToolApprovalPayload } from "./HitlApprovalCard";
 import { AskUserCard, isAskUser, type AskUserPayload } from "./AskUserCard";
 import { ActivityPanel } from "./ActivityPanel";
 import { ConfigDriftBanner } from "./ConfigDriftBanner";
+import { ChatEmptyState } from "./ChatEmptyState";
 import { useActivityStream } from "./useActivityStream";
 import type { ActivityLogEntry, ActivityTimeline } from "./activityReducer";
 
@@ -318,7 +318,7 @@ export function Chat({ threadId }: Props) {
         <div key={threadId ?? "new"} className="fade-in rf-chat-inner">
           <ConfigDriftBanner threadId={threadId} />
           {showInitialSkeleton ? <ThreadLoadingSkeleton /> : null}
-          {showEmpty ? <EmptyHero /> : null}
+          {showEmpty ? <ChatEmptyState /> : null}
 
           {messages.map((m, i) => {
             const isUser = m.role === "user";
@@ -423,42 +423,6 @@ export function Chat({ threadId }: Props) {
         <div className="rf-composer-inner">
           <Composer onSend={send} disabled={stream.isLoading || interruptPending} />
         </div>
-      </div>
-    </div>
-  );
-}
-
-function EmptyHero() {
-  const suggestions = [
-    { icon: Icons.Tool, title: "Trace a backend regression", sub: "Engineer reads the repo, follows the call graph, proposes a patch." },
-    { icon: Icons.Stack, title: "Query the warehouse", sub: "Analyst opens a read-only session, writes SQL, charts the result." },
-    { icon: Icons.Sparkle, title: "Research a topic with citations", sub: "Researcher does the deep web reads. You get a summary with footnotes." },
-    { icon: Icons.Paper, title: "Draft an internal doc", sub: "Writer turns your notes into a structured first draft with sections." },
-  ];
-  return (
-    <div className="rf-empty">
-      <div className="rf-empty-hero">
-        <div className="rf-empty-icon">
-          <Icons.Sparkle size={26} />
-        </div>
-        <h1>What should we work on?</h1>
-        <p className="sub">The supervisor will pick a subagent and brief them. You stay in the loop and approve anything risky.</p>
-      </div>
-      <div className="rf-suggest-grid">
-        {suggestions.map((s) => (
-          <div key={s.title} className="rf-suggest">
-            <span className="rf-suggest-icon"><s.icon size={14} /></span>
-            <span>
-              <span className="title">{s.title}</span>
-              <div className="sub">{s.sub}</div>
-            </span>
-          </div>
-        ))}
-      </div>
-      <div className="rf-empty-foot">
-        <span>Manix routes to your subagents</span>
-        <span className="dotsep" />
-        <span><kbd>⌘K</kbd> for everything</span>
       </div>
     </div>
   );

@@ -112,12 +112,24 @@ without one — sign up at https://smith.langchain.com).
 
 ```bash
 git clone <this repo> manix && cd manix
+make setup          # interactive: scaffolds .env, prompts for keys, launches
+```
+
+`make setup` checks Docker, creates `.env` from the template, prompts for the
+keys that matter (LangSmith required; a provider key recommended), generates a
+random memory bearer token, and offers to bring the stack up. Re-running it is
+safe — it keeps values you've already set.
+
+Prefer to do it by hand? The manual path still works:
+
+```bash
 cp .env.example .env
 # Edit .env — REQUIRED:
 #   - LANGSMITH_API_KEY  (free; production runtime won't boot without it)
 #   - ANTHROPIC_API_KEY  (default supervisor model)
 # Optional: OPENAI_API_KEY, GOOGLE_API_KEY.
 
+make doctor         # optional preflight: Docker, .env, keys, ports, Ollama
 docker compose up --build
 ```
 
@@ -136,12 +148,22 @@ Services:
 - **Redis:** internal only (no host port exposed)
 
 First-run flow:
-1. Open http://localhost:3000 — redirects to `/chat`. The thread list will
-   be empty.
-2. Go to `/agents` → **+ New agent**. Pick a provider whose key you set,
-   give it a name (e.g. `movie-recommender`), a system prompt, save.
-3. Open the saved agent and attach skills / MCP servers / builtin tools.
-4. Back to `/chat` → talk. The supervisor will pick your agent.
+1. Open http://localhost:3000 — redirects to `/chat`. If a cloud provider key
+   is set, Manix has already **autoseeded a general-purpose `assistant` agent**
+   on first boot, so you can just start talking. (Disable with
+   `HARNESS_AUTOSEED_AGENT_IF_EMPTY=false`.)
+2. The empty chat doubles as an onboarding gate: with **no provider key** it
+   tells you to set one; with a key but **no agents** it links you to create
+   your first agent.
+3. Want more / specialized agents? Go to `/agents` → **+ New agent**. Pick a
+   provider whose key you set, give it a name (e.g. `movie-recommender`), a
+   description (the supervisor routes on it), and a system prompt, then save.
+4. Open a saved agent to attach skills / MCP servers / builtin tools.
+5. Back to `/chat` → talk. The supervisor picks the right agent per message.
+
+> **Ollama-only?** Autoseed is skipped (we can't verify at boot that a local
+> model is pulled), so the onboarding gate sends you to create the agent
+> yourself and pick **Ollama** in the form.
 
 ---
 
