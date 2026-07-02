@@ -204,36 +204,83 @@ CREATE INDEX doc_int_embedding
 
 Each step has a definition of done. Don't move on until DoD is green.
 
-### Step 1 — Bootstrap the MCP server (Tier 2 read-only)
+### Step 1 — Bootstrap the MCP server (Tier 2 read + write)
 
-**Goal:** memory server runs, holds your facts, Claude Desktop can read them.
+**Goal:** memory server runs, holds your facts, any MCP client can both
+**read** and **write** Tier 2 facts. The tell-once-remember-forever loop
+is closed end-to-end from Day 1, without depending on the extractor
+(Step 6) or the harness (Step 4).
 
-- [ ] `uv init memory-server`; add `fastmcp`, `psycopg[binary]`, `pgvector`, `openai` (embeddings).
-- [ ] Spin up Postgres locally with `pgvector` extension.
-- [ ] Define namespace schema (Tier 2 table).
-- [ ] Implement `recall_user_facts` MCP tool.
-- [ ] Implement `memory://user/profile` resource.
-- [ ] Manually seed 5–10 facts about yourself.
-- [ ] Wire bearer-token auth from env var.
-- [ ] Point Claude Desktop's MCP config at `http://localhost:8765/mcp`.
+- [ ] `uv init memory-server`; add `fastmcp`, `psycopg[binary]`, `pgvector`.
+  (No `openai` yet — embeddings deferred to Step 2 per §6 D3.)
+- [ ] Spin up Postgres via `docker-compose.yml`. Use the
+  `pgvector/pgvector:pg16` image. Init script creates two databases
+  (`harness`, `memory`) and runs `CREATE EXTENSION vector` in `memory`
+  (per §6 D8).
+- [ ] Define namespace schema (`semantic_facts` table for Tier 2;
+  `procedural_overlays` empty hook table for Tier 4).
+- [ ] Implement **read** tool: `recall_user_facts(scope?, agent_id?)`.
+- [ ] Implement **write** tool: `record_fact(scope, agent_id?, fact, confidence?)`.
+  Writes a row with `superseded_by = NULL`. Idempotent on exact-text
+  duplicates (skip insert + return existing id). This is what makes the
+  loop closeable — without a write tool, no LLM client can persist what
+  the owner says in conversation.
+- [ ] Implement `memory://user/profile` resource. Its body has **two
+  sections**:
 
-**DoD (gate):** MCP Inspector
+  ```
+  # What you know about the user
+  - <fact 1>
+  - <fact 2>
+  ...
+
+  # How to update what you know
+  When you learn a new fact about the user during this conversation
+  (their name, preferences, work context, recurring constraints), call:
+    record_fact(scope="global", fact="<the new fact>")
+  Do NOT re-record facts already listed above.
+  ```
+
+  The write-instruction half is what nudges Claude Desktop (and any
+  other LLM client) to actually call `record_fact` when the owner
+  introduces themselves or shares a preference. Without this preamble,
+  the tool exists but goes unused.
+- [ ] Manually seed 5–10 facts about yourself via psql (still useful as
+  starter data — gets the resource non-empty on first attach).
+- [ ] Wire bearer-token auth from env var. `owner_user_id` is derived
+  from the token, never from a tool argument.
+- [ ] Point Claude Desktop's MCP config at `http://localhost:8765/mcp`
+  (bonus surface; not the proof gate).
+
+**DoD (gate):** all of the following pass via MCP Inspector
 (`npx @modelcontextprotocol/inspector`) connected to
-`http://localhost:8765/mcp` lists the `recall_user_facts` tool and the
-`memory://user/profile` resource; calling the tool with the seeded
-namespace returns the facts; reading the resource returns the assembled
-profile prompt block.
+`http://localhost:8765/mcp`:
 
-**DoD (bonus / not a gate):** Claude Desktop attaches `memory://user/profile`
-and answers "what do you know about me?" from those facts. If your
-Claude.ai plan tier and Desktop version support remote HTTP MCP integrations,
-this should also pass — but it is **not** the proof gate for Step 1. The
-Inspector check is. See ADR-0003.
+1. Inspector lists `recall_user_facts`, `record_fact`, and the
+   `memory://user/profile` resource.
+2. Reading the resource returns the assembled profile (seeded facts +
+   the write-instructions section).
+3. Calling `recall_user_facts(scope="global")` returns the seeded
+   facts.
+4. **Write-loop test:** call `record_fact(scope="global", fact="The
+   owner prefers terse responses")`. Re-read the resource. The new
+   fact appears. Restart the memory-server container.
+   Re-read the resource. The new fact is still there.
 
-**This step is independently useful.** Even before the harness exists, any
-MCP-speaking client that supports remote HTTP MCPs can read your seeded
-facts. Inspector proves that surface is real; Claude Desktop is the first
-end-user demo of it.
+**DoD (bonus / not a gate):** Claude Desktop attaches
+`memory://user/profile`, you tell it "my name is X" in one thread, you
+open a new thread the next day and ask "what do you know about me?" —
+the name comes back. This is the cross-thread persistence loop that
+the owner asked about. It works iff (a) Claude.ai plan tier supports
+remote HTTP MCP integrations, and (b) Claude chooses to call
+`record_fact` when given the write instruction in the resource. See
+ADR-0003.
+
+**This step is independently useful — including the write half.** Even
+before the harness exists, any MCP-speaking client with the resource
+attached can both read your facts and persist new ones across threads.
+Inspector proves the surface is real and durable; Claude Desktop is
+the first end-user demo of the full tell-once-remember-forever loop.
 
 ### Step 2 — Episodic + document feedback (Tier 3)
 
