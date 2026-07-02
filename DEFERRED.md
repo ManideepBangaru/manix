@@ -169,6 +169,38 @@ Supervisor prompt is updated to "always call `find_agent` first if you're unsure
 
 **Status.** Rebuilt as a standalone MCP server (`apps/memory-server/`), not an embedded LangGraph `Store`. See [ADR-0001](docs/adr/0001-memory-as-standalone-mcp-server.md) and [docs/plans/memory-architecture-plan.md](docs/plans/memory-architecture-plan.md). Steps 1–4 shipped; Step 6 in progress; Step 5 (document feedback UI) deferred — see entry below.
 
+### `forget` / preference-reset tool on memory-server
+
+**Why deferred.** "Reset my preferences" surfaced as a real user request
+(2026-07-02 dogfooding), but the memory-server tool surface has no deletion
+primitive — only `recall_*`, `record_document_interaction`,
+`update_document_feedback`, `extract_now`. The existing
+**supersede-on-conflict** machinery already gives recalibration workable
+semantics for free: fresh answers recorded via post-turn extraction outrank
+contradicting old facts, and default reads filter superseded rows. The
+movie skill now leans on that (calibration fires on explicit recalibration
+requests and tells the user new preferences take precedence). True deletion
+adds design weight — bulk vs. per-fact scope, Tier-3 document interactions
+vs. Tier-2 facts, tombstones vs. hard delete, and how embeddings of
+"forgotten" recommendations should affect `recall_similar_documents`.
+
+**Trigger.** Supersede proves insufficient in practice: a user wants facts
+*gone* rather than outranked (privacy-shaped requests, "forget my old
+profile entirely"), or stale superseded facts measurably pollute
+similarity recall, or recalibration flows leave contradictory fact pairs
+that confuse extraction confidence.
+
+**Plan.** Add `forget_facts(scope, agent_id?, fact_ids? | all: bool)` to
+memory-server: soft-delete via a `deleted_at` column (tombstone — keeps
+audit trail, excluded from every read path including similarity search).
+Optionally `forget_documents(agent_id, before?)` for Tier-3. The movie
+skill's recalibration path then calls it when the user says "reset", before
+running the calibration batch. Owner-scoped via bearer token like every
+other tool; never callable cross-tenant.
+
+**Schema hooks.** None yet — `deleted_at` columns are additive when this
+lands.
+
 ### Step 5 — Document feedback UI in the harness
 
 **Why deferred.** Bundles four sub-deliverables (file upload, chat-side document summarisation, like/dislike/neutral chip wiring with a control-plane route per ADR-0002, and next-turn retrieval) that are all frontend-shaped. None of them block Step 6 (background extractor), and the memory-server tool surface that this step would have driven (`record_document_interaction`, `update_document_feedback`, `recall_recent_documents`, `recall_similar_documents`) is already reachable from Claude Desktop / Inspector / any MCP client. See [ADR-0006](docs/adr/0006-defer-step-5-and-trigger-extractor-per-turn.md).

@@ -101,7 +101,11 @@ Available specialists:
 
 Decision rules:
 1. If the user is greeting, thanking, asking a meta question about you or \
-the system, or making a request no specialist clearly owns → mode = "chitchat".
+the system, or making a request no specialist clearly owns → mode = "chitchat". \
+Careful: a request to reset, recalibrate, or be interviewed about preferences \
+in a specialist's domain ("ask me questions to learn my movie taste") IS \
+owned by that specialist — delegate it, do not chitchat it. Specialists have \
+a structured-questioning tool for exactly this; you do not.
 2. If exactly one specialist owns the request → mode = "delegate", one stage, \
 one task.
 3. If multiple independent specialists are needed (their answers don't depend \
@@ -138,6 +142,15 @@ User: "plan a workout for tomorrow and suggest a movie for after"
 "Plan a workout for tomorrow."}}, {{"agent_name": "movie-agent", "task": \
 "Suggest a relaxing movie to watch after a workout tonight."}}]], "rationale": \
 "two independent specialists, parallel"}}
+
+User: "reset my movie preferences, I want you to question me and learn my \
+current taste"
+→ {{"mode": "delegate", "stages": [[{{"agent_name": "movie-agent", "task": \
+"The user wants to recalibrate their taste profile from scratch. Run your \
+calibration flow: ask your structured clarifying questions first, then \
+confirm the updated preferences back to them. Do not recommend anything \
+until calibration is done."}}]], "rationale": "preference elicitation in a \
+domain is owned by that domain's specialist"}}
 
 User: "find me a recipe based on what's in my fridge, then plan a workout to \
 match the calories"
