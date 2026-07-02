@@ -658,3 +658,26 @@ Locked invariants preserved: shared `PostgresSaver`, supervisor `messages` chann
 **Classification.** Tweak — one additive column, one additive builtin tool, one additive frontend card, one toggle. No topology change, no migrations on existing tables, no breaking API change except the Test panel response shape (consumed only by `TestPanel.tsx` and `test_routes.py`, both updated).
 
 **Deferred (still relevant).** Test-panel cannot exercise multi-turn ask flows (it's one-shot — preview only). Question-history rendering inside `SubagentCard` (the ask shows up as a tool chip via the existing transcript projection, but a richer "Q: ... A: ..." block on cold load is not implemented). LangSmith-driven cadence eval (track how often the hard cap fires) is not yet a dashboard. See `DEFERRED.md`.
+
+### 2026-07-02 — Supervisor v1.7: Batched Ask-User (1–3 questions per call)
+
+**Change.** `ask_user` takes a **batch of 1–3 chip-shaped questions** in one call — `ask_user(questions[1-3], rationale)` — emitted as a single `interrupt(...)` and rendered as one card with N stacked question groups and one global Submit. Resume returns position-matched answers in one payload (`{answers: [{selected[], other?}, ...]}`). A length-1 batch is the old card. `ASK_USER_BATCH_CAP = 1` distinct batch per dispatch replaces the per-question counter; the total question budget per dispatch (≤3) is unchanged. Full contracts in [ADR-0008](docs/adr/0008-ask-user-batched-asks.md).
+
+**Why.** The v1.6 single-question rule ("never bundle") collided with real elicitation flows: the movie-recommender cold-start needs three chip-shaped answers, and three sequential interrupts feel interrogative — so the skill documented the prose workaround ("ask them as a single message"), which directly contradicted the tool's instruction block. Faced with the conflict, the model chose prose and never called the tool. Batching removes the conflict without re-opening the wall-of-questions hole (schema cap at 3, one batch per dispatch, open-ended questions still prose-only).
+
+**Impact.**
+
+- `backend/src/harness/tools/ask_user.py` — batched `_AskUserArgs` (`QuestionSpec`/`OptionSpec`), whole-batch validation with position-prefixed errors (runs before hash/counter so rejects don't consume budget), emit-order batch hashing for the replay-safe `request_id`, `_render_decision` over `answers[]` (multi-line "User answers:" tool result), `INSTRUCTION_BLOCK` rewritten to the batch-only-when-correct rules, LangSmith observability fields (`batch_size`, `had_other_enabled`, `had_multi_select`).
+- `backend/src/harness/models.py` — `ActivityEventAskedUser` carries `questions[]`/`answers[]` (new `AskedQuestion`/`AnswerEntry` TypedDicts); top-level `question`/`options`/`allow_other`/`multi_select`/`selected`/`other_text` removed. One event per batch.
+- `backend/tests/test_ask_user.py` — rewritten to batch shape (24 tests). `backend/tests/test_routes.py` — new integration test: `POST /agents/test` catches `GraphInterrupt` and surfaces the batched payload.
+- `frontend/components/chat/AskUserCard.tsx` — multi-question renderer: per-question state machine (`untouched | selected | other | skip`), per-question Skip ghost, global Submit disabled until every question is answered or skipped (label flips to "Answer all questions (N of M)"). Length-1 batches render identically to the v1.6 card (single-select chip pick auto-submits).
+- `frontend/components/chat/Chat.tsx` — type guard split into batched (`questions[]`) vs legacy (`question`) shapes; a legacy-shaped payload (backend older than the bundle) renders an inline restart-required card in the AskUser slot with the composer gated, instead of silently not mounting.
+- `frontend/lib/control-plane.ts` — `AskUserPayload` becomes the batched shape (+ `AskUserQuestion`); Test-panel preview flows through the same card component unchanged.
+- `backend/data/skills/me/<movie>/SKILL.md` — cold-start rewritten: one 3-question `ask_user` batch (avoid-genres, languages, stretch tolerance) + a prose line for loved-titles. The "ask as a single message" workaround is gone; skill version bumped to 1.1.0.
+- `DEFERRED.md` — v1.7 shipped row; new "Horizontal Scale" section (skills → object storage, cross-replica cache invalidation) from the 2026-07-02 scalability review.
+
+Locked invariants preserved: shared `PostgresSaver`, interrupt/resume as the only HITL primitive, lock-config-per-thread (tool-shape change — no agent column, no version cascade), sub-sub-agents still excluded from `ask_user`, supervisor `messages` channel narrating only Human/AI(final).
+
+**Classification.** Tweak — tool-schema + payload-contract change behind the same tool name and interrupt type. No DB migration, no topology change. Wire-protocol break between chat UI and harness backend is absorbed by shipping both sides together + the legacy-shape fallback card.
+
+**Deferred (still relevant).** Question-history Q&A block in `SubagentCard`, multi-turn ask flow in the Test panel, LangSmith ask-cadence eval — see `DEFERRED.md` v1.7 section.

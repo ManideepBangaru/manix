@@ -12,7 +12,7 @@ description: "Curate personalized movie and TV series recommendations backed by 
   \ lean on real history, not generic critical consensus. Do NOT skip this skill just\
   \ because the request is short \u2014 short asks for \"a movie\" or \"a show\" are\
   \ exactly when it's most useful."
-version: 1.0.0
+version: 1.1.0
 ---
 
 # Movie & TV Series Recommender
@@ -125,12 +125,15 @@ When the user reacts to a recommendation in a later message, auto-detect the rea
 
 ## Cold-start calibration
 
-When memory is empty for this user + agent, ask exactly these four questions before recommending. Ask them as a single message — not one at a time:
+When memory is empty for this user + agent, calibrate before recommending — one `ask_user` batch for the chip-shaped questions, plus one prose line for the open-ended one:
 
-1. **Three films or shows you've loved in the last year or two** (anything — recent, old, any language).
-2. **A genre, vibe, or trope you reliably avoid** (so I don't waste a pick on it).
-3. **Languages you're comfortable watching in** — and whether you're fine with subtitles for everything else.
-4. **Stretch tolerance** — playing it safe today, or open to stuff outside your usual lane?
+**Call `ask_user` once with exactly this 3-question batch** (rationale: "Quick calibration before I recommend."):
+
+1. **"Any genres, vibes, or tropes you reliably avoid?"** — `multi_select=true`, `allow_other=true`. Options like: Horror, Musicals, Slow burns, Anime, Reality TV, Romance.
+2. **"Which languages are you comfortable watching in?"** — `multi_select=true`, `allow_other=true`. Options like: English, Hindi, Telugu, Korean, Japanese, Spanish.
+3. **"Stretch tolerance today?"** — `multi_select=false`, `allow_other=false`. Options: Play it safe / Adjacent picks / Push me out of my lane.
+
+**The titles question stays in prose, never in the batch** (an open-ended answer space — chips can't enumerate it). After the batch resolves, weave one line into your reply: *"If you share two or three films or shows you've loved recently, I can tailor further — for now I'll start with what I have."* The user can answer in a later turn if they choose.
 
 Use the answers for the *current* query only. **Do not record them as Tier-3 document interactions** — they're stated preferences, not reactions to specific titles, and they'd pollute the embedding space for `recall_similar_documents`. If the agent harness fires `extract_now` over the turn transcript at the tail (it usually does), real fact extraction will happen there; the skill doesn't need to force it.
 

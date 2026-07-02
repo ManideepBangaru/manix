@@ -9,7 +9,11 @@ import { Icons } from "@/components/icons";
 import { Composer } from "./Composer";
 import { MessageBubble, type DisplayMessage, type SiblingNav } from "./MessageBubble";
 import { HitlApprovalCard, type ToolApprovalPayload } from "./HitlApprovalCard";
-import { AskUserCard, type AskUserPayload } from "./AskUserCard";
+import {
+  AskUserCard,
+  type AskUserPayload,
+  type AskUserPayloadV1,
+} from "./AskUserCard";
 import { ActivityPanel } from "./ActivityPanel";
 import { ConfigDriftBanner } from "./ConfigDriftBanner";
 import { useActivityStream } from "./useActivityStream";
@@ -183,8 +187,12 @@ export function Chat({ threadId }: Props) {
   const interruptValue = (stream as unknown as { interrupt?: { value?: unknown } }).interrupt?.value;
   const approval = isToolApproval(interruptValue) ? interruptValue : null;
   const askUser = isAskUser(interruptValue) ? interruptValue : null;
-  // Either kind of HITL interrupt should disable the composer + bubble edit.
-  const interruptPending = !!approval || !!askUser;
+  const askUserLegacy =
+    !askUser && isAskUserLegacy(interruptValue) ? interruptValue : null;
+  // Any kind of HITL interrupt should disable the composer + bubble edit —
+  // including a legacy-shaped ask we can't answer, otherwise a typed message
+  // would land in thread state while the graph is still paused.
+  const interruptPending = !!approval || !!askUser || !!askUserLegacy;
 
   function send(text: string) {
     lastSentRef.current = text;
@@ -391,6 +399,7 @@ export function Chat({ threadId }: Props) {
 
           {approval ? <HitlApprovalCard payload={approval} onResume={resume} /> : null}
           {askUser ? <AskUserCard payload={askUser} onResume={resume} /> : null}
+          {askUserLegacy ? <AskUserStaleShapeCard payload={askUserLegacy} /> : null}
           {/* Typing dots: shown after every user submit while the supervisor
               is between "received the message" and "has something to render"
               (either an ActivityPanel + pending slot for delegate, or a
@@ -459,6 +468,34 @@ function EmptyHero() {
         <span>Manix routes to your subagents</span>
         <span className="dotsep" />
         <span><kbd>⌘K</kbd> for everything</span>
+      </div>
+    </div>
+  );
+}
+
+/**
+ * Shown when the paused interrupt carries the pre-batch (ADR-0007) ask_user
+ * shape — i.e. the backend is older than this bundle. Its resume contract
+ * differs from the batched one, so answering here would corrupt the run.
+ * The card occupies the AskUser slot (composer stays gated via
+ * interruptPending) and tells the user how to recover.
+ */
+function AskUserStaleShapeCard({ payload }: { payload: AskUserPayloadV1 }) {
+  return (
+    <div className="rf-askuser slide-up">
+      <div className="rf-askuser-head">
+        <span className="rf-askuser-glyph"><Icons.Sparkle size={15} /></span>
+        <div style={{ minWidth: 0, flex: 1 }}>
+          <div className="rf-askuser-title">
+            {payload.agent} asked: “{payload.question}”
+          </div>
+          <div className="rf-askuser-sub">
+            This question was produced by an older backend build and can’t be
+            answered from this page. Restart the backend (or redeploy it to
+            match this UI), then refresh — the question will render as an
+            answerable card.
+          </div>
+        </div>
       </div>
     </div>
   );
@@ -550,7 +587,17 @@ function isToolApproval(v: unknown): v is ToolApprovalPayload {
   );
 }
 
+/** Batched shape (ADR-0008): top-level `questions[]`. */
 function isAskUser(v: unknown): v is AskUserPayload {
+  if (typeof v !== "object" || v === null) return false;
+  const obj = v as { type?: unknown; questions?: unknown };
+  return obj.type === "ask_user" && Array.isArray(obj.questions);
+}
+
+/** Pre-batch shape (ADR-0007): top-level `question` string. Only reachable
+ * when the backend predates the batched contract — its resume payload
+ * differs, so we surface a restart notice instead of an interactive card. */
+function isAskUserLegacy(v: unknown): v is AskUserPayloadV1 {
   if (typeof v !== "object" || v === null) return false;
   const obj = v as { type?: unknown; question?: unknown; options?: unknown };
   return (

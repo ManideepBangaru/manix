@@ -128,6 +128,77 @@ def test_test_agent_returns_final_message(
     assert body["elapsed_ms"] >= 0
 
 
+def test_test_agent_surfaces_batched_ask_user_interrupt(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """POST /agents/test catches GraphInterrupt and returns the batched
+    ask_user payload (ADR-0008) so the Test panel can preview the card.
+
+    Patches ``build_transient`` with a graph whose invocation raises a real
+    ``GraphInterrupt`` carrying the V2 (questions[]) payload shape.
+    """
+    from langgraph.errors import GraphInterrupt
+    from langgraph.types import Interrupt
+
+    ask_payload: dict[str, Any] = {
+        "type": "ask_user",
+        "request_id": "abc123",
+        "agent": "test-run",
+        "agent_id": "test",
+        "questions": [
+            {
+                "question": "Any genres you avoid?",
+                "options": [
+                    {"id": "horror", "label": "Horror", "value": "Horror"},
+                    {"id": "musical", "label": "Musicals", "value": "Musicals"},
+                ],
+                "allow_other": True,
+                "multi_select": True,
+            },
+            {
+                "question": "Stretch tolerance tonight?",
+                "options": [
+                    {"id": "safe", "label": "Play it safe", "value": "Safe"},
+                    {"id": "wild", "label": "Push me out", "value": "Wild"},
+                ],
+                "allow_other": False,
+                "multi_select": False,
+            },
+        ],
+        "rationale": "Quick calibration before I recommend.",
+    }
+
+    class _InterruptingGraph:
+        async def ainvoke(
+            self, _state: dict[str, Any], config: Any | None = None, **_kw: Any
+        ) -> dict[str, Any]:
+            raise GraphInterrupt((Interrupt(value=ask_payload),))
+
+    async def _fake_build(_cfg: dict[str, Any]) -> Any:
+        return _InterruptingGraph()
+
+    monkeypatch.setattr("harness.control_plane.agents.build_transient", _fake_build)
+
+    r = client.post(
+        "/agents/test",
+        json={
+            "provider": "anthropic",
+            "model": "claude-haiku-4-5-20251001",
+            "system_prompt": "You are a smoke test.",
+            "message": "recommend me something",
+        },
+    )
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["kind"] == "ask_user"
+    assert body["payload"]["type"] == "ask_user"
+    assert [q["question"] for q in body["payload"]["questions"]] == [
+        "Any genres you avoid?",
+        "Stretch tolerance tonight?",
+    ]
+    assert isinstance(body["elapsed_ms"], int)
+
+
 def test_agent_crud_roundtrip(client: TestClient) -> None:
     # CREATE
     r = client.post("/agents", json=_agent_payload(name="route-test-agent-crud"))

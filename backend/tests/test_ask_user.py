@@ -1,7 +1,7 @@
-"""Unit tests for the ``ask_user`` builtin tool.
+"""Unit tests for the ``ask_user`` builtin tool (batched — ADR-0008).
 
 No Postgres / LangGraph runtime required — we exercise the tool's pure
-validation, normalisation, decision rendering, and the replay-safe hard-cap
+validation, normalisation, decision rendering, and the replay-safe batch-cap
 counter directly. Interrupt suspension itself is a LangGraph integration
 concern (covered by tool-approval's existing integration paths).
 """
@@ -13,11 +13,13 @@ from typing import Any
 import pytest
 
 from harness.tools.ask_user import (
-    ASK_USER_HARD_CAP,
+    ASK_USER_BATCH_CAP,
+    ASK_USER_MAX_QUESTIONS,
     OTHER_ID,
     SKIP_ID,
     _deterministic_request_id,
     _normalise_options,
+    _normalise_questions,
     _render_decision,
     _seen_request_ids,
     _validate,
@@ -26,26 +28,54 @@ from harness.tools.ask_user import (
 )
 
 # ---------------------------------------------------------------------------
-# Validation
+# Validation — whole-batch, position-prefixed errors
 # ---------------------------------------------------------------------------
 
 
-def test_validate_rejects_empty_question() -> None:
-    assert _validate("", _opts(2)) is not None
-    assert _validate("   ", _opts(2)) is not None
+def test_validate_rejects_empty_batch() -> None:
+    msg = _validate([])
+    assert msg is not None
+    assert "1-3" in msg
+
+
+def test_validate_rejects_oversized_batch() -> None:
+    msg = _validate([_q(f"Q{i}?") for i in range(ASK_USER_MAX_QUESTIONS + 1)])
+    assert msg is not None
+    assert "1-3" in msg
+
+
+def test_validate_rejects_empty_question_with_position() -> None:
+    msg = _validate([_q("Q1?"), _q("")])
+    assert msg is not None
+    assert "question 2" in msg
+
+    msg = _validate([_q("   ")])
+    assert msg is not None
+    assert "question 1" in msg
 
 
 def test_validate_rejects_long_question() -> None:
-    msg = _validate("x" * 141, _opts(2))
+    msg = _validate([_q("x" * 141)])
     assert msg is not None
     assert "140" in msg
 
 
-def test_validate_requires_2_to_6_options() -> None:
-    assert _validate("Q?", _opts(1)) is not None
-    assert _validate("Q?", _opts(7)) is not None
+def test_validate_requires_2_to_6_options_per_question() -> None:
+    msg = _validate([_q("Q1?"), _q("Q2?", n_options=1)])
+    assert msg is not None
+    assert "question 2" in msg
+    assert "2-6" in msg
+
+    assert _validate([_q("Q?", n_options=7)]) is not None
     for n in (2, 3, 4, 5, 6):
-        assert _validate("Q?", _opts(n)) is None
+        assert _validate([_q("Q?", n_options=n)]) is None
+
+
+def test_validate_whole_batch_rejected_on_first_failure() -> None:
+    # Question 1 is bad; the error names it even though 2 and 3 are fine.
+    msg = _validate([_q("Q1?", n_options=1), _q("Q2?"), _q("Q3?")])
+    assert msg is not None
+    assert "question 1" in msg
 
 
 # ---------------------------------------------------------------------------
@@ -82,114 +112,171 @@ def test_normalise_defaults_value_to_label() -> None:
     assert out[1]["value"] == "Banana"
 
 
+def test_normalise_questions_defaults_flags() -> None:
+    out = _normalise_questions([{"question": "  Q?  ", "options": _opts(2)}])
+    assert out[0]["question"] == "Q?"
+    assert out[0]["allow_other"] is True
+    assert out[0]["multi_select"] is False
+
+
 # ---------------------------------------------------------------------------
 # Decision rendering — what the LLM sees as the tool result
 # ---------------------------------------------------------------------------
 
 
-def test_render_decision_single_select() -> None:
-    options = _normalise_options(_opts(3))
-    out = _render_decision({"selected": ["opt-1"]}, options)
-    assert out == "User selected: Opt-1"
+def test_render_decision_single_question_single_select() -> None:
+    questions = _normalise_questions([_q("Which one?", n_options=3)])
+    out = _render_decision({"answers": [{"selected": ["opt-1"]}]}, questions)
+    assert out == "User answers:\n- Which one? → Opt-1"
 
 
-def test_render_decision_multi_select() -> None:
-    options = _normalise_options(_opts(3))
-    out = _render_decision({"selected": ["opt-0", "opt-2"]}, options)
-    assert out == "User selected: Opt-0, Opt-2"
-
-
-def test_render_decision_other_with_text() -> None:
-    options = _normalise_options(_opts(2))
+def test_render_decision_multi_select_joins_values() -> None:
+    questions = _normalise_questions([_q("Which ones?", n_options=3)])
     out = _render_decision(
-        {"selected": [OTHER_ID], "other": "something specific"},
-        options,
+        {"answers": [{"selected": ["opt-0", "opt-2"]}]}, questions
     )
-    assert 'Other — "something specific"' in out
+    assert out == "User answers:\n- Which ones? → Opt-0, Opt-2"
 
 
-def test_render_decision_other_without_text_falls_through() -> None:
-    options = _normalise_options(_opts(2))
-    out = _render_decision({"selected": [OTHER_ID], "other": ""}, options)
-    assert out == "User did not respond."
+def test_render_decision_batch_renders_one_line_per_question() -> None:
+    questions = _normalise_questions(
+        [_q("Genres to avoid?"), _q("Languages?"), _q("Stretch tolerance?")]
+    )
+    out = _render_decision(
+        {
+            "answers": [
+                {"selected": ["opt-0", "opt-1"]},
+                {"selected": [SKIP_ID]},
+                {"selected": [OTHER_ID], "other": "surprise me"},
+            ]
+        },
+        questions,
+    )
+    lines = out.splitlines()
+    assert lines[0] == "User answers:"
+    assert lines[1] == "- Genres to avoid? → Opt-0, Opt-1"
+    assert lines[2] == "- Languages? → declined to answer"
+    assert lines[3] == '- Stretch tolerance? → Other — "surprise me"'
 
 
-def test_render_decision_skip_returns_directive() -> None:
-    options = _normalise_options(_opts(2))
-    out = _render_decision({"selected": [SKIP_ID]}, options)
+def test_render_decision_other_without_text_renders_declined() -> None:
+    questions = _normalise_questions([_q("Q?"), _q("Q2?")])
+    out = _render_decision(
+        {
+            "answers": [
+                {"selected": [OTHER_ID], "other": ""},
+                {"selected": ["opt-0"]},
+            ]
+        },
+        questions,
+    )
+    assert "- Q? → declined to answer" in out
+
+
+def test_render_decision_all_skipped_returns_directive() -> None:
+    questions = _normalise_questions([_q("Q1?"), _q("Q2?")])
+    out = _render_decision(
+        {"answers": [{"selected": [SKIP_ID]}, {"selected": [SKIP_ID]}]},
+        questions,
+    )
     assert "declined" in out.lower()
+    assert "best response" in out.lower()
 
 
 def test_render_decision_malformed_returns_did_not_respond() -> None:
-    options = _normalise_options(_opts(2))
-    assert _render_decision(None, options) == "User did not respond."
-    assert _render_decision({}, options) == "User did not respond."
-    assert _render_decision({"selected": "not-a-list"}, options) == "User did not respond."
+    questions = _normalise_questions([_q("Q?")])
+    assert _render_decision(None, questions) == "User did not respond."
+    assert _render_decision({}, questions) == "User did not respond."
+    assert _render_decision({"answers": "not-a-list"}, questions) == "User did not respond."
+
+
+def test_render_decision_length_mismatch_is_contract_violation() -> None:
+    questions = _normalise_questions([_q("Q1?"), _q("Q2?")])
+    out = _render_decision({"answers": [{"selected": ["opt-0"]}]}, questions)
+    assert "error" in out.lower()
+    assert "unanswered" in out.lower()
 
 
 # ---------------------------------------------------------------------------
-# Replay-safe hard cap
+# Replay-safe batch cap
 # ---------------------------------------------------------------------------
 
 
 def test_deterministic_request_id_stable_across_calls() -> None:
-    options = _normalise_options(_opts(2))
-    a = _deterministic_request_id("Q?", options, True, False)
-    b = _deterministic_request_id("Q?", options, True, False)
+    questions = _normalise_questions([_q("Q?"), _q("Q2?")])
+    a = _deterministic_request_id(questions, "why")
+    b = _deterministic_request_id(questions, "why")
     assert a == b
 
 
-def test_deterministic_request_id_changes_with_args() -> None:
-    options = _normalise_options(_opts(2))
-    a = _deterministic_request_id("Q?", options, True, False)
-    b = _deterministic_request_id("Q?", options, False, False)
-    assert a != b
+def test_deterministic_request_id_changes_with_batch_shape() -> None:
+    questions = _normalise_questions([_q("Q?"), _q("Q2?")])
+    base = _deterministic_request_id(questions, "why")
+
+    # Rationale is part of the hash — a different card is a different ask.
+    assert _deterministic_request_id(questions, "other reason") != base
+
+    # Question order is preserved in the hash — reordering is a distinct batch.
+    reordered = _normalise_questions([_q("Q2?"), _q("Q?")])
+    assert _deterministic_request_id(reordered, "why") != base
 
 
 @pytest.mark.asyncio
-async def test_hard_cap_after_distinct_asks(monkeypatch: pytest.MonkeyPatch) -> None:
-    """After ASK_USER_HARD_CAP distinct asks, the tool short-circuits.
+async def test_batch_cap_one_batch_per_dispatch(monkeypatch: pytest.MonkeyPatch) -> None:
+    """After ASK_USER_BATCH_CAP distinct batches, the tool short-circuits.
 
-    Replays (same args) don't tick the counter — verified by issuing the
-    same question twice between two distinct ones.
+    Replays (same batch) don't tick the counter — verified by issuing the
+    same batch twice before a genuinely new one.
     """
     # Bypass interrupt(...) so we can drive the tool synchronously.
     captured: list[dict[str, Any]] = []
-    monkeypatch.setattr(
-        "harness.tools.ask_user.interrupt",
-        lambda payload: (captured.append(payload), {"selected": ["opt-0"]})[1],
-    )
+
+    def _fake_interrupt(payload: dict[str, Any]) -> dict[str, Any]:
+        captured.append(payload)
+        return {"answers": [{"selected": ["opt-0"]}] * len(payload["questions"])}
+
+    monkeypatch.setattr("harness.tools.ask_user.interrupt", _fake_interrupt)
 
     tool = build_ask_user_tool()
+    assert ASK_USER_BATCH_CAP == 1
 
     with ask_user_context(call_id="cap-test", agent_name="t", agent_id="t-id"):
-        # 1st distinct ask — counted.
-        r1 = await tool.ainvoke(
-            {"question": "Q1?", "options": _opts(2), "allow_other": True}
-        )
+        # 1st distinct batch — counted.
+        r1 = await tool.ainvoke({"questions": [_q("Q1?"), _q("Q2?")]})
         assert "blocked" not in r1.lower()
 
-        # Replay of Q1 — does NOT tick the counter.
-        r1_replay = await tool.ainvoke(
-            {"question": "Q1?", "options": _opts(2), "allow_other": True}
-        )
+        # Replay of the same batch — does NOT tick the counter.
+        r1_replay = await tool.ainvoke({"questions": [_q("Q1?"), _q("Q2?")]})
         assert "blocked" not in r1_replay.lower()
 
-        # 2nd, 3rd distinct asks — counted, still under cap (3).
-        for i in range(2, ASK_USER_HARD_CAP + 1):
-            r = await tool.ainvoke(
-                {"question": f"Q{i}?", "options": _opts(2), "allow_other": True}
-            )
-            assert "blocked" not in r.lower(), f"ask #{i} should not be blocked"
-
-        # 4th distinct ask exceeds the cap — short-circuits without interrupt.
+        # A genuinely new batch exceeds the cap — short-circuits, no interrupt.
         n_before = len(captured)
-        r_capped = await tool.ainvoke(
-            {"question": "Q-OVER?", "options": _opts(2), "allow_other": True}
-        )
+        r_capped = await tool.ainvoke({"questions": [_q("Q-OVER?")]})
         assert "blocked" in r_capped.lower()
-        # No new interrupt fired for the capped call.
         assert len(captured) == n_before
+
+
+@pytest.mark.asyncio
+async def test_rejected_batch_does_not_consume_budget(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Validation runs before the counter — a malformed batch is free to retry."""
+
+    def _fake_interrupt(payload: dict[str, Any]) -> dict[str, Any]:
+        return {"answers": [{"selected": ["opt-0"]}] * len(payload["questions"])}
+
+    monkeypatch.setattr("harness.tools.ask_user.interrupt", _fake_interrupt)
+    tool = build_ask_user_tool()
+
+    with ask_user_context(call_id="budget-test", agent_name="t", agent_id="t-id"):
+        # Malformed batch (1 option) — rejected, budget untouched.
+        out = await tool.ainvoke({"questions": [_q("Q?", n_options=1)]})
+        assert "error" in out.lower()
+
+        # Fixed batch still goes through.
+        out = await tool.ainvoke({"questions": [_q("Q?")]})
+        assert "blocked" not in out.lower()
+        assert "error" not in out.lower()
 
 
 @pytest.mark.asyncio
@@ -197,20 +284,44 @@ async def test_validation_errors_reach_tool_result(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Bad args don't pause the graph — they return a guidance string."""
-    monkeypatch.setattr(
-        "harness.tools.ask_user.interrupt",
-        lambda _payload: {"selected": ["a"]},
-    )
+    def _fake_interrupt(_payload: dict[str, Any]) -> dict[str, Any]:
+        return {"answers": [{"selected": ["a"]}]}
+
+    monkeypatch.setattr("harness.tools.ask_user.interrupt", _fake_interrupt)
     tool = build_ask_user_tool()
     with ask_user_context(call_id="val-test", agent_name="t", agent_id="t-id"):
-        out = await tool.ainvoke(
-            {"question": "", "options": _opts(2), "allow_other": True}
-        )
+        out = await tool.ainvoke({"questions": [_q("")]})
         assert "error" in out.lower()
-        out = await tool.ainvoke(
-            {"question": "Q?", "options": _opts(1), "allow_other": True}
-        )
+        out = await tool.ainvoke({"questions": [_q("Q?", n_options=1)]})
         assert "error" in out.lower()
+
+
+@pytest.mark.asyncio
+async def test_interrupt_payload_shape(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The emitted payload carries the batched contract fields."""
+    captured: list[dict[str, Any]] = []
+
+    def _fake_interrupt(payload: dict[str, Any]) -> dict[str, Any]:
+        captured.append(payload)
+        return {"answers": [{"selected": ["opt-0"]}] * len(payload["questions"])}
+
+    monkeypatch.setattr("harness.tools.ask_user.interrupt", _fake_interrupt)
+    tool = build_ask_user_tool()
+
+    with ask_user_context(call_id="shape-test", agent_name="movie", agent_id="m-1"):
+        await tool.ainvoke(
+            {"questions": [_q("Q1?"), _q("Q2?")], "rationale": "calibration"}
+        )
+
+    assert len(captured) == 1
+    payload = captured[0]
+    assert payload["type"] == "ask_user"
+    assert payload["agent"] == "movie"
+    assert payload["agent_id"] == "m-1"
+    assert payload["rationale"] == "calibration"
+    assert [q["question"] for q in payload["questions"]] == ["Q1?", "Q2?"]
+    for q in payload["questions"]:
+        assert {"question", "options", "allow_other", "multi_select"} <= set(q)
 
 
 # ---------------------------------------------------------------------------
@@ -234,3 +345,7 @@ def test_context_manager_clears_seen_set() -> None:
 
 def _opts(n: int) -> list[dict[str, Any]]:
     return [{"id": f"opt-{i}", "label": f"Opt-{i}"} for i in range(n)]
+
+
+def _q(question: str, n_options: int = 2) -> dict[str, Any]:
+    return {"question": question, "options": _opts(n_options)}

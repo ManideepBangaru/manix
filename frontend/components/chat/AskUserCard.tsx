@@ -9,7 +9,27 @@ export interface AskUserOption {
   value: string;
 }
 
+export interface AskUserQuestion {
+  question: string;
+  options: AskUserOption[];
+  allow_other: boolean;
+  multi_select: boolean;
+}
+
+/** Batched payload (ADR-0008) — a length-1 batch is the old single card. */
 export interface AskUserPayload {
+  type: "ask_user";
+  request_id: string;
+  agent: string;
+  agent_id: string;
+  questions: AskUserQuestion[];
+  rationale?: string;
+}
+
+/** Pre-batch payload shape (ADR-0007). Only ever seen when the backend is
+ * older than this bundle — rendered as a "restart required" notice, never
+ * as an interactive card (its resume contract differs). */
+export interface AskUserPayloadV1 {
   type: "ask_user";
   request_id: string;
   agent: string;
@@ -21,7 +41,8 @@ export interface AskUserPayload {
   rationale?: string;
 }
 
-export type AskUserResume = { selected: string[]; other?: string };
+export type AskUserAnswer = { selected: string[]; other?: string };
+export type AskUserResume = { answers: AskUserAnswer[] };
 
 interface Props {
   payload: AskUserPayload;
@@ -32,178 +53,345 @@ interface Props {
 const SKIP_ID = "__skip__";
 const OTHER_ID = "other";
 
+interface QState {
+  selected: string[];
+  otherMode: boolean;
+  otherText: string;
+  skipped: boolean;
+}
+
+const freshQState = (): QState => ({
+  selected: [],
+  otherMode: false,
+  otherText: "",
+  skipped: false,
+});
+
+function isTouched(s: QState): boolean {
+  return s.skipped || s.selected.length > 0;
+}
+
+function isValid(s: QState): boolean {
+  return isTouched(s) && !(s.otherMode && !s.otherText.trim());
+}
+
+function toAnswer(s: QState): AskUserAnswer {
+  if (s.skipped || s.selected.length === 0) return { selected: [SKIP_ID] };
+  const text = s.otherText.trim();
+  return s.otherMode && text
+    ? { selected: s.selected, other: text }
+    : { selected: s.selected };
+}
+
 export function AskUserCard({ payload, onResume, preview }: Props) {
-  const [selected, setSelected] = useState<string[]>([]);
-  const [otherMode, setOtherMode] = useState(false);
-  const [otherText, setOtherText] = useState("");
+  const questions = payload.questions;
+  const single = questions.length === 1;
+  const [states, setStates] = useState<QState[]>(() =>
+    questions.map(freshQState),
+  );
   const [busy, setBusy] = useState(false);
 
-  function toggle(id: string) {
-    if (preview || busy) return;
-    if (id === OTHER_ID) {
-      if (payload.multi_select) {
-        setOtherMode((on) => {
-          const nextOn = !on;
-          setSelected((s) => (nextOn ? (s.includes(OTHER_ID) ? s : [...s, OTHER_ID]) : s.filter((x) => x !== OTHER_ID)));
-          if (!nextOn) setOtherText("");
-          return nextOn;
-        });
-      } else {
-        setOtherMode(true);
-        setSelected([OTHER_ID]);
-      }
-      return;
-    }
-    if (payload.multi_select) {
-      setSelected((s) => (s.includes(id) ? s.filter((x) => x !== id) : [...s, id]));
-    } else {
-      if (otherMode) {
-        setOtherMode(false);
-        setOtherText("");
-      }
-      setSelected([id]);
-      submit([id], undefined);
-    }
+  function patch(qi: number, updater: (s: QState) => QState) {
+    setStates((prev) => prev.map((s, i) => (i === qi ? updater(s) : s)));
   }
 
-  function submit(sel: string[], other: string | undefined) {
+  function submitAnswers(answers: AskUserAnswer[]) {
     if (preview || busy) return;
     setBusy(true);
     try {
-      const out: AskUserResume = other != null ? { selected: sel, other } : { selected: sel };
-      onResume(out);
+      onResume({ answers });
     } finally {
       setBusy(false);
     }
   }
 
-  function submitOther() {
-    const t = otherText.trim();
-    if (!t) return;
-    submit([OTHER_ID], t);
+  function submitAll(overrides?: Map<number, QState>) {
+    const finalStates = states.map((s, i) => overrides?.get(i) ?? s);
+    submitAnswers(finalStates.map(toAnswer));
   }
 
-  function submitMulti() {
-    if (selected.length === 0) return;
-    if (otherMode && !otherText.trim()) return;
-    const otherPayload = otherMode ? otherText.trim() : undefined;
-    submit(selected, otherPayload);
+  function toggle(qi: number, id: string) {
+    if (preview || busy) return;
+    const q = questions[qi];
+    if (id === OTHER_ID) {
+      patch(qi, (s) => {
+        if (q.multi_select) {
+          const nextOn = !s.otherMode;
+          return {
+            ...s,
+            skipped: false,
+            otherMode: nextOn,
+            otherText: nextOn ? s.otherText : "",
+            selected: nextOn
+              ? s.selected.includes(OTHER_ID)
+                ? s.selected
+                : [...s.selected, OTHER_ID]
+              : s.selected.filter((x) => x !== OTHER_ID),
+          };
+        }
+        return { ...s, skipped: false, otherMode: true, selected: [OTHER_ID] };
+      });
+      return;
+    }
+    if (q.multi_select) {
+      patch(qi, (s) => ({
+        ...s,
+        skipped: false,
+        selected: s.selected.includes(id)
+          ? s.selected.filter((x) => x !== id)
+          : [...s.selected, id],
+      }));
+      return;
+    }
+    const next: QState = {
+      selected: [id],
+      otherMode: false,
+      otherText: "",
+      skipped: false,
+    };
+    patch(qi, () => next);
+    // Length-1 single-select keeps the old card's behaviour: a chip pick
+    // auto-submits. In a batch, the pick just marks the question answered.
+    if (single) submitAll(new Map([[qi, next]]));
   }
 
-  function skip() { submit([SKIP_ID], undefined); }
+  function skipQuestion(qi: number) {
+    if (preview || busy) return;
+    const next: QState = { ...freshQState(), skipped: true };
+    if (single) {
+      submitAll(new Map([[qi, next]]));
+      return;
+    }
+    patch(qi, (s) => (s.skipped ? { ...s, skipped: false } : next));
+  }
 
-  const chosen = (id: string) => selected.includes(id);
+  function submitOtherSingle(qi: number) {
+    const s = states[qi];
+    const text = s.otherText.trim();
+    if (!text) return;
+    submitAll(
+      new Map([
+        [qi, { selected: [OTHER_ID], otherMode: true, otherText: text, skipped: false }],
+      ]),
+    );
+  }
+
+  const touchedCount = states.filter(isTouched).length;
+  const allValid = states.every(isValid);
+  const selectedTotal = states.reduce((n, s) => n + s.selected.length, 0);
 
   return (
     <div className="rf-askuser slide-up">
       <div className="rf-askuser-head">
         <span className="rf-askuser-glyph"><Icons.Sparkle size={15} /></span>
         <div style={{ minWidth: 0, flex: 1 }}>
-          <div className="rf-askuser-title">{payload.question}</div>
-          {payload.rationale ? <div className="rf-askuser-sub">{payload.rationale}</div> : null}
+          <div className="rf-askuser-title">
+            {single ? questions[0].question : payload.rationale || "A few quick questions"}
+          </div>
+          {single && payload.rationale ? (
+            <div className="rf-askuser-sub">{payload.rationale}</div>
+          ) : null}
           <div className="rf-askuser-meta">
-            <span className="pip">{preview ? "PREVIEW" : payload.multi_select ? "MULTI" : "ASK"}</span>
+            <span className="pip">
+              {preview
+                ? "PREVIEW"
+                : single
+                  ? questions[0].multi_select
+                    ? "MULTI"
+                    : "ASK"
+                  : `${questions.length} QUESTIONS`}
+            </span>
             <span>{payload.agent}</span>
             <span style={{ color: "var(--fg-faint)" }}>·</span>
-            <span>{payload.multi_select ? "pick one or more" : "pick one"}</span>
+            <span>
+              {single
+                ? questions[0].multi_select
+                  ? "pick one or more"
+                  : "pick one"
+                : "one submit for all"}
+            </span>
           </div>
         </div>
       </div>
 
-      <div className="rf-askuser-chips">
-        {payload.options.map((opt, i) => (
-          <button
-            key={opt.id}
-            type="button"
-            className="rf-askuser-chip"
-            data-active={chosen(opt.id)}
-            onClick={() => toggle(opt.id)}
-            disabled={busy || preview}
-            aria-pressed={chosen(opt.id)}
+      {questions.map((q, qi) => {
+        const s = states[qi];
+        const chosen = (id: string) => s.selected.includes(id);
+        const needsAnswer = !single && !isTouched(s);
+        return (
+          <div
+            key={qi}
+            style={
+              single
+                ? undefined
+                : {
+                    marginTop: qi === 0 ? 4 : 12,
+                    paddingTop: qi === 0 ? 0 : 12,
+                    borderTop: qi === 0 ? "none" : "1px solid var(--line-soft)",
+                    borderLeft: needsAnswer
+                      ? "2px solid color-mix(in oklab, var(--accent) 45%, transparent)"
+                      : "2px solid transparent",
+                    paddingLeft: 10,
+                  }
+            }
           >
-            <span className="nu">{String.fromCharCode(65 + i)}</span>
-            <span>{opt.label}</span>
-          </button>
-        ))}
-
-        {payload.allow_other ? (
-          otherMode ? (
-            <div className="rf-askuser-other-wrap">
-              <input
-                autoFocus
-                type="text"
-                className="rf-askuser-other-input"
-                value={otherText}
-                onChange={(e) => setOtherText(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter") {
-                    e.preventDefault();
-                    if (payload.multi_select) submitMulti();
-                    else submitOther();
-                  }
-                  if (e.key === "Escape") {
-                    e.preventDefault();
-                    setOtherMode(false);
-                    setOtherText("");
-                    if (!payload.multi_select) setSelected([]);
-                    else setSelected((s) => s.filter((x) => x !== OTHER_ID));
-                  }
+            {!single ? (
+              <div
+                style={{
+                  display: "flex",
+                  alignItems: "baseline",
+                  gap: 8,
+                  marginBottom: 2,
                 }}
-                placeholder={payload.multi_select ? "Type another answer (then Submit)…" : "Type a custom answer…"}
-                disabled={busy || preview}
-                maxLength={500}
-              />
-              {!payload.multi_select ? (
+              >
+                <span className="rf-askuser-title" style={{ fontSize: 13.5 }}>
+                  {q.question}
+                </span>
+                <span style={{ fontSize: 11, color: "var(--fg-subtle)" }}>
+                  {q.multi_select ? "pick one or more" : "pick one"}
+                </span>
+                <span style={{ flex: 1 }} />
                 <button
-                  type="button"
-                  className="rf-askuser-other-send"
-                  onClick={submitOther}
-                  disabled={busy || preview || !otherText.trim()}
-                  aria-label="Send custom answer"
+                  className="rf-ghost-btn"
+                  style={{ fontSize: 11, padding: "2px 8px" }}
+                  onClick={() => skipQuestion(qi)}
+                  disabled={busy || preview}
+                  aria-pressed={s.skipped}
                 >
-                  <Icons.Check size={13} />
+                  {s.skipped ? "Skipped" : "Skip"}
                 </button>
+              </div>
+            ) : null}
+
+            <div className="rf-askuser-chips">
+              {q.options.map((opt, i) => (
+                <button
+                  key={opt.id}
+                  type="button"
+                  className="rf-askuser-chip"
+                  data-active={chosen(opt.id)}
+                  onClick={() => toggle(qi, opt.id)}
+                  disabled={busy || preview}
+                  aria-pressed={chosen(opt.id)}
+                >
+                  <span className="nu">{String.fromCharCode(65 + i)}</span>
+                  <span>{opt.label}</span>
+                </button>
+              ))}
+
+              {q.allow_other ? (
+                s.otherMode ? (
+                  <div className="rf-askuser-other-wrap">
+                    <input
+                      autoFocus
+                      type="text"
+                      className="rf-askuser-other-input"
+                      value={s.otherText}
+                      onChange={(e) => {
+                        const text = e.target.value;
+                        patch(qi, (st) => ({ ...st, otherText: text }));
+                      }}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter") {
+                          e.preventDefault();
+                          if (single && !q.multi_select) submitOtherSingle(qi);
+                        }
+                        if (e.key === "Escape") {
+                          e.preventDefault();
+                          patch(qi, (st) => ({
+                            ...st,
+                            otherMode: false,
+                            otherText: "",
+                            selected: q.multi_select
+                              ? st.selected.filter((x) => x !== OTHER_ID)
+                              : [],
+                          }));
+                        }
+                      }}
+                      placeholder={
+                        single && !q.multi_select
+                          ? "Type a custom answer…"
+                          : "Type another answer (then Submit)…"
+                      }
+                      disabled={busy || preview}
+                      maxLength={500}
+                    />
+                    {single && !q.multi_select ? (
+                      <button
+                        type="button"
+                        className="rf-askuser-other-send"
+                        onClick={() => submitOtherSingle(qi)}
+                        disabled={busy || preview || !s.otherText.trim()}
+                        aria-label="Send custom answer"
+                      >
+                        <Icons.Check size={13} />
+                      </button>
+                    ) : null}
+                  </div>
+                ) : (
+                  <button
+                    type="button"
+                    className="rf-askuser-chip"
+                    data-active={chosen(OTHER_ID)}
+                    onClick={() => toggle(qi, OTHER_ID)}
+                    disabled={busy || preview}
+                  >
+                    <span className="nu">+</span>
+                    <span>Other…</span>
+                  </button>
+                )
               ) : null}
             </div>
-          ) : (
-            <button
-              type="button"
-              className="rf-askuser-chip"
-              data-active={chosen(OTHER_ID)}
-              onClick={() => toggle(OTHER_ID)}
-              disabled={busy || preview}
-            >
-              <span className="nu">+</span>
-              <span>Other…</span>
-            </button>
-          )
-        ) : null}
-      </div>
+          </div>
+        );
+      })}
 
       <div className="rf-askuser-actions">
-        <span className="hint">
-          {payload.options.slice(0, 3).map((_, i) => (
-            <kbd key={i}>{String.fromCharCode(65 + i)}</kbd>
-          ))}
-          {" "}to pick · <kbd>Esc</kbd> to skip
-        </span>
+        {single ? (
+          <span className="hint">
+            {questions[0].options.slice(0, 3).map((_, i) => (
+              <kbd key={i}>{String.fromCharCode(65 + i)}</kbd>
+            ))}
+            {" "}to pick · <kbd>Esc</kbd> to skip
+          </span>
+        ) : (
+          <span className="hint">Skip is per question — answer or skip each one</span>
+        )}
         <span style={{ flex: 1 }} />
-        <button className="rf-ghost-btn" onClick={skip} disabled={busy || preview}>Skip</button>
-        {payload.multi_select ? (
+        {single ? (
+          <button
+            className="rf-ghost-btn"
+            onClick={() => skipQuestion(0)}
+            disabled={busy || preview}
+          >
+            Skip
+          </button>
+        ) : null}
+        {single && !questions[0].multi_select ? (
           <button
             className="rf-primary-btn"
-            onClick={submitMulti}
-            disabled={busy || preview || selected.length === 0 || (otherMode && !otherText.trim())}
+            disabled={busy || preview || !allValid || touchedCount === 0}
+            onClick={() => submitAll()}
           >
-            <Icons.Check size={13} /> Submit ({selected.length})
+            <Icons.Check size={13} /> Send answer
           </button>
         ) : (
           <button
             className="rf-primary-btn"
-            disabled={busy || preview || selected.length === 0}
-            onClick={() => submit(selected, undefined)}
+            onClick={() => submitAll()}
+            disabled={
+              busy ||
+              preview ||
+              !allValid ||
+              (single && selectedTotal === 0)
+            }
           >
-            <Icons.Check size={13} /> Send answer
+            <Icons.Check size={13} />{" "}
+            {single
+              ? `Submit (${selectedTotal})`
+              : allValid
+                ? "Submit"
+                : `Answer all questions (${touchedCount} of ${questions.length})`}
           </button>
         )}
       </div>
