@@ -21,12 +21,30 @@ no fault of the server we wrote.
 The gating DoD for Step 1 is **MCP Inspector**
 (`@modelcontextprotocol/inspector`) — the protocol team's official testing
 client. Inspector connects to any MCP server over stdio or HTTP, lists
-tools and resources, and invokes them. If Inspector sees the tool and
-the resource and they return correct results, the server is protocol-correct.
+tools and resources, and invokes them. If Inspector sees the tools and
+the resource and they return correct results — including a round-trip
+write-then-restart-then-read — the server is protocol-correct.
+
+Step 1 covers **read and write** for Tier 2 semantic facts, not just
+read. The read-only framing in the original plan left a write-side gap:
+no LLM client could persist what the owner said in a conversation. The
+tell-once-remember-forever property — the whole point of the memory
+server being "useful on its own" — required the write tool from Day 1,
+not after Step 4 (harness wiring) or Step 6 (extractor).
+
+To make the write tool actually get used by LLM clients without
+client-specific configuration, the `memory://user/profile` resource
+body includes a **write-instructions preamble** alongside the fact
+list. Attaching the resource gives both the read context and the write
+nudge in one action — important because resources are the cleanest
+"attach once and forget" surface in Claude Desktop and similar clients.
 
 Claude Desktop is a **bonus** demo, not a gate. If it works on the owner's
 plan tier and Desktop version, great. If it doesn't, that's a separate
-follow-up task and does not block Step 2.
+follow-up task and does not block Step 2. The cross-thread persistence
+test ("tell Claude your name in one thread, ask in a new thread the
+next day") is a bonus DoD precisely because it depends on Claude
+Desktop's tool-use behavior, which is not under our control.
 
 ## Consequences
 
