@@ -19,6 +19,7 @@ We are past v1.0. Treat the items below as deferred *from this baseline*, not fr
 - **v1.2 (shipped)** — Activity Timeline: `activity_log` channel + persisted subagent transcripts (capped 120 msgs / 4 KB each) + frontend `ActivityTimeline.tsx` / `SubagentCard.tsx`. Entries below referencing "v1.2 ships persisted subagent transcripts" mean *this is already shipped*.
 - **v1.5 (shipped)** — Sharper Orchestration: (a) `POST /agents/test` + inline Test panel, (b) user-configurable sub-sub-agents (`agent_sub_subagents` table + per-agent UI tab), (c) typed inter-stage data channel (`stage_outputs` reducer + `depends_on_stages` on `TaskSpecLLM` + server-side splicing in `fan_out`).
 - **v1.6 (shipped)** — Ask-User HITL: builtin `ask_user(question, options[], allow_other, multi_select, rationale)` tool injected into every subagent (`agent_configs.ask_user_enabled DEFAULT TRUE`), `interrupt(...)`-based chip-card UI in chat (`AskUserCard.tsx`), Skip + Other support, hard cap of 3 distinct asks per dispatch, Test-panel preview via `GraphInterrupt` capture. See [ADR-0007](docs/adr/0007-ask-user-hitl-via-builtin-tool.md).
+- **v1.7 (shipped)** — Batched Ask-User: `ask_user(questions[1-3], rationale)` replaces the single-question schema; one `interrupt(...)` renders one card with stacked question groups, one Submit, position-matched `{answers: [...]}` resume. `ASK_USER_BATCH_CAP = 1` distinct batch per dispatch (total question budget ≤3 unchanged). Movie-recommender cold-start migrated to prose-titles-ask + one 3-question batch. See [ADR-0008](docs/adr/0008-ask-user-batched-asks.md).
 - **Lock-config-per-thread (partially shipped)** — version snapshot + drift warning is live; full historical replay is still in this file (see v1.5 section below).
 
 Anything below that does *not* contradict the above is still deferred.
@@ -225,6 +226,58 @@ Supervisor prompt is updated to "always call `find_agent` first if you're unsure
 **Plan.** Two paths: (a) shared agents are forbidden from using non-public MCP servers (simplest); (b) per-subscriber MCP credential overrides where the subscriber supplies their own auth at subscription time. (a) for the initial sharing rollout; (b) when needed.
 
 ---
+
+## Future — Horizontal Scale (multi-replica backend)
+
+Two entries surfaced by the 2026-07-02 architecture scalability review. Both
+are invisible in solo single-container mode and become real the moment a
+second backend replica (or an ephemeral cloud filesystem) exists.
+
+### Skills storage → object storage / shared volume
+
+**Why deferred.** Skills live on the container's local filesystem
+(`backend/data/skills/<owner_id>/<skill_id>/`) and ARCHITECTURE.md declares
+the filesystem the source of truth (version-controllable, IDE-editable,
+survives DB resets). With one backend container this is strictly better than
+DB blobs. With two replicas, a skill created via replica A doesn't exist on
+replica B; on an ephemeral cloud filesystem, skills vanish on redeploy.
+
+**Trigger.** Any of: a second backend replica; deploying to a platform with
+an ephemeral filesystem (Fly.io machines, Cloud Run, App Platform without a
+volume); skills authored anywhere other than the single dev box.
+
+**Plan.** Introduce a `SkillStore` interface with the current filesystem impl
+as default. Add an object-storage impl (S3/R2/GCS — folder = key prefix,
+`SKILL.md` + assets as objects) or, for the smallest step, a shared volume
+mount. `skill_loader.build_skill_bundle` and the `/skills` control-plane
+routes go through the interface; the `skills.folder_path` column becomes a
+backend-specific ref (e.g. `s3://bucket/me/<skill_id>/`). Cache bundle reads
+per `(skill_id, version)` to keep the hot path off the network.
+
+**Schema hooks.** `skills.folder_path` is already an opaque string; no
+migration needed to reinterpret it.
+
+### Cross-replica cache invalidation (supervisor + subagent memoization)
+
+**Why deferred.** `build_supervisor` (per-user, 60s TTL) and `build_subagent`
+(per `(agent_id, version)`, 300s TTL) memoize in process memory, and agent
+CRUD calls `invalidate_supervisor` / `invalidate_subagent` in-process. With
+one replica, invalidation is exact. With N replicas, an agent edit only
+invalidates the replica that served the PATCH; the others serve the stale
+build until TTL expiry. The subagent cache mostly self-heals (it's keyed by
+version, and dispatch reads the current version from the DB), but the
+supervisor's registry of agents can lag up to its TTL.
+
+**Trigger.** Second backend replica. Until then this is a non-issue.
+
+**Plan.** Either (a) accept TTL-bounded staleness and shorten the supervisor
+TTL, documented as an SLO ("agent edits propagate within 60s"), or (b) add a
+Postgres LISTEN/NOTIFY (already in the stack — no Redis needed per ADR-0004)
+channel `cache_bust` that every replica subscribes to; agent/skill mutations
+NOTIFY with `{kind, user_id, agent_id}` and each replica evicts locally.
+(b) is ~50 lines and keeps exactness; pick it if (a)'s SLO ever bites.
+
+**Schema hooks.** None.
 
 ## Future — Cloud Deploy
 

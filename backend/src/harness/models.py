@@ -301,19 +301,35 @@ class ActivityEventChitchatReplied(TypedDict):
     mode: Literal["chitchat"]
 
 
+class AskedQuestion(TypedDict):
+    """One question inside an ask_user batch (ADR-0008)."""
+
+    question: str
+    options: list[dict[str, Any]]
+    allow_other: bool
+    multi_select: bool
+
+
+class AnswerEntry(TypedDict, total=False):
+    """One position-matched answer inside an ask_user resume payload."""
+
+    selected: list[str]
+    other: str | None
+
+
 class ActivityEventAskedUser(TypedDict, total=False):
-    """A subagent paused to ask a chip-style clarifying question.
+    """A subagent paused to ask a batch of chip-style clarifying questions.
 
     Emitted as a live custom event by the ``ask_user`` builtin tool (see
-    ``harness.tools.ask_user``). The ask itself is also captured in the
-    subagent's ``transcript`` (carried back inside ``subagent_finished``)
-    so cold loads + time-travel render the Q&A the same as a live turn.
+    ``harness.tools.ask_user``). One event per batch — a batch is one HITL
+    pause-resume cycle (one ``interrupt(...)``, one ``Command(resume=...)``).
+    The ask itself is also captured in the subagent's ``transcript`` (carried
+    back inside ``subagent_finished``) so cold loads + time-travel render the
+    Q&A the same as a live turn.
 
     Populated fields differ by lifecycle stage:
-      - On interrupt: kind/ts/call_id/agent_*/request_id/question/options/
-        allow_other/multi_select/rationale
-      - On resume (separate event): kind/ts/call_id/request_id/selected/
-        other_text
+      - On interrupt: kind/ts/call_id/agent_*/request_id/questions/rationale
+      - On resume (separate event): kind/ts/call_id/agent_*/request_id/answers
     """
 
     kind: Literal["subagent_asked_user", "subagent_user_responded"]
@@ -322,13 +338,9 @@ class ActivityEventAskedUser(TypedDict, total=False):
     agent_name: str
     agent_id: str
     request_id: str
-    question: str
-    options: list[dict[str, Any]]
-    allow_other: bool
-    multi_select: bool
+    questions: list[AskedQuestion]
     rationale: str
-    selected: list[str]
-    other_text: str | None
+    answers: list[AnswerEntry]
 
 
 class SupervisorConfigurable(TypedDict, total=False):

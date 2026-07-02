@@ -1,34 +1,42 @@
 """``ask_user`` builtin tool — structured clarifying questions via HITL.
 
 When ``agent_configs.ask_user_enabled`` is true (default), every subagent is
-given this tool. The LLM calls it to elicit a single, sharp piece of context
-from the user via chip-style UI. The graph pauses via ``interrupt(...)``;
-the resume payload is rendered to natural language and returned to the model
-as the tool result. See ``docs/adr/0007-ask-user-hitl-via-builtin-tool.md``.
+given this tool. The LLM calls it with a batch of 1-3 chip-shaped questions;
+the graph pauses via a single ``interrupt(...)`` and the frontend renders one
+card with N stacked question groups. The resume payload carries one answer
+per question (position-matched), rendered to natural language before the
+model sees it. See ``docs/adr/0007-ask-user-hitl-via-builtin-tool.md`` and
+``docs/adr/0008-ask-user-batched-asks.md``.
 
 Payload contract (frontend ↔ backend):
 
 Interrupt payload (what the backend emits via ``interrupt(...)``):
     {
         "type": "ask_user",
-        "request_id": "<hex>",     # deterministic per (call_id, args)
+        "request_id": "<hex>",     # deterministic per (call_id, full batch)
         "agent": "<subagent display name>",
         "agent_id": "<agent_config_id>",
-        "question": "<the question>",
-        "options": [{"id": "...", "label": "...", "value": "..."}, ...],
-        "allow_other": true,
-        "multi_select": false,
-        "rationale": "<optional one-line context>"
+        "questions": [
+            {
+                "question": "<the question>",
+                "options": [{"id": "...", "label": "...", "value": "..."}, ...],
+                "allow_other": true,
+                "multi_select": false
+            },
+            ...
+        ],
+        "rationale": "<optional one-line context for the whole batch>"
     }
 
 Resume payload (what the frontend sends via ``Command(resume=...)``):
-    {"selected": ["<option id>", ...], "other"?: "<text>"}
-    or
-    {"selected": ["__skip__"]}     # user clicked Skip
+    {"answers": [{"selected": ["<option id>", ...], "other"?: "<text>"}, ...]}
 
-Hard cap: a subagent dispatch may invoke ``ask_user`` at most
-``ASK_USER_HARD_CAP`` *distinct* times. Distinctness is hashed from the args
-so LangGraph's replay-from-checkpoint (which re-executes the function after
+``answers[i]`` corresponds to ``questions[i]`` — position-matched, no ids.
+Per-question Skip renders as ``{"selected": ["__skip__"]}``.
+
+Batch cap: a subagent dispatch may emit at most ``ASK_USER_BATCH_CAP``
+*distinct* batches. Distinctness is hashed from the batch in emit order so
+LangGraph's replay-from-checkpoint (which re-executes the function after
 ``interrupt(...)`` returns) doesn't double-count. Beyond the cap, the tool
 short-circuits and returns a directive to answer.
 """
@@ -40,7 +48,7 @@ import hashlib
 import json
 from collections.abc import Generator
 from contextlib import contextmanager
-from typing import Any
+from typing import Any, cast
 
 from langchain_core.tools import BaseTool, StructuredTool
 from langgraph.types import interrupt
@@ -50,12 +58,16 @@ from harness.logging_setup import get_logger
 
 log = get_logger(__name__)
 
-# Tuned a notch higher than the LLM-facing recommendation in the instruction
-# block so the LLM should never hit this if it follows guidance. If it does,
-# we return a directive instead of pausing for another round.
-ASK_USER_HARD_CAP = 3
+# One batch per dispatch. The per-batch question ceiling (3) is enforced by
+# the args schema + _validate; together they keep the total question budget
+# per dispatch identical to ADR-0007's old hard cap of 3.
+ASK_USER_BATCH_CAP = 1
 
-# Reserved option id signalling "user clicked Skip on the chip card".
+# Schema-enforced bounds on batch size (ADR-0008: past three, the card
+# becomes a form — the questionnaire pattern ADR-0007 killed).
+ASK_USER_MAX_QUESTIONS = 3
+
+# Reserved option id signalling "user clicked Skip on this question".
 SKIP_ID = "__skip__"
 
 # Reserved option id used by the frontend when the user picks the "Other" chip
@@ -109,7 +121,7 @@ def ask_user_context(
 
 
 # ---------------------------------------------------------------------------
-# Replay-safe ask counter
+# Replay-safe batch counter
 # ---------------------------------------------------------------------------
 
 
@@ -122,23 +134,33 @@ _seen_request_ids: dict[str, list[str]] = {}
 
 
 def _deterministic_request_id(
-    question: str,
-    options: list[dict[str, str]],
-    allow_other: bool,
-    multi_select: bool,
+    questions: list[dict[str, Any]],
+    rationale: str,
 ) -> str:
-    """Hash the question shape so LangGraph replays don't double-count.
+    """Hash the batch shape so LangGraph replays don't double-count.
 
     The LLM's tool call args are deterministic across replay (LangGraph's
     checkpointer caches them). Hashing them gives a stable id per unique
-    ask, which we use as a set key for the hard-cap counter.
+    batch, which we use as a set key for the batch-cap counter.
+
+    The questions list stays in emit order — sorting would conflate distinct
+    batches that ask the same questions in different orders. ``sort_keys``
+    only stabilises field order *within* each question object. ``rationale``
+    is part of the hash: changing it changes the visible card, so the user
+    might answer differently.
     """
     blob = json.dumps(
         {
-            "question": question,
-            "options": [o["id"] for o in options],
-            "allow_other": allow_other,
-            "multi_select": multi_select,
+            "questions": [
+                {
+                    "question": q["question"],
+                    "options": [o["id"] for o in q["options"]],
+                    "allow_other": q["allow_other"],
+                    "multi_select": q["multi_select"],
+                }
+                for q in questions
+            ],
+            "rationale": rationale,
         },
         sort_keys=True,
         ensure_ascii=False,
@@ -151,21 +173,39 @@ def _deterministic_request_id(
 # ---------------------------------------------------------------------------
 
 
-class _AskUserArgs(BaseModel):
-    question: str = Field(
-        ...,
+class OptionSpec(BaseModel):
+    id: str = Field(..., description="Kebab-case stable identifier.")
+    label: str = Field(..., description="Display text, ≤28 chars.")
+    value: str = Field(
+        "",
         description=(
-            "One sharp question. Maximum 140 characters. Do NOT bundle "
-            "multiple questions — ask the single highest-leverage one first."
+            "The string you'll see if the user picks this option — usually "
+            "same as label."
         ),
     )
-    options: list[dict[str, Any]] = Field(
+
+
+class QuestionSpec(BaseModel):
+    question: str = Field(
+        ...,
+        description="One sharp chip-shaped question. Maximum 140 characters.",
+    )
+    options: list[OptionSpec] = Field(
         ...,
         description=(
-            "Between 2 and 6 answer options. Each option is an object with "
-            "keys 'id' (kebab-case stable identifier), 'label' (display "
-            "text, ≤28 chars), and 'value' (the string you'll see if the "
-            "user picks this option — usually same as label)."
+            "Between 2 and 6 answer options covering ~80% of likely answers."
+        ),
+    )
+    multi_select: bool = Field(
+        False,
+        description=(
+            "Set true when the question is naturally multi-valued — the "
+            "user typically has more than one valid answer at once "
+            "(genres, languages, themes, dietary restrictions, training "
+            "days). Set false ONLY when answers are mutually exclusive "
+            "(runtime length, the single mood for tonight, skill level). "
+            "If the question reads 'which (plural)' / 'what kinds' / "
+            "'any of' it is multi-select."
         ),
     )
     allow_other: bool = Field(
@@ -176,23 +216,27 @@ class _AskUserArgs(BaseModel):
             "space is genuinely closed (e.g. yes/no)."
         ),
     )
-    multi_select: bool = Field(
-        False,
+
+
+class _AskUserArgs(BaseModel):
+    questions: list[QuestionSpec] = Field(
+        ...,
+        min_length=1,
+        max_length=ASK_USER_MAX_QUESTIONS,
         description=(
-            "Set true when the question is naturally multi-valued — the "
-            "user typically has more than one valid answer at once. "
-            "Examples: genres they enjoy, languages they watch in, themes "
-            "that resonate, dietary restrictions, training days. Set false "
-            "ONLY when answers are mutually exclusive (runtime length, the "
-            "single mood for tonight, skill level). If the question reads "
-            "'which (plural)' / 'what kinds' / 'any of' it is multi-select."
+            "1-3 chip-shaped questions rendered as one card with one "
+            "Submit. Bundle 2-3 ONLY when every question is chip-shaped, "
+            "the questions are independent of each other's answers, and "
+            "they all feed the same downstream decision. If only one "
+            "question matters, send one — don't pad the batch."
         ),
     )
     rationale: str = Field(
         "",
         description=(
-            "Optional one-line context rendered under the question. Keep "
-            "≤120 chars. Helps the user understand why you need this."
+            "Optional one-line context rendered under the card, shared by "
+            "the whole batch. Keep ≤120 chars. Helps the user understand "
+            "why you need this."
         ),
     )
 
@@ -205,14 +249,29 @@ class _AskUserArgs(BaseModel):
 INSTRUCTION_BLOCK = """\
 ## Asking for clarification
 
-You have an `ask_user` tool that pauses the run and asks the user a single
-question via chip-style UI. Use it when missing information would
-meaningfully change your answer — never as a safety blanket.
+You have an `ask_user` tool that pauses the run and asks the user 1-3
+chip-shaped questions via a single card. Use it when missing information
+would meaningfully change your answer — never as a safety blanket.
 
 Strict rules:
-- **One question at a time.** Never bundle. If two facts matter, ask the
-  more important one first and wait for the answer before deciding whether
-  to ask the next.
+- **Batch only when batching is correct.** Bundle 2-3 questions in one call
+  ONLY when ALL of these hold:
+  1. Every question is chip-shaped (a small constrained answer set).
+     Open-ended questions are NEVER in a batch.
+  2. The questions are independent — none depends on the answer to another.
+     If question B's options depend on A's answer, ask A first, see the
+     answer, then ask B in a separate call.
+  3. All questions feed the same downstream decision. Don't bundle
+     "what genre?" with "what's your favourite restaurant?" just because
+     you have the cap available.
+- **Don't pad batches.** If only one question would meaningfully change
+  your answer, ask one. Two related ones, ask two. Three is the ceiling,
+  not the goal. Padding to fill the cap is a UX harm.
+- **One batch per turn.** You have one batch per dispatch. Use it well or
+  skip it.
+- **Open-ended answers still go in prose.** Movie titles, names, anything
+  from an unbounded set — ask in your final answer, not via `ask_user`,
+  even alongside a chip batch.
 - **Prefer not asking.** If you can produce a reasonable response and
   confirm in the answer, do that. Most users prefer a sharp draft to a
   questionnaire.
@@ -222,9 +281,10 @@ Strict rules:
   Don't ask things you can reasonably infer from the conversation so far,
   from defaults, or from common sense.
 - **Coherence: options must actually answer the question.** Before sending,
-  mentally check: *if a user picked exactly one (or several) of these
-  chips, would that answer my question?* If not, you've designed an
-  incoherent ask — fix the question or the chips before sending.
+  mentally check every question in the batch: *if a user picked exactly one
+  (or several) of these chips, would that answer my question?* If not,
+  you've designed an incoherent ask — fix the question or the chips before
+  sending.
 
   Bad: question "Can you share movies you've loved recently?" with chips
        ["Last year", "Last 2 years", "Last month"]
@@ -235,19 +295,16 @@ Strict rules:
   answer is a movie title, a song, a person's name, a paragraph of
   context, or any free-form value — chips cannot enumerate it, and the
   user should not be forced into 'Other' for the *only* sensible answer.
-  Do NOT call ask_user. Instead, mention it in your final answer in plain
-  prose: "If you'd like to share a couple titles you've loved recently,
-  I can tailor further — for now I'll start with what I have." The user
-  can answer in the next turn if they choose.
+  Do NOT put it in a batch. Instead, mention it in your final answer in
+  plain prose: "If you'd like to share a couple titles you've loved
+  recently, I can tailor further — for now I'll start with what I have."
+  The user can answer in the next turn if they choose.
 
   ask_user is for *bucket-able* answer spaces with a small set of likely
   picks: genres, languages, runtime ranges, themes, moods, dietary
   preferences, training days. Titles, names, and prose are NOT bucket-able.
 - **Design options that cover ~80% of likely answers** so the 'Other' chip
   is a genuine escape hatch, not the default. Keep labels short (≤28 chars).
-- **Budget your asks.** A hard limit cuts you off after a few asks per
-  turn. If you've already asked once or twice, lean toward producing an
-  answer rather than asking again.
 
 ### Options must directly answer the question
 
@@ -255,7 +312,7 @@ Every option, when read after the question mark, should form a coherent
 answer. If you can't write "[Question]? → [Option]" as a natural-sounding
 reply, the chips don't match the question — rewrite the question or
 abandon the ask. This is the single most common failure mode; check it
-before calling the tool.
+for every question in the batch before calling the tool.
 
 Coherent (option *answers* the question):
 - "Which genres do you enjoy?" → "Action" ✓
@@ -282,9 +339,9 @@ needs, do one of these instead:
   chips like `80s`, `90s`, `2000s`, `recent`. You get useful signal
   without forcing the user to recall titles.
 
-### Choosing `multi_select`
+### Choosing `multi_select` (per question)
 
-This is one of the most important decisions you make on every ask.
+This is one of the most important decisions you make on every question.
 
 - **Set `multi_select=true`** when the question is *naturally multi-valued* —
   the user almost certainly has more than one valid answer at once. Examples:
@@ -305,29 +362,9 @@ If in doubt and the question reads "which (plural)" / "what kinds" /
 "any of" — it's multi-select. If it reads "what" / "how much" / "which one"
 — it's single-select.
 
-### Staged refinement (use earlier answers to shape later asks)
-
-After the user answers, the tool result tells you what they picked
-verbatim (e.g. "User selected: Action, Sci-Fi"). Use that to *tailor the
-next ask* — don't re-pose a generic question. Each follow-up should narrow
-based on what you now know.
-
-Example flow (movie recommender):
-  1. ask_user("Which genres do you enjoy?", multi_select=true,
-              options=[action, sci-fi, comedy, drama, horror, romance])
-     → "User selected: Action, Sci-Fi"
-  2. ask_user("Which vibe within Action / Sci-Fi tonight?",
-              multi_select=false,
-              options=["Mad Max chaos", "Inception-cerebral",
-                       "Marvel-team-up", "Blade-Runner-noir"])
-     → "User selected: Inception-cerebral"
-  3. (Optional, only if still ambiguous) ask_user about runtime, era, etc.
-
-Three asks total in that flow — at the cap. Most flows should use fewer.
-
 When you decide NOT to ask, just answer. When you decide TO ask, call
-`ask_user` once with the single highest-leverage question and the right
-`multi_select` setting.
+`ask_user` once with only the questions that are load-bearing, each with
+the right `multi_select` setting.
 """
 
 
@@ -345,25 +382,26 @@ def build_ask_user_tool() -> BaseTool:
     """
 
     async def _ask(
-        question: str,
-        options: list[dict[str, Any]],
-        allow_other: bool = True,
-        multi_select: bool = False,
+        questions: list[QuestionSpec | dict[str, Any]],
         rationale: str = "",
     ) -> str:
-        # ---- validation -----------------------------------------------------
-        err = _validate(question, options)
+        raw_questions: list[dict[str, Any]] = [
+            q.model_dump() if isinstance(q, QuestionSpec) else q for q in questions
+        ]
+
+        # ---- validation (before hash + counter: a rejected batch does not
+        # consume the dispatch's one-batch budget) --------------------------
+        err = _validate(raw_questions)
         if err is not None:
             return err
-        normalised = _normalise_options(options)
+        normalised = _normalise_questions(raw_questions)
+        rationale_str = rationale.strip()
 
-        # ---- replay-safe hard cap -------------------------------------------
+        # ---- replay-safe batch cap ----------------------------------------
         call_id = _call_id.get()
         agent_name = _agent_name.get()
         agent_id = _agent_id.get()
-        request_id = _deterministic_request_id(
-            question.strip(), normalised, bool(allow_other), bool(multi_select)
-        )
+        request_id = _deterministic_request_id(normalised, rationale_str)
         seen = _seen_request_ids.setdefault(call_id or "<no-call-id>", [])
         if request_id not in seen:
             seen.append(request_id)
@@ -371,18 +409,18 @@ def build_ask_user_tool() -> BaseTool:
         else:
             new_ask = False
 
-        if len(seen) > ASK_USER_HARD_CAP:
+        if len(seen) > ASK_USER_BATCH_CAP:
             log.warning(
-                "ask_user.hard_cap_reached",
+                "ask_user.batch_cap_reached",
                 agent=agent_name,
                 call_id=call_id,
                 request_id=request_id,
                 count=len(seen),
             )
             return (
-                f"ask_user blocked: you've already asked {ASK_USER_HARD_CAP} "
-                "clarifying questions this turn. Produce an answer with the "
-                "information you have — do not call ask_user again."
+                "ask_user blocked: you've already used your one batch this "
+                "turn. Produce an answer with the information you have — do "
+                "not call ask_user again."
             )
 
         payload: dict[str, Any] = {
@@ -390,16 +428,14 @@ def build_ask_user_tool() -> BaseTool:
             "request_id": request_id,
             "agent": agent_name,
             "agent_id": agent_id,
-            "question": question.strip(),
-            "options": normalised,
-            "allow_other": bool(allow_other),
-            "multi_select": bool(multi_select),
-            "rationale": rationale.strip() if isinstance(rationale, str) else "",
+            "questions": normalised,
+            "rationale": rationale_str,
         }
 
-        # ---- live activity-log emission (best-effort) -----------------------
+        # ---- live activity-log emission (best-effort) ---------------------
         # Only emit on first-seen request_id to avoid duplicate timeline rows
-        # on LangGraph replay after resume.
+        # on LangGraph replay after resume. One event per batch — a batch is
+        # one interrupt/resume cycle.
         if new_ask:
             _emit_asked_event(payload)
 
@@ -408,46 +444,48 @@ def build_ask_user_tool() -> BaseTool:
             agent=agent_name,
             call_id=call_id,
             request_id=request_id,
-            n_asks=len(seen),
-            options=[o["id"] for o in normalised],
-            allow_other=bool(allow_other),
-            multi_select=bool(multi_select),
+            batch_size=len(normalised),
+            had_other_enabled=any(q["allow_other"] for q in normalised),
+            had_multi_select=any(q["multi_select"] for q in normalised),
         )
 
-        # ---- pause + render decision ----------------------------------------
-        decision = interrupt(payload)
+        # ---- pause + render decision --------------------------------------
+        decision: Any = interrupt(payload)
         rendered = _render_decision(decision, normalised)
 
-        # Mirror the user's choice to the live stream so the timeline can
+        # Mirror the user's choices to the live stream so the timeline can
         # close the loop visually as soon as resume re-enters.
         _emit_responded_event(call_id, agent_name, agent_id, request_id, decision)
         return rendered
 
-    return StructuredTool.from_function(
+    return StructuredTool.from_function(  # pyright: ignore[reportUnknownMemberType]
         coroutine=_ask,
         name="ask_user",
         description=(
-            "Pause and ask the user ONE clarifying question via chip-style UI. "
-            "Use only when a missing piece of information would meaningfully "
-            "change your answer, AND the answer space is a small constrained "
-            "set you can enumerate. Provide 2-6 answer options (labels ≤28 "
-            "chars) covering ~80% of likely answers; keep allow_other=true "
-            "so the user can type a custom answer. "
-            "CRITICAL #1 — coherence: every option, when read as a reply to "
-            "the question, must form a coherent answer. If the chips are on "
+            "Pause and ask the user 1-3 chip-shaped clarifying questions via "
+            "a single card with one Submit. Use only when missing information "
+            "would meaningfully change your answer, AND every answer space is "
+            "a small constrained set you can enumerate. Per question: provide "
+            "2-6 answer options (labels ≤28 chars) covering ~80% of likely "
+            "answers; keep allow_other=true so the user can type a custom "
+            "answer. "
+            "CRITICAL #1 — batch discipline: bundle 2-3 questions ONLY when "
+            "all are chip-shaped, independent of each other's answers, and "
+            "feed the same downstream decision. If only one question matters, "
+            "send one — never pad the batch. You get ONE batch per turn. "
+            "CRITICAL #2 — coherence: every option, when read as a reply to "
+            "its question, must form a coherent answer. If the chips are on "
             "a different axis than the question (e.g. asking 'movies you "
             "loved?' with chips 'Last year/Last month' — time, not titles), "
             "rewrite or skip. Do not use this tool for open-ended answers "
             "like titles, names, or descriptions — produce a draft from "
             "defaults instead, or ask an adjacent chip-shaped question. "
-            "CRITICAL #2 — multi_select: set true when the answer is "
-            "naturally multi-valued (genres, languages, themes, dietary "
-            "preferences, days of week). Set false ONLY when answers are "
-            "mutually exclusive (runtime length, single mood, skill level). "
-            "Returns the user's choice as text. Never bundle multiple "
-            "questions in one call — if you need a second clarification, "
-            "ask again only after seeing the first answer, and tailor the "
-            "next options to what was picked."
+            "CRITICAL #3 — multi_select (per question): set true when the "
+            "answer is naturally multi-valued (genres, languages, themes, "
+            "dietary preferences, days of week). Set false ONLY when answers "
+            "are mutually exclusive (runtime length, single mood, skill "
+            "level). Returns the user's answers as text, one line per "
+            "question."
         ),
         args_schema=_AskUserArgs,
     )
@@ -458,22 +496,65 @@ def build_ask_user_tool() -> BaseTool:
 # ---------------------------------------------------------------------------
 
 
-def _validate(question: str, options: list[dict[str, Any]]) -> str | None:
-    if not isinstance(question, str) or not question.strip():
-        return "ask_user error: question must be a non-empty string."
-    if len(question) > 140:
-        return "ask_user error: question too long (max 140 chars)."
-    if not isinstance(options, list) or not (2 <= len(options) <= 6):
-        return "ask_user error: provide between 2 and 6 options."
+def _validate(questions: list[dict[str, Any]]) -> str | None:
+    """Whole-batch validation — first failure rejects the entire batch.
+
+    Runs *before* hash + counter logic so a rejected batch does not consume
+    the dispatch's one-batch budget. Errors carry the question position so
+    the model can pinpoint and fix.
+    """
+    if not (1 <= len(questions) <= ASK_USER_MAX_QUESTIONS):
+        return (
+            f"ask_user error: batch must have 1-{ASK_USER_MAX_QUESTIONS} "
+            f"questions (got {len(questions)})."
+        )
+    for i, q in enumerate(questions, start=1):
+        err = _validate_question(q, position=i)
+        if err is not None:
+            return err
     return None
 
 
-def _normalise_options(options: list[dict[str, Any]]) -> list[dict[str, str]]:
+def _validate_question(q: dict[str, Any], position: int) -> str | None:
+    prefix = f"ask_user error: question {position} — "
+    question: Any = q.get("question")
+    options: Any = q.get("options")
+    if not isinstance(question, str) or not question.strip():
+        return prefix + "question must be a non-empty string."
+    if len(question) > 140:
+        return prefix + "question too long (max 140 chars)."
+    options_list = cast("list[Any] | None", options if isinstance(options, list) else None)
+    if options_list is None or not (2 <= len(options_list) <= 6):
+        got = 0 if options_list is None else len(options_list)
+        return prefix + f"options must be 2-6 (got {got})."
+    return None
+
+
+def _normalise_questions(
+    questions: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    return [
+        {
+            "question": str(q["question"]).strip(),
+            "options": _normalise_options(_option_dicts(q.get("options", []))),
+            "allow_other": bool(q.get("allow_other", True)),
+            "multi_select": bool(q.get("multi_select", False)),
+        }
+        for q in questions
+    ]
+
+
+def _option_dicts(options: list[Any]) -> list[dict[str, Any]]:
+    return [o.model_dump() if isinstance(o, OptionSpec) else o for o in options]
+
+
+def _normalise_options(options: list[Any]) -> list[dict[str, str]]:
     out: list[dict[str, str]] = []
     seen: set[str] = set()
-    for raw in options:
-        if not isinstance(raw, dict):
+    for raw_item in options:
+        if not isinstance(raw_item, dict):
             continue
+        raw = cast("dict[str, Any]", raw_item)
         oid = str(raw.get("id", "")).strip()
         label = str(raw.get("label", "")).strip()
         if not oid or not label:
@@ -498,27 +579,58 @@ def _normalise_options(options: list[dict[str, Any]]) -> list[dict[str, str]]:
 
 
 def _render_decision(
-    decision: Any, options: list[dict[str, str]]
+    decision: Any, questions: list[dict[str, Any]]
 ) -> str:
     """Translate the frontend's resume payload to a natural-language string.
 
-    The LLM never sees the raw JSON — it sees a tool result like "User
-    selected: Cozy" so the next reasoning step is fed clean text.
+    The LLM never sees the raw JSON — it sees a tool result like
+    "User answers:\\n- Which genres? → Action, Sci-Fi" so the next
+    reasoning step is fed clean text. ``answers[i]`` maps to
+    ``questions[i]`` by position.
     """
     if not isinstance(decision, dict):
         return "User did not respond."
     decision_dict: dict[str, Any] = decision  # type: ignore[assignment]
-    raw_selected: Any = decision_dict.get("selected") or []
-    raw_other: Any = decision_dict.get("other")
-    if not isinstance(raw_selected, list):
+    raw_answers: Any = decision_dict.get("answers")
+    if not isinstance(raw_answers, list):
         return "User did not respond."
-    selected: list[str] = [str(x) for x in raw_selected]  # type: ignore[arg-type]
+    answers_list = cast("list[Any]", raw_answers)
+    if len(answers_list) != len(questions):
+        # Contract violation — answers are position-matched to questions.
+        return (
+            f"ask_user error: resume carried {len(answers_list)} answers for "
+            f"{len(questions)} questions. Treat all questions as unanswered "
+            "and produce the best response you can without this information."
+        )
 
-    if selected == [SKIP_ID]:
+    lines: list[str] = []
+    all_skipped = True
+    for q, raw in zip(questions, answers_list, strict=True):
+        rendered = _render_answer(raw, q["options"])
+        if rendered != "declined to answer":
+            all_skipped = False
+        lines.append(f"- {q['question']} → {rendered}")
+
+    if all_skipped:
         return (
             "User declined to answer. Produce the best response you can "
             "without this information."
         )
+    return "User answers:\n" + "\n".join(lines)
+
+
+def _render_answer(answer: Any, options: list[dict[str, str]]) -> str:
+    if not isinstance(answer, dict):
+        return "declined to answer"
+    answer_dict: dict[str, Any] = answer  # type: ignore[assignment]
+    raw_selected: Any = answer_dict.get("selected") or []
+    raw_other: Any = answer_dict.get("other")
+    if not isinstance(raw_selected, list):
+        return "declined to answer"
+    selected: list[str] = [str(x) for x in raw_selected]  # type: ignore[arg-type]
+
+    if selected == [SKIP_ID]:
+        return "declined to answer"
 
     by_id: dict[str, str] = {o["id"]: o["value"] for o in options}
     values: list[str] = []
@@ -530,10 +642,8 @@ def _render_decision(
             values.append(by_id[sid])
 
     if not values:
-        return "User did not respond."
-    if len(values) == 1:
-        return f"User selected: {values[0]}"
-    return "User selected: " + ", ".join(values)
+        return "declined to answer"
+    return ", ".join(values)
 
 
 # ---------------------------------------------------------------------------
@@ -542,7 +652,7 @@ def _render_decision(
 
 
 def _emit_asked_event(payload: dict[str, Any]) -> None:
-    """Emit a live ``subagent_asked_user`` custom event."""
+    """Emit a live ``subagent_asked_user`` custom event (one per batch)."""
     writer = _maybe_writer()
     if writer is None:
         return
@@ -555,10 +665,7 @@ def _emit_asked_event(payload: dict[str, Any]) -> None:
                 "agent_name": payload["agent"],
                 "agent_id": payload["agent_id"],
                 "request_id": payload["request_id"],
-                "question": payload["question"],
-                "options": payload["options"],
-                "allow_other": payload["allow_other"],
-                "multi_select": payload["multi_select"],
+                "questions": payload["questions"],
                 "rationale": payload["rationale"],
             }
         )
@@ -579,12 +686,27 @@ def _emit_responded_event(
     if not isinstance(decision, dict):
         return
     decision_dict: dict[str, Any] = decision  # type: ignore[assignment]
-    raw_selected: Any = decision_dict.get("selected")
-    if not isinstance(raw_selected, list):
+    raw_answers: Any = decision_dict.get("answers")
+    if not isinstance(raw_answers, list):
         return
-    selected: list[str] = [str(x) for x in raw_selected]  # type: ignore[arg-type]
-    raw_other: Any = decision_dict.get("other")
-    other_text: str | None = raw_other if isinstance(raw_other, str) else None
+    answers_src = cast("list[Any]", raw_answers)
+    answers: list[dict[str, Any]] = []
+    for raw in answers_src:
+        if not isinstance(raw, dict):
+            answers.append({"selected": [SKIP_ID]})
+            continue
+        raw_dict: dict[str, Any] = raw  # type: ignore[assignment]
+        raw_selected: Any = raw_dict.get("selected")
+        selected: list[str] = (
+            [str(x) for x in raw_selected]  # type: ignore[arg-type]
+            if isinstance(raw_selected, list)
+            else [SKIP_ID]
+        )
+        entry: dict[str, Any] = {"selected": selected}
+        raw_other: Any = raw_dict.get("other")
+        if isinstance(raw_other, str):
+            entry["other"] = raw_other
+        answers.append(entry)
     try:
         writer(
             {
@@ -594,8 +716,7 @@ def _emit_responded_event(
                 "agent_name": agent_name,
                 "agent_id": agent_id,
                 "request_id": request_id,
-                "selected": selected,
-                "other_text": other_text,
+                "answers": answers,
             }
         )
     except Exception:  # pragma: no cover - defensive
