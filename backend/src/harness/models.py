@@ -43,6 +43,13 @@ class PublicationState(StrEnum):
     published = "published"
 
 
+class ClarificationMode(StrEnum):
+    off = "off"
+    when_needed = "when_needed"
+    calibration_first = "calibration_first"
+    always_confirm = "always_confirm"
+
+
 # ---------------------------------------------------------------------------
 # DB-shaped Pydantic models (read/write the control plane via these)
 # ---------------------------------------------------------------------------
@@ -61,6 +68,7 @@ class AgentConfig(BaseModel):
     visibility: Visibility = Visibility.private
     require_tool_approval: bool = False
     ask_user_enabled: bool = True
+    clarification_mode: ClarificationMode = ClarificationMode.when_needed
     subagent_enabled: bool = True
     publication_state: PublicationState = PublicationState.published
     published_version: int = 1
@@ -81,6 +89,7 @@ class AgentConfigCreate(BaseModel):
     visibility: Visibility = Visibility.private
     require_tool_approval: bool = False
     ask_user_enabled: bool = True
+    clarification_mode: ClarificationMode = ClarificationMode.when_needed
     subagent_enabled: bool = True
     routing_profile: dict[str, Any] = Field(default_factory=dict)
 
@@ -95,6 +104,7 @@ class AgentConfigUpdate(BaseModel):
     visibility: Visibility | None = None
     require_tool_approval: bool | None = None
     ask_user_enabled: bool | None = None
+    clarification_mode: ClarificationMode | None = None
     subagent_enabled: bool | None = None
     routing_profile: dict[str, Any] | None = None
 

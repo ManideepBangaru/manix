@@ -11,6 +11,7 @@ from starlette.routing import Route
 
 from harness.control_plane._helpers import current_user_id, err, ok
 from harness.db import connection, transaction
+from harness.subagent_factory import invalidate_all_subagents
 from harness.supervisor import invalidate_supervisor
 from harness.tools.builtin import list_builtins
 
@@ -101,9 +102,52 @@ async def list_builtin_tools(request: Request) -> Response:
     return ok(list_builtins())
 
 
+async def list_prompt_templates(_request: Request) -> Response:
+    async with connection() as conn:
+        rows = (
+            await conn.execute(
+                text("SELECT key, content, version, updated_at FROM prompt_templates ORDER BY key")
+            )
+        ).mappings().all()
+    return ok([dict(row) for row in rows])
+
+
+async def update_prompt_template(request: Request) -> Response:
+    key = request.path_params["key"]
+    body = await request.json()
+    content = str(body.get("content") or "").strip()
+    if not content:
+        return err("content is required", 400)
+    async with transaction() as conn:
+        row = (
+            await conn.execute(
+                text(
+                    "UPDATE prompt_templates SET content = :content, version = version + 1, "
+                    "updated_at = NOW() WHERE key = :key RETURNING key, content, version, updated_at"
+                ),
+                {"key": key, "content": content},
+            )
+        ).mappings().first()
+        if row is not None:
+            await conn.execute(
+                text(
+                    "INSERT INTO prompt_template_versions (key, version, content) "
+                    "VALUES (:key, :version, :content)"
+                ),
+                dict(row),
+            )
+    if row is None:
+        return err("prompt template not found", 404)
+    invalidate_supervisor(current_user_id(request))
+    invalidate_all_subagents()
+    return ok(dict(row))
+
+
 routes: list[Route] = [
     Route("/settings/supervisor", get_supervisor_settings, methods=["GET"]),
     Route("/settings/supervisor", update_supervisor_settings, methods=["PATCH"]),
     Route("/providers", list_providers, methods=["GET"]),
     Route("/tools/builtin", list_builtin_tools, methods=["GET"]),
+    Route("/settings/prompt-templates", list_prompt_templates, methods=["GET"]),
+    Route("/settings/prompt-templates/{key}", update_prompt_template, methods=["PATCH"]),
 ]

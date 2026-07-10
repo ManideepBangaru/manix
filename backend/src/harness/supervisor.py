@@ -62,8 +62,12 @@ from harness.config import get_settings
 from harness.db import connection
 from harness.logging_setup import get_logger
 from harness.memory_client import get_user_profile_block, trigger_extract
+from harness.prompt_templates import (
+    CHITCHAT_TEMPLATE,
+    ROUTER_TEMPLATE,
+    load_prompt_templates,
+)
 from harness.router_prompt import (
-    CHITCHAT_SYSTEM_PROMPT,
     PlanLLM,
     build_router_system_prompt,
 )
@@ -292,6 +296,7 @@ async def build_supervisor(user_id: str | None = None) -> Any:
     user_id = user_id or get_settings().owner_id
 
     settings = await _load_supervisor_settings(user_id)
+    prompt_templates = await load_prompt_templates()
     stamp = settings["updated_at"].isoformat()
 
     cached = _cache.get(user_id)
@@ -320,6 +325,7 @@ async def build_supervisor(user_id: str | None = None) -> Any:
     checkpointer = await get_checkpointer()
 
     router_system = build_router_system_prompt(
+        template=prompt_templates[ROUTER_TEMPLATE].content,
         routing_prompt_extra=settings["routing_prompt"] or "",
         registry=[(b.name, b.description, b.routing_profile) for b in builds],
     )
@@ -429,9 +435,9 @@ async def build_supervisor(user_id: str | None = None) -> Any:
         # behaves exactly as it did pre-Step-4.
         profile_block = await get_user_profile_block(user_id)
         system_content = (
-            f"{profile_block}\n{CHITCHAT_SYSTEM_PROMPT}"
+            f"{profile_block}\n{prompt_templates[CHITCHAT_TEMPLATE].content}"
             if profile_block
-            else CHITCHAT_SYSTEM_PROMPT
+            else prompt_templates[CHITCHAT_TEMPLATE].content
         )
         # Stream the reply via ``astream`` so the frontend receives per-chunk
         # ``AIMessageChunk`` deltas through LangGraph's ``messages`` stream
@@ -889,6 +895,7 @@ async def preview_routing(
 ) -> dict[str, Any]:
     """Run the structured router without dispatching workers or tools."""
     settings = await _load_supervisor_settings(user_id)
+    prompt_templates = await load_prompt_templates()
     async with connection() as conn:
         rows = list(
             await conn.execute(
@@ -921,6 +928,7 @@ async def preview_routing(
         for r in rows
     ]
     router_system = build_router_system_prompt(
+        template=prompt_templates[ROUTER_TEMPLATE].content,
         routing_prompt_extra=settings["routing_prompt"] or "",
         registry=registry,
     )

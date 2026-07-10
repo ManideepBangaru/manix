@@ -75,11 +75,12 @@ async def create_agent(request: Request) -> Response:
                     INSERT INTO agent_configs
                       (owner_id, name, description, provider, model, model_params,
                        system_prompt, visibility, require_tool_approval,
-                       ask_user_enabled, subagent_enabled, publication_state,
+                       ask_user_enabled, clarification_mode, subagent_enabled, publication_state,
                        published_version, routing_profile)
                     VALUES (:owner_id, :name, :description, :provider, :model,
                             CAST(:model_params AS jsonb), :system_prompt, :visibility,
                             :require_tool_approval, :ask_user_enabled,
+                            :clarification_mode,
                             :subagent_enabled, 'draft', 0,
                             CAST(:routing_profile AS jsonb))
                     RETURNING *
@@ -96,6 +97,7 @@ async def create_agent(request: Request) -> Response:
                     "visibility": body.visibility.value,
                     "require_tool_approval": body.require_tool_approval,
                     "ask_user_enabled": body.ask_user_enabled,
+                    "clarification_mode": body.clarification_mode.value,
                     "subagent_enabled": body.subagent_enabled,
                     "routing_profile": _jsonb(body.routing_profile),
                 },
@@ -663,6 +665,7 @@ async def test_agent(request: Request) -> Response:
         # otherwise default-on so the test panel surfaces the chip UI for
         # unsaved configs too.
         "ask_user_enabled": True,
+        "clarification_mode": "when_needed",
         "version": 0,
         "skills": [],
         "mcps": [],
@@ -680,6 +683,7 @@ async def test_agent(request: Request) -> Response:
         cfg["builtins"] = saved["builtins"]
         cfg["sub_subagents"] = saved.get("sub_subagents", [])
         cfg["ask_user_enabled"] = bool(saved.get("ask_user_enabled", True))
+        cfg["clarification_mode"] = str(saved.get("clarification_mode", "when_needed"))
 
     started = time.monotonic()
     try:

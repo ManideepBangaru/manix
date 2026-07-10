@@ -48,6 +48,7 @@ export interface Agent {
   visibility: "private" | "unlisted" | "public";
   require_tool_approval: boolean;
   ask_user_enabled: boolean;
+  clarification_mode: "off" | "when_needed" | "calibration_first" | "always_confirm";
   subagent_enabled: boolean;
   version: number;
   publication_state: "draft" | "published";

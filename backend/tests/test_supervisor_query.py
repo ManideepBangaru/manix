@@ -27,6 +27,7 @@ def test_query_text_includes_owner_subscription_and_public_clauses() -> None:
 
 def test_router_catalog_renders_routing_profile() -> None:
     prompt = build_router_system_prompt(
+        "{registry}",
         "",
         [
             (

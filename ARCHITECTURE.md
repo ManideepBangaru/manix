@@ -708,3 +708,42 @@ invalidation; no change to Router–Plan–Dispatch topology or HITL protocol.
 **Deferred.** Immutable `agent_config_versions` history and strict historical
 replay remain deferred; `version` currently protects cache correctness and
 publication rollout only.
+
+### 2026-07-10 — Ask-User clarification channel enforcement
+
+**Change.** The shared Ask-User policy and tool description make the
+interaction channel explicit: when a subagent needs a user answer to
+continue, it must call `ask_user`; it may not put a clarifying question in an
+ordinary assistant response. For an open-ended information need, the agent
+either asks an adjacent chip-shaped question with `allow_other=true`, or
+proceeds with a clearly stated assumption.
+
+**Why.** The v1.7 prompt simultaneously encouraged card usage and authorised
+open-ended questions in prose. Models could therefore satisfy a clarification
+need without invoking the HITL tool, causing the card to be skipped even when
+`ask_user_enabled` was true. The new answer-or-interrupt rule removes that
+competing output path while preserving the existing restraint and batch caps.
+
+**Classification.** Tweak — prompt policy and regression tests only. No graph
+topology, database schema, interrupt payload, resume contract, or frontend card
+change.
+
+### 2026-07-10 — Database-owned runtime prompt templates
+
+**Change.** Runtime LLM instructions are now owned by PostgreSQL rather than
+Python constants. Migration `005_prompt_templates.sql` seeds a versioned
+template registry for router policy, chitchat behavior, Ask-User policy and
+tool guidance, and the fixed research/summarizer helper agents. The runtime
+loads those templates at graph build time and fails closed if a required row is
+missing. `GET /settings/prompt-templates` lists the templates; `PATCH
+/settings/prompt-templates/{key}` updates one, increments its version, retains
+the prior version, and invalidates supervisor and worker graph caches.
+
+**Why.** Prompt and policy edits are operational configuration, not application
+deployments. Keeping them in DB allows the harness to pick up a policy change
+on the next graph build without rebuilding its Docker image, while migrations
+provide reproducible initial content for a new database.
+
+**Classification.** Rebuild — prompt ownership moves from code to the control
+plane. Tool implementations, schemas, interrupt payloads, and agent-authored
+system prompts remain unchanged.

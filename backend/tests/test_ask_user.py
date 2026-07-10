@@ -237,7 +237,7 @@ async def test_batch_cap_one_batch_per_dispatch(monkeypatch: pytest.MonkeyPatch)
 
     monkeypatch.setattr("harness.tools.ask_user.interrupt", _fake_interrupt)
 
-    tool = build_ask_user_tool()
+    tool = build_ask_user_tool("test description")
     assert ASK_USER_BATCH_CAP == 1
 
     with ask_user_context(call_id="cap-test", agent_name="t", agent_id="t-id"):
@@ -266,7 +266,7 @@ async def test_rejected_batch_does_not_consume_budget(
         return {"answers": [{"selected": ["opt-0"]}] * len(payload["questions"])}
 
     monkeypatch.setattr("harness.tools.ask_user.interrupt", _fake_interrupt)
-    tool = build_ask_user_tool()
+    tool = build_ask_user_tool("test description")
 
     with ask_user_context(call_id="budget-test", agent_name="t", agent_id="t-id"):
         # Malformed batch (1 option) — rejected, budget untouched.
@@ -288,7 +288,7 @@ async def test_validation_errors_reach_tool_result(
         return {"answers": [{"selected": ["a"]}]}
 
     monkeypatch.setattr("harness.tools.ask_user.interrupt", _fake_interrupt)
-    tool = build_ask_user_tool()
+    tool = build_ask_user_tool("test description")
     with ask_user_context(call_id="val-test", agent_name="t", agent_id="t-id"):
         out = await tool.ainvoke({"questions": [_q("")]})
         assert "error" in out.lower()
@@ -306,7 +306,7 @@ async def test_interrupt_payload_shape(monkeypatch: pytest.MonkeyPatch) -> None:
         return {"answers": [{"selected": ["opt-0"]}] * len(payload["questions"])}
 
     monkeypatch.setattr("harness.tools.ask_user.interrupt", _fake_interrupt)
-    tool = build_ask_user_tool()
+    tool = build_ask_user_tool("test description")
 
     with ask_user_context(call_id="shape-test", agent_name="movie", agent_id="m-1"):
         await tool.ainvoke(

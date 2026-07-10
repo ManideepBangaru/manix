@@ -12,7 +12,7 @@ from typing import Any
 from harness.tools.builtin import _http_get_factory, _web_search_factory
 
 
-def default_subagents() -> list[dict[str, Any]]:
+def default_subagents(templates: dict[str, str]) -> list[dict[str, Any]]:
     """Spec list consumed by ``deepagents.create_deep_agent``.
 
     Each entry is a {name, description, prompt, tools} dict — the schema
@@ -25,33 +25,14 @@ def default_subagents() -> list[dict[str, Any]]:
     return [
         {
             "name": "research-agent",
-            "description": (
-                "Use for open-ended research tasks: gather information from the web, "
-                "summarise sources, return findings with citations."
-            ),
-            "system_prompt": (
-                "You are a focused research assistant. When given a topic:\n"
-                "1. Search the web for authoritative sources.\n"
-                "2. Fetch the most relevant pages.\n"
-                "3. Return findings as a short brief: key claims, supporting URLs, "
-                "and any contradictions you noticed.\n"
-                "Be concise. Cite every non-trivial claim."
-            ),
+            "description": templates["subagent_research_description"],
+            "system_prompt": templates["subagent_research_prompt"],
             "tools": [web_search, http_get],
         },
         {
             "name": "summarizer",
-            "description": (
-                "Use to compress long content (transcripts, articles, conversation "
-                "history) into a tight summary."
-            ),
-            "system_prompt": (
-                "You are a careful summariser. Preserve every concrete fact, number, "
-                "and named entity. Drop hedging and filler. Output structure:\n"
-                "  - 1-sentence TL;DR\n"
-                "  - 3-7 bullet points\n"
-                "  - Open questions / missing info (if any)"
-            ),
+            "description": templates["subagent_summarizer_description"],
+            "system_prompt": templates["subagent_summarizer_prompt"],
             "tools": [],
         },
     ]

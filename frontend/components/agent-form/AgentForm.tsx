@@ -34,6 +34,7 @@ type Form = {
   visibility: "private" | "unlisted" | "public";
   require_tool_approval: boolean;
   ask_user_enabled: boolean;
+  clarification_mode: "off" | "when_needed" | "calibration_first" | "always_confirm";
   subagent_enabled: boolean;
   routing_profile: {
     use_when: string;
@@ -51,6 +52,7 @@ const blank: Form = {
   visibility: "private",
   require_tool_approval: false,
   ask_user_enabled: true,
+  clarification_mode: "when_needed",
   subagent_enabled: true,
   routing_profile: { use_when: "", avoid_when: "", examples: [] },
 };
@@ -198,6 +200,17 @@ export function AgentForm({ initial, hideActions }: Props) {
           on={form.ask_user_enabled}
           onChange={(v) => set("ask_user_enabled", v)}
         />
+        <Field label="Clarification behavior" hint="Controls how readily this agent uses the Ask-User card.">
+          <Select
+            value={form.clarification_mode}
+            onChange={(v) => set("clarification_mode", v as Form["clarification_mode"])}
+          >
+            <option value="when_needed">When needed (default)</option>
+            <option value="calibration_first">Calibration first</option>
+            <option value="always_confirm">Always confirm</option>
+            <option value="off">Off</option>
+          </Select>
+        </Field>
       </div>
 
       {!hideActions ? (
@@ -229,6 +242,7 @@ function toForm(a: Agent): Form {
     visibility: a.visibility,
     require_tool_approval: a.require_tool_approval,
     ask_user_enabled: a.ask_user_enabled ?? true,
+    clarification_mode: a.clarification_mode ?? "when_needed",
     subagent_enabled: a.subagent_enabled,
     routing_profile: {
       use_when: a.routing_profile?.use_when ?? "",

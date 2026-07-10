@@ -27,8 +27,8 @@ from sqlalchemy import text
 from harness.config import get_settings
 from harness.db import connection
 from harness.logging_setup import get_logger
+from harness.prompt_templates import load_prompt_templates
 from harness.skill_loader import build_skill_bundle
-from harness.tools.ask_user import INSTRUCTION_BLOCK as ASK_USER_INSTRUCTIONS
 from harness.tools.ask_user import build_ask_user_tool
 from harness.tools.builtin import resolve_builtin_tools
 from harness.tools.defaults import default_subagents
@@ -101,6 +101,11 @@ def invalidate_subagent(agent_id: UUID | str) -> None:
     _cache.pop(str(agent_id), None)
 
 
+def invalidate_all_subagents() -> None:
+    """Drop compiled workers after a shared prompt template changes."""
+    _cache.clear()
+
+
 async def hydrate_for_test(agent_id: UUID | str) -> dict[str, Any] | None:
     """Load a saved agent's full config without compiling (POST /agents/test).
 
@@ -135,7 +140,7 @@ async def _load_agent_full(agent_id: str) -> dict[str, Any] | None:
                 text(
                     "SELECT id::text, owner_id, name, description, provider, model, "
                     "model_params, system_prompt, require_tool_approval, "
-                    "ask_user_enabled, version, routing_profile "
+                    "ask_user_enabled, clarification_mode, version, routing_profile "
                     "FROM agent_configs WHERE id = :id"
                 ),
                 {"id": agent_id},
@@ -294,6 +299,8 @@ def _wrap_tool(tool: BaseTool, agent_name: str) -> BaseTool:
 
 
 async def _compile(cfg: dict[str, Any]) -> Any:
+    prompt_templates = await load_prompt_templates()
+    prompt_text = {key: item.content for key, item in prompt_templates.items()}
     # 1. Skills → instruction appendix + VFS files + discoverable tools
     bundle = build_skill_bundle(cfg["owner_id"], cfg["skills"])
 
@@ -311,19 +318,25 @@ async def _compile(cfg: dict[str, Any]) -> Any:
     # clarification is itself the human-in-the-loop step; double-wrapping
     # would require the user to approve the act of being asked.
     # See docs/adr/0007-ask-user-hitl-via-builtin-tool.md.
-    ask_user_on = bool(cfg.get("ask_user_enabled", True))
+    clarification_mode = str(cfg.get("clarification_mode", "when_needed"))
+    ask_user_on = bool(cfg.get("ask_user_enabled", True)) and clarification_mode != "off"
     if ask_user_on:
-        tools = [build_ask_user_tool(), *tools]
+        tools = [build_ask_user_tool(prompt_text["tool_ask_user_description"]), *tools]
 
     # 4. Compose final instructions
     instructions = cfg["system_prompt"].strip()
     if bundle.instruction_appendix:
         instructions = f"{instructions}\n\n{bundle.instruction_appendix}".strip()
     if ask_user_on:
-        # Strategy block teaches the model *when* (and when not) to ask.
-        # Lives in tools.ask_user.INSTRUCTION_BLOCK so the rule and the
-        # tool stay co-located — change one, you'll see the other.
-        instructions = f"{instructions}\n\n{ASK_USER_INSTRUCTIONS}".strip()
+        # Shared Ask-User policy is database-owned with the rest of the
+        # runtime instruction set; tool implementation remains code-only.
+        instructions = f"{instructions}\n\n{prompt_text['subagent_ask_user_policy']}".strip()
+        mode_template = {
+            "calibration_first": "subagent_calibration_first_policy",
+            "always_confirm": "subagent_always_confirm_policy",
+        }.get(clarification_mode)
+        if mode_template:
+            instructions = f"{instructions}\n\n{prompt_text[mode_template]}".strip()
 
     # 5. Build the deepagent
     # `nostream` tag keeps subagent answer tokens out of the outer messages
@@ -357,7 +370,7 @@ async def _compile(cfg: dict[str, Any]) -> Any:
         tools=tools,
         system_prompt=instructions,
         model=model,
-        subagents=_merge_sub_subagents(default_subagents(), cfg.get("sub_subagents") or []),
+        subagents=_merge_sub_subagents(default_subagents(prompt_text), cfg.get("sub_subagents") or []),
     )
 
     # Preload virtual filesystem files via the deepagent's "files" state slot.

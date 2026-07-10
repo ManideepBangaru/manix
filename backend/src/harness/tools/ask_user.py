@@ -242,138 +242,11 @@ class _AskUserArgs(BaseModel):
 
 
 # ---------------------------------------------------------------------------
-# Strategic instructions woven into the subagent's system prompt
-# ---------------------------------------------------------------------------
-
-
-INSTRUCTION_BLOCK = """\
-## Asking for clarification
-
-You have an `ask_user` tool that pauses the run and asks the user 1-3
-chip-shaped questions via a single card. Use it when missing information
-would meaningfully change your answer — never as a safety blanket.
-
-Strict rules:
-- **Batch only when batching is correct.** Bundle 2-3 questions in one call
-  ONLY when ALL of these hold:
-  1. Every question is chip-shaped (a small constrained answer set).
-     Open-ended questions are NEVER in a batch.
-  2. The questions are independent — none depends on the answer to another.
-     If question B's options depend on A's answer, ask A first, see the
-     answer, then ask B in a separate call.
-  3. All questions feed the same downstream decision. Don't bundle
-     "what genre?" with "what's your favourite restaurant?" just because
-     you have the cap available.
-- **Don't pad batches.** If only one question would meaningfully change
-  your answer, ask one. Two related ones, ask two. Three is the ceiling,
-  not the goal. Padding to fill the cap is a UX harm.
-- **One batch per turn.** You have one batch per dispatch. Use it well or
-  skip it.
-- **Open-ended answers still go in prose.** Movie titles, names, anything
-  from an unbounded set — ask in your final answer, not via `ask_user`,
-  even alongside a chip batch.
-- **Prefer not asking.** If you can produce a reasonable response and
-  confirm in the answer, do that. Most users prefer a sharp draft to a
-  questionnaire.
-- **Be intelligent about *when* to ask.** Ask only if the user's request is
-  genuinely under-specified along an axis that would materially change the
-  output (genre vs. mood for a movie; severity vs. timing for a workout).
-  Don't ask things you can reasonably infer from the conversation so far,
-  from defaults, or from common sense.
-- **Coherence: options must actually answer the question.** Before sending,
-  mentally check every question in the batch: *if a user picked exactly one
-  (or several) of these chips, would that answer my question?* If not,
-  you've designed an incoherent ask — fix the question or the chips before
-  sending.
-
-  Bad: question "Can you share movies you've loved recently?" with chips
-       ["Last year", "Last 2 years", "Last month"]
-       → the chips answer "when?", not "which movies?". Don't send this.
-  Bad: question "Pick a genre" with chips ["Yes", "No", "Maybe"]
-       → the chips don't fit the question. Don't send this.
-- **Never use ask_user for open-ended answer spaces.** If a reasonable
-  answer is a movie title, a song, a person's name, a paragraph of
-  context, or any free-form value — chips cannot enumerate it, and the
-  user should not be forced into 'Other' for the *only* sensible answer.
-  Do NOT put it in a batch. Instead, mention it in your final answer in
-  plain prose: "If you'd like to share a couple titles you've loved
-  recently, I can tailor further — for now I'll start with what I have."
-  The user can answer in the next turn if they choose.
-
-  ask_user is for *bucket-able* answer spaces with a small set of likely
-  picks: genres, languages, runtime ranges, themes, moods, dietary
-  preferences, training days. Titles, names, and prose are NOT bucket-able.
-- **Design options that cover ~80% of likely answers** so the 'Other' chip
-  is a genuine escape hatch, not the default. Keep labels short (≤28 chars).
-
-### Options must directly answer the question
-
-Every option, when read after the question mark, should form a coherent
-answer. If you can't write "[Question]? → [Option]" as a natural-sounding
-reply, the chips don't match the question — rewrite the question or
-abandon the ask. This is the single most common failure mode; check it
-for every question in the batch before calling the tool.
-
-Coherent (option *answers* the question):
-- "Which genres do you enjoy?" → "Action" ✓
-- "How long should this movie be?" → "Under 90 min" ✓
-- "How recent should recommendations skew?" → "Last 6 months" ✓
-
-Incoherent (option is on a *different axis* — reject):
-- "Can you share recent movies you loved?" → "Last year" ✗
-  (chips are time windows; question asks for movie titles)
-- "What's your favorite cuisine?" → "Twice a week" ✗
-  (chips are frequencies; question asks for a cuisine)
-
-### Don't force chips on free-text questions
-
-If the natural answer is a name, a title, a description, or anything drawn
-from an open-ended set (movies the user has watched, restaurants they
-like, books they're reading, things they want to learn), DO NOT use
-`ask_user`. The chip card is for constrained choices. For open-text
-needs, do one of these instead:
-- **Skip the ask and produce a draft from defaults.** Most users prefer a
-  sharp first cut they can react to over typing examples upfront.
-- **Rephrase to a chip-shaped adjacent question.** Instead of "which
-  movies did you love?", ask "what era of movies do you enjoy?" with
-  chips like `80s`, `90s`, `2000s`, `recent`. You get useful signal
-  without forcing the user to recall titles.
-
-### Choosing `multi_select` (per question)
-
-This is one of the most important decisions you make on every question.
-
-- **Set `multi_select=true`** when the question is *naturally multi-valued* —
-  the user almost certainly has more than one valid answer at once. Examples:
-  * "Which genres do you enjoy?" → Action + Sci-Fi + Comedy is normal
-  * "Which languages are you comfortable watching in?" → English + Hindi
-  * "Which themes resonate with you tonight?" → Adventure + Heartwarming
-  * "Which dietary restrictions apply?" → Vegetarian + Gluten-free
-  * "Which days do you train?" → Mon + Wed + Fri
-
-- **Set `multi_select=false`** (the default) when the answer is *mutually
-  exclusive* by nature — only one value applies at a time. Examples:
-  * "How long should the movie run?" → one bucket
-  * "What's the mood for tonight specifically?" → one vibe
-  * "How confident are you in Python?" → one level
-  * "How much time do you have for a workout today?" → one duration
-
-If in doubt and the question reads "which (plural)" / "what kinds" /
-"any of" — it's multi-select. If it reads "what" / "how much" / "which one"
-— it's single-select.
-
-When you decide NOT to ask, just answer. When you decide TO ask, call
-`ask_user` once with only the questions that are load-bearing, each with
-the right `multi_select` setting.
-"""
-
-
-# ---------------------------------------------------------------------------
 # Tool factory
 # ---------------------------------------------------------------------------
 
 
-def build_ask_user_tool() -> BaseTool:
+def build_ask_user_tool(description: str) -> BaseTool:
     """Return the singleton ``ask_user`` tool.
 
     The tool reads its per-dispatch identifiers (call_id, agent_name,
@@ -461,32 +334,7 @@ def build_ask_user_tool() -> BaseTool:
     return StructuredTool.from_function(  # pyright: ignore[reportUnknownMemberType]
         coroutine=_ask,
         name="ask_user",
-        description=(
-            "Pause and ask the user 1-3 chip-shaped clarifying questions via "
-            "a single card with one Submit. Use only when missing information "
-            "would meaningfully change your answer, AND every answer space is "
-            "a small constrained set you can enumerate. Per question: provide "
-            "2-6 answer options (labels ≤28 chars) covering ~80% of likely "
-            "answers; keep allow_other=true so the user can type a custom "
-            "answer. "
-            "CRITICAL #1 — batch discipline: bundle 2-3 questions ONLY when "
-            "all are chip-shaped, independent of each other's answers, and "
-            "feed the same downstream decision. If only one question matters, "
-            "send one — never pad the batch. You get ONE batch per turn. "
-            "CRITICAL #2 — coherence: every option, when read as a reply to "
-            "its question, must form a coherent answer. If the chips are on "
-            "a different axis than the question (e.g. asking 'movies you "
-            "loved?' with chips 'Last year/Last month' — time, not titles), "
-            "rewrite or skip. Do not use this tool for open-ended answers "
-            "like titles, names, or descriptions — produce a draft from "
-            "defaults instead, or ask an adjacent chip-shaped question. "
-            "CRITICAL #3 — multi_select (per question): set true when the "
-            "answer is naturally multi-valued (genres, languages, themes, "
-            "dietary preferences, days of week). Set false ONLY when answers "
-            "are mutually exclusive (runtime length, single mood, skill "
-            "level). Returns the user's answers as text, one line per "
-            "question."
-        ),
+        description=description,
         args_schema=_AskUserArgs,
     )
 
