@@ -681,3 +681,30 @@ Locked invariants preserved: shared `PostgresSaver`, interrupt/resume as the onl
 **Classification.** Tweak — tool-schema + payload-contract change behind the same tool name and interrupt type. No DB migration, no topology change. Wire-protocol break between chat UI and harness backend is absorbed by shipping both sides together + the legacy-shape fallback card.
 
 **Deferred (still relevant).** Question-history Q&A block in `SubagentCard`, multi-turn ask flow in the Test panel, LangSmith ask-cadence eval — see `DEFERRED.md` v1.7 section.
+
+### 2026-07-10 — Agent publication lifecycle and routing preview
+
+**Change.** Agent configurations now move through an explicit draft → publish
+lifecycle. Migration `004_agent_publication.sql` adds `publication_state`,
+`published_version`, `published_at`, and a structured `routing_profile`.
+New agents are drafts; edits and attachment changes increment `version`, mark
+the agent draft, and invalidate both worker and Supervisor caches. The
+Supervisor catalog and the new `POST /routing/preview` endpoint select only
+published, enabled agents. The agent builder exposes routing metadata,
+publish/unpublish controls, and a dry-run routing preview.
+
+**Change.** Subagent dispatch now has a 180-second wall-clock budget. Provider
+errors and timeouts are represented as failed specialist results so sibling
+dispatches can complete. HITL `GraphInterrupt` control flow still bubbles
+unchanged, and `emit_final` remains a non-LLM verbatim passthrough.
+
+**Why.** A saved but incomplete agent must not silently become production
+routable, and one stalled provider should not erase useful parallel work. The
+full decision record is [ADR-0009](docs/adr/0009-agent-publication-and-routing-catalog.md).
+
+**Classification.** Refactor — additive control-plane fields/routes and cache
+invalidation; no change to Router–Plan–Dispatch topology or HITL protocol.
+
+**Deferred.** Immutable `agent_config_versions` history and strict historical
+replay remain deferred; `version` currently protects cache correctness and
+publication rollout only.

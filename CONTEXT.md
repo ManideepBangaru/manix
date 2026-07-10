@@ -22,6 +22,14 @@ _Avoid_: "loading state", "spinner", "thinking animation".
 The inline chip-card a subagent uses to ask the user 1–3 chip-shaped clarifying questions in one card, instead of dumping a wall of free-text questions in its final answer. Each question renders 2–6 chips, an optional "Other" chip that inline-expands to a text input, and a "Skip" ghost button; a global "Submit" commits the whole batch. Backed by `interrupt({type: "ask_user", …})` and `Command(resume=…)` — the same primitive as `HitlApprovalCard`, a different payload type. Implemented in `frontend/components/chat/AskUserCard.tsx`; backend tool at `backend/src/harness/tools/ask_user.py`. See [ADR-0008](docs/adr/0008-ask-user-batched-asks.md) for the batching rules (1–3 questions, all chip-shaped, all independent, all feeding the same decision).
 _Avoid_: "questionnaire", "form card", "clarification modal".
 
+### Agent publication
+
+An agent has a draft/published lifecycle. Drafts are editable and testable in
+the builder, but only published, enabled agents enter the Supervisor routing
+catalog. Any config or attachment edit increments its version, returns it to
+draft, and invalidates the worker and Supervisor caches. Publishing validates
+the routing profile and promotes the current version.
+
 ## Design rules (Activity Panel)
 
 - **Sticky-expanded for the latest turn** — the most recent assistant turn's Activity Panel stays open while live AND after completion. It only collapses to a pill once a new assistant turn begins. Older turns are always collapsed pills.

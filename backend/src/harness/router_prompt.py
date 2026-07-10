@@ -17,7 +17,7 @@ produce.
 
 from __future__ import annotations
 
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
@@ -164,22 +164,36 @@ workout that burns roughly the calories of the recipe in the upstream stage.", \
 
 def build_router_system_prompt(
     routing_prompt_extra: str,
-    registry: list[tuple[str, str]],
+    registry: list[tuple[str, str] | tuple[str, str, dict[str, Any]]],
 ) -> str:
     """Assemble the final router system prompt.
 
     Args:
         routing_prompt_extra: per-user customization from
             ``user_supervisor_settings.routing_prompt``. Appended verbatim.
-        registry: list of ``(agent_name, description)``. Rendered into the
-            "Available specialists" section.
+        registry: list of ``(agent_name, description[, routing_profile])``.
+            Rendered into the "Available specialists" section.
     """
     if not registry:
         registry_block = "  (no specialists configured — always choose chitchat)"
     else:
-        registry_block = "\n".join(
-            f"  - {name}: {desc.strip() or 'no description'}" for name, desc in registry
-        )
+        rendered: list[str] = []
+        for entry in registry:
+            name, desc = entry[0], entry[1]
+            profile = entry[2] if len(entry) > 2 else {}
+            line = f"  - {name}: {desc.strip() or 'no description'}"
+            if isinstance(profile, dict):
+                use_when = str(profile.get("use_when", "")).strip()
+                avoid_when = str(profile.get("avoid_when", "")).strip()
+                examples = profile.get("examples") or []
+                if use_when:
+                    line += f" | use when: {use_when}"
+                if avoid_when:
+                    line += f" | avoid when: {avoid_when}"
+                if isinstance(examples, list) and examples:
+                    line += f" | examples: {', '.join(str(e) for e in examples[:3])}"
+            rendered.append(line)
+        registry_block = "\n".join(rendered)
     base = _BASE_PROMPT.format(registry=registry_block)
     if routing_prompt_extra.strip():
         return f"{base}\n\nAdditional guidance from the user:\n{routing_prompt_extra.strip()}"

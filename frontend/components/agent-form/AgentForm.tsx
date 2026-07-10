@@ -35,6 +35,11 @@ type Form = {
   require_tool_approval: boolean;
   ask_user_enabled: boolean;
   subagent_enabled: boolean;
+  routing_profile: {
+    use_when: string;
+    avoid_when: string;
+    examples: string[];
+  };
 };
 
 const blank: Form = {
@@ -47,6 +52,7 @@ const blank: Form = {
   require_tool_approval: false,
   ask_user_enabled: true,
   subagent_enabled: true,
+  routing_profile: { use_when: "", avoid_when: "", examples: [] },
 };
 
 export function AgentForm({ initial, hideActions }: Props) {
@@ -140,6 +146,30 @@ export function AgentForm({ initial, hideActions }: Props) {
         />
       </Field>
 
+      <Field
+        label="Routing profile"
+        hint="Describe when this agent owns a request and when it should not be selected."
+      >
+        <textarea
+          style={{ ...inputStyle, resize: "vertical" }}
+          rows={3}
+          value={form.routing_profile.use_when}
+          onChange={(e) =>
+            set("routing_profile", { ...form.routing_profile, use_when: e.target.value })
+          }
+          placeholder="Use for movie recommendations, taste calibration, and watchlists."
+        />
+        <textarea
+          style={{ ...inputStyle, resize: "vertical", marginTop: 8 }}
+          rows={2}
+          value={form.routing_profile.avoid_when}
+          onChange={(e) =>
+            set("routing_profile", { ...form.routing_profile, avoid_when: e.target.value })
+          }
+          placeholder="Avoid for film production research or general entertainment news."
+        />
+      </Field>
+
       <Field label="System prompt" hint="What this agent does and the policies it must follow.">
         <textarea
           style={{ ...inputStyle, fontFamily: "var(--font-mono)", lineHeight: 1.6, resize: "vertical" }}
@@ -200,5 +230,10 @@ function toForm(a: Agent): Form {
     require_tool_approval: a.require_tool_approval,
     ask_user_enabled: a.ask_user_enabled ?? true,
     subagent_enabled: a.subagent_enabled,
+    routing_profile: {
+      use_when: a.routing_profile?.use_when ?? "",
+      avoid_when: a.routing_profile?.avoid_when ?? "",
+      examples: a.routing_profile?.examples ?? [],
+    },
   };
 }

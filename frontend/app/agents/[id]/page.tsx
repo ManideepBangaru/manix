@@ -7,7 +7,7 @@ import { AgentForm } from "@/components/agent-form/AgentForm";
 import { Attachments } from "@/components/agent-form/Attachments";
 import { SubSubagents } from "@/components/agent-form/SubSubagents";
 import { Icons } from "@/components/icons";
-import { deleteAgent, getAgent, type Agent } from "@/lib/control-plane";
+import { deleteAgent, getAgent, publishAgent, unpublishAgent, type Agent } from "@/lib/control-plane";
 import { toast } from "@/components/ui/Toast";
 
 interface Props { params: Promise<{ id: string }>; }
@@ -33,6 +33,17 @@ export default function AgentDetailPage({ params }: Props) {
     } catch (e) { toast(String(e), "err"); }
   }
 
+  async function onPublicationChange() {
+    if (!agent) return;
+    try {
+      const updated = agent.publication_state === "published"
+        ? await unpublishAgent(id)
+        : await publishAgent(id);
+      setAgent(updated);
+      toast(updated.publication_state === "published" ? "Published" : "Unpublished");
+    } catch (e) { toast(String(e), "err"); }
+  }
+
   return (
     <div className="rf-page">
       <div className="rf-page-head">
@@ -50,6 +61,8 @@ export default function AgentDetailPage({ params }: Props) {
               <span>{agent.provider}</span>
               <span>·</span>
               <span>v{agent.version}</span>
+              <span>·</span>
+              <span className="rf-tag">{agent.publication_state}</span>
               {agent.require_tool_approval ? <span className="rf-tag hitl" style={{ marginLeft: 6 }}><Icons.Shield size={9} /> HITL</span> : null}
             </div>
           ) : null}
@@ -57,6 +70,9 @@ export default function AgentDetailPage({ params }: Props) {
         {agent ? (
           <div className="right">
             <Link href="/chat" className="rf-ghost-btn">Test in chat</Link>
+            <button onClick={onPublicationChange} className="rf-ghost-btn">
+              {agent.publication_state === "published" ? "Unpublish" : "Publish"}
+            </button>
             <button onClick={onDelete} className="rf-ghost-btn" style={{ color: "var(--err)", borderColor: "color-mix(in oklab, var(--err) 35%, var(--line))" }}>
               <Icons.Trash size={12} /> Delete
             </button>

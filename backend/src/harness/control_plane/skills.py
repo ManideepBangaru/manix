@@ -146,7 +146,8 @@ async def update_skill(request: Request) -> Response:
         affected = (
             await conn.execute(
                 text(
-                    "UPDATE agent_configs SET version = version + 1 "
+                    "UPDATE agent_configs SET version = version + 1, "
+                    "publication_state = 'draft' "
                     "WHERE id IN (SELECT agent_id FROM agent_skills "
                     "             WHERE skill_id = :s) "
                     "RETURNING id::text, owner_id"
@@ -170,13 +171,40 @@ async def delete_skill(request: Request) -> Response:
     sid = request.path_params["id"]
     user_id = current_user_id(request)
     async with transaction() as conn:
-        result = await conn.execute(
-            text("DELETE FROM skills WHERE id = :id AND owner_id = :u"),
-            {"id": sid, "u": user_id},
+        owner = (
+            await conn.execute(
+                text("SELECT owner_id FROM skills WHERE id = :s"),
+                {"s": sid},
+            )
+        ).first()
+        if owner is None:
+            return err("not found", 404)
+        if owner[0] != user_id:
+            return err("forbidden", 403)
+        affected = (
+            await conn.execute(
+                text(
+                    "SELECT a.id::text, a.owner_id FROM agent_configs a "
+                    "JOIN agent_skills ax ON ax.agent_id = a.id "
+                    "WHERE ax.skill_id = :s"
+                ),
+                {"s": sid},
+            )
+        ).mappings().all()
+        await conn.execute(
+            text(
+                "UPDATE agent_configs SET version = version + 1, "
+                "publication_state = 'draft' "
+                "WHERE id IN (SELECT agent_id FROM agent_skills "
+                "WHERE skill_id = :s)"
+            ),
+            {"s": sid},
         )
-    if result.rowcount == 0:
-        return err("not found", 404)
+        await conn.execute(text("DELETE FROM skills WHERE id = :id"), {"id": sid})
     await asyncio.to_thread(delete_skill_folder, user_id, sid)
+    for row in affected:
+        invalidate_subagent(row["id"])
+        invalidate_supervisor(row["owner_id"])
     return ok({"deleted": sid})
 
 

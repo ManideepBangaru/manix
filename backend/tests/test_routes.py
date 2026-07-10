@@ -72,6 +72,11 @@ def _agent_payload(**overrides: Any) -> dict[str, Any]:
         "visibility": "private",
         "require_tool_approval": False,
         "subagent_enabled": True,
+        "routing_profile": {
+            "use_when": "Use for smoke-test requests.",
+            "avoid_when": "Avoid unrelated work.",
+            "examples": ["run a smoke test"],
+        },
     }
     base.update(overrides)
     return base
@@ -207,6 +212,7 @@ def test_agent_crud_roundtrip(client: TestClient) -> None:
     aid = created["id"]
     assert created["name"] == "route-test-agent-crud"
     assert created["version"] == 1
+    assert created["publication_state"] == "draft"
 
     try:
         # GET
@@ -219,6 +225,7 @@ def test_agent_crud_roundtrip(client: TestClient) -> None:
         assert r.status_code == 200
         assert r.json()["description"] == "edited"
         assert r.json()["version"] == 2
+        assert r.json()["publication_state"] == "draft"
 
         # Sub-resource lists return 200 with empty arrays
         for sub in ("skills", "mcps", "tools"):
@@ -286,6 +293,41 @@ def test_sub_subagent_crud_bumps_version(client: TestClient) -> None:
         assert r.status_code == 200
         r = client.get(f"/agents/{aid}")
         assert r.json()["version"] == 4
+    finally:
+        client.delete(f"/agents/{aid}")
+
+
+def test_agent_publish_requires_routing_profile(client: TestClient) -> None:
+    r = client.post(
+        "/agents",
+        json=_agent_payload(
+            name="route-test-publish-validation",
+            routing_profile={"use_when": "", "avoid_when": ""},
+        ),
+    )
+    assert r.status_code == 201, r.text
+    aid = r.json()["id"]
+    try:
+        r = client.post(f"/agents/{aid}/publish")
+        assert r.status_code == 422
+        assert "routing_profile.use_when is required" in r.json()["details"]
+    finally:
+        client.delete(f"/agents/{aid}")
+
+
+def test_agent_publish_and_unpublish(client: TestClient) -> None:
+    r = client.post("/agents", json=_agent_payload(name="route-test-publish"))
+    assert r.status_code == 201, r.text
+    aid = r.json()["id"]
+    try:
+        r = client.post(f"/agents/{aid}/publish")
+        assert r.status_code == 200, r.text
+        assert r.json()["publication_state"] == "published"
+        assert r.json()["published_version"] == r.json()["version"]
+
+        r = client.post(f"/agents/{aid}/unpublish")
+        assert r.status_code == 200, r.text
+        assert r.json()["publication_state"] == "draft"
     finally:
         client.delete(f"/agents/{aid}")
 

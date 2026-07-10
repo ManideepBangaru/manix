@@ -50,6 +50,14 @@ export interface Agent {
   ask_user_enabled: boolean;
   subagent_enabled: boolean;
   version: number;
+  publication_state: "draft" | "published";
+  published_version: number;
+  published_at: string | null;
+  routing_profile: {
+    use_when?: string;
+    avoid_when?: string;
+    examples?: string[];
+  };
   created_at: string;
   updated_at: string;
 }
@@ -62,6 +70,34 @@ export const updateAgent = (id: string, body: Partial<Agent>) =>
   call<Agent>(`/agents/${id}`, { method: "PATCH", body: JSON.stringify(body) });
 export const deleteAgent = (id: string) =>
   call<{ deleted: string }>(`/agents/${id}`, { method: "DELETE" });
+export const publishAgent = (id: string) =>
+  call<Agent>(`/agents/${id}/publish`, { method: "POST" });
+export const unpublishAgent = (id: string) =>
+  call<Agent>(`/agents/${id}/unpublish`, { method: "POST" });
+
+export interface RoutingPreviewResponse {
+  message: string;
+  plan: {
+    mode: "chitchat" | "delegate";
+    rationale: string;
+    stages: Array<Array<{
+      agent_name: string;
+      task: string;
+      depends_on_stages: number[];
+    }>>;
+  };
+  published_agents: Array<{
+    name: string;
+    description: string;
+    routing_profile: Record<string, unknown>;
+  }>;
+  unknown_agents: string[];
+}
+export const previewRouting = (message: string, agentId?: string) =>
+  call<RoutingPreviewResponse>("/routing/preview", {
+    method: "POST",
+    body: JSON.stringify({ message, agent_id: agentId }),
+  });
 
 export interface TestAgentRequest {
   agent_id?: string;

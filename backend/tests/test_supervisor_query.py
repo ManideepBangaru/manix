@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from harness.router_prompt import build_router_system_prompt
 from harness.supervisor import (
     _DEP_SPLICE_CAP,
     _list_visible_agents,
@@ -22,6 +23,26 @@ def test_query_text_includes_owner_subscription_and_public_clauses() -> None:
     assert "owner_id = :u" in sql_text
     assert "subscriptions" in sql_text
     assert "visibility = 'public'" in sql_text
+
+
+def test_router_catalog_renders_routing_profile() -> None:
+    prompt = build_router_system_prompt(
+        "",
+        [
+            (
+                "fitness-agent",
+                "Plans workouts",
+                {
+                    "use_when": "the user asks for training",
+                    "avoid_when": "medical diagnosis",
+                    "examples": ["plan a 5k", "build a strength routine"],
+                },
+            )
+        ],
+    )
+    assert "use when: the user asks for training" in prompt
+    assert "avoid when: medical diagnosis" in prompt
+    assert "plan a 5k" in prompt
 
 
 # ---------------------------------------------------------------------------

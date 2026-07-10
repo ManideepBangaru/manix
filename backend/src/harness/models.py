@@ -7,7 +7,7 @@ convention). Keep these together so a future schema change is one file.
 from __future__ import annotations
 
 from datetime import datetime
-from enum import Enum
+from enum import StrEnum
 from typing import Annotated, Any, Literal, TypedDict
 from uuid import UUID
 
@@ -20,22 +20,27 @@ from pydantic import BaseModel, Field
 # ---------------------------------------------------------------------------
 
 
-class Provider(str, Enum):
+class Provider(StrEnum):
     anthropic = "anthropic"
     openai = "openai"
     google = "google"
     ollama = "ollama"
 
 
-class Visibility(str, Enum):
+class Visibility(StrEnum):
     private = "private"
     unlisted = "unlisted"
     public = "public"
 
 
-class SkillLoadMode(str, Enum):
+class SkillLoadMode(StrEnum):
     always = "always"
     discoverable = "discoverable"
+
+
+class PublicationState(StrEnum):
+    draft = "draft"
+    published = "published"
 
 
 # ---------------------------------------------------------------------------
@@ -57,6 +62,10 @@ class AgentConfig(BaseModel):
     require_tool_approval: bool = False
     ask_user_enabled: bool = True
     subagent_enabled: bool = True
+    publication_state: PublicationState = PublicationState.published
+    published_version: int = 1
+    published_at: datetime | None = None
+    routing_profile: dict[str, Any] = Field(default_factory=dict)
     version: int = 1
     created_at: datetime
     updated_at: datetime
@@ -73,6 +82,7 @@ class AgentConfigCreate(BaseModel):
     require_tool_approval: bool = False
     ask_user_enabled: bool = True
     subagent_enabled: bool = True
+    routing_profile: dict[str, Any] = Field(default_factory=dict)
 
 
 class AgentConfigUpdate(BaseModel):
@@ -86,6 +96,7 @@ class AgentConfigUpdate(BaseModel):
     require_tool_approval: bool | None = None
     ask_user_enabled: bool | None = None
     subagent_enabled: bool | None = None
+    routing_profile: dict[str, Any] | None = None
 
 
 class Skill(BaseModel):
@@ -177,6 +188,13 @@ class TestAgentRequest(BaseModel):
     model_params: dict[str, Any] = Field(default_factory=dict)
     system_prompt: str
     message: str
+
+
+class RoutingPreviewRequest(BaseModel):
+    """A dry-run of the Supervisor router for the agent builder preview."""
+
+    agent_id: UUID | None = None
+    message: str = Field(min_length=1, max_length=20_000)
 
 
 class SupervisorSettings(BaseModel):

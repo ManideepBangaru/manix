@@ -1,7 +1,12 @@
 "use client";
 
 import { useState, type CSSProperties } from "react";
-import { testAgent, type TestAgentResponse } from "@/lib/control-plane";
+import {
+  previewRouting,
+  testAgent,
+  type RoutingPreviewResponse,
+  type TestAgentResponse,
+} from "@/lib/control-plane";
 import {
   Field,
   ghostBtnStyle,
@@ -30,6 +35,8 @@ export function TestPanel({
   const [message, setMessage] = useState("");
   const [running, setRunning] = useState(false);
   const [response, setResponse] = useState<TestAgentResponse | null>(null);
+  const [routing, setRouting] = useState<RoutingPreviewResponse | null>(null);
+  const [previewing, setPreviewing] = useState(false);
 
   async function run() {
     if (!message.trim() || running) return;
@@ -49,6 +56,19 @@ export function TestPanel({
       toast(String(e), "err");
     } finally {
       setRunning(false);
+    }
+  }
+
+  async function runRoutingPreview() {
+    if (!message.trim() || previewing) return;
+    setPreviewing(true);
+    setRouting(null);
+    try {
+      setRouting(await previewRouting(message, agentId));
+    } catch (e) {
+      toast(String(e), "err");
+    } finally {
+      setPreviewing(false);
     }
   }
 
@@ -104,6 +124,13 @@ export function TestPanel({
         >
           {running ? "Running…" : "Run"}
         </button>
+        <button
+          onClick={runRoutingPreview}
+          disabled={previewing || !message.trim() || !agentId}
+          style={ghostBtnStyle}
+        >
+          {previewing ? "Previewing…" : "Preview routing"}
+        </button>
         <span style={{ fontSize: 11.5, color: "var(--fg-subtle)" }}>
           ⌘/Ctrl+Enter to run
         </span>
@@ -138,6 +165,23 @@ export function TestPanel({
       ) : running ? (
         <div style={{ ...responseStyle, color: "var(--fg-subtle)", fontSize: 13 }}>
           Compiling and running…
+        </div>
+      ) : null}
+
+      {routing ? (
+        <div style={responseStyle}>
+          <div style={responseHeaderStyle}>
+            <span>Supervisor routing preview</span>
+            <span className="mono">{routing.plan.mode}</span>
+          </div>
+          <pre style={responseBodyStyle}>
+            {JSON.stringify(routing.plan, null, 2)}
+          </pre>
+          {routing.unknown_agents.length > 0 ? (
+            <p style={{ color: "var(--danger)", fontSize: 12 }}>
+              Unknown agents: {routing.unknown_agents.join(", ")}
+            </p>
+          ) : null}
         </div>
       ) : null}
     </div>

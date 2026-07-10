@@ -61,6 +61,7 @@ class SubagentBuild:
     description: str
     graph: Any  # CompiledStateGraph
     version: int
+    routing_profile: dict[str, Any]
 
 
 async def build_subagent(agent_id: UUID | str) -> SubagentBuild:
@@ -80,6 +81,7 @@ async def build_subagent(agent_id: UUID | str) -> SubagentBuild:
             description=config["description"],
             graph=cached.graph,
             version=config["version"],
+            routing_profile=dict(config.get("routing_profile") or {}),
         )
 
     graph = await _compile(config)
@@ -91,6 +93,7 @@ async def build_subagent(agent_id: UUID | str) -> SubagentBuild:
         description=config["description"],
         graph=graph,
         version=config["version"],
+        routing_profile=dict(config.get("routing_profile") or {}),
     )
 
 
@@ -132,7 +135,7 @@ async def _load_agent_full(agent_id: str) -> dict[str, Any] | None:
                 text(
                     "SELECT id::text, owner_id, name, description, provider, model, "
                     "model_params, system_prompt, require_tool_approval, "
-                    "ask_user_enabled, version "
+                    "ask_user_enabled, version, routing_profile "
                     "FROM agent_configs WHERE id = :id"
                 ),
                 {"id": agent_id},
@@ -428,7 +431,8 @@ async def warm_cache(owner_id: str) -> None:
             await conn.execute(
                 text(
                     "SELECT id::text FROM agent_configs "
-                    "WHERE owner_id = :owner AND subagent_enabled = TRUE"
+                    "WHERE owner_id = :owner AND subagent_enabled = TRUE "
+                    "AND publication_state = 'published'"
                 ),
                 {"owner": owner_id},
             )

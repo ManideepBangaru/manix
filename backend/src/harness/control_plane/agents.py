@@ -1,8 +1,8 @@
 """CRUD on agent_configs + attached skills/MCPs/builtin tools.
 
-Editing an agent bumps ``agent_configs.version`` and busts the subagent
-factory cache (lock-config-per-thread: in-flight threads keep using whatever
-version they snapshotted at first message).
+Editing an agent bumps ``agent_configs.version`` and invalidates both the
+compiled worker and the Supervisor catalog. New agents start as drafts and
+must be explicitly published before routing can select them.
 """
 
 from __future__ import annotations
@@ -26,6 +26,7 @@ from harness.models import (
     AgentConfigUpdate,
     AgentMcpServerCreate,
     AgentSkillAssignment,
+    RoutingPreviewRequest,
     SubSubagentCreate,
     SubSubagentPatch,
     TestAgentRequest,
@@ -35,7 +36,7 @@ from harness.subagent_factory import (
     hydrate_for_test,
     invalidate_subagent,
 )
-from harness.supervisor import invalidate_supervisor
+from harness.supervisor import invalidate_supervisor, preview_routing
 
 log = get_logger(__name__)
 
@@ -74,11 +75,13 @@ async def create_agent(request: Request) -> Response:
                     INSERT INTO agent_configs
                       (owner_id, name, description, provider, model, model_params,
                        system_prompt, visibility, require_tool_approval,
-                       ask_user_enabled, subagent_enabled)
+                       ask_user_enabled, subagent_enabled, publication_state,
+                       published_version, routing_profile)
                     VALUES (:owner_id, :name, :description, :provider, :model,
                             CAST(:model_params AS jsonb), :system_prompt, :visibility,
                             :require_tool_approval, :ask_user_enabled,
-                            :subagent_enabled)
+                            :subagent_enabled, 'draft', 0,
+                            CAST(:routing_profile AS jsonb))
                     RETURNING *
                     """
                 ),
@@ -94,6 +97,7 @@ async def create_agent(request: Request) -> Response:
                     "require_tool_approval": body.require_tool_approval,
                     "ask_user_enabled": body.ask_user_enabled,
                     "subagent_enabled": body.subagent_enabled,
+                    "routing_profile": _jsonb(body.routing_profile),
                 },
             )
         ).mappings().first()
@@ -134,6 +138,9 @@ async def update_agent(request: Request) -> Response:
         if k == "model_params":
             sets.append("model_params = CAST(:model_params AS jsonb)")
             params["model_params"] = _jsonb(v)
+        elif k == "routing_profile":
+            sets.append("routing_profile = CAST(:routing_profile AS jsonb)")
+            params["routing_profile"] = _jsonb(v)
         elif k in {"provider", "visibility"} and hasattr(v, "value"):
             sets.append(f"{k} = :{k}")
             params[k] = v.value  # type: ignore[union-attr]
@@ -142,6 +149,9 @@ async def update_agent(request: Request) -> Response:
             params[k] = v
 
     sets.append("version = version + 1")
+    # Any edit makes the published revision stale. The current draft remains
+    # editable and testable, but it leaves the routing catalog until publish.
+    sets.append("publication_state = 'draft'")
     sql = text(
         f"UPDATE agent_configs SET {', '.join(sets)} "
         "WHERE id = :id AND owner_id = :u RETURNING *"
@@ -168,6 +178,70 @@ async def delete_agent(request: Request) -> Response:
     invalidate_subagent(aid)
     invalidate_supervisor(user_id)
     return ok({"deleted": aid})
+
+
+async def publish_agent(request: Request) -> Response:
+    """Publish a validated draft into the Supervisor's routing catalog."""
+    aid = request.path_params["id"]
+    user_id = current_user_id(request)
+    async with transaction() as conn:
+        row = (
+            await conn.execute(
+                text(
+                    "SELECT * FROM agent_configs "
+                    "WHERE id = :id AND owner_id = :u FOR UPDATE"
+                ),
+                {"id": aid, "u": user_id},
+            )
+        ).mappings().first()
+        if row is None:
+            return err("not found", 404)
+        errors: list[str] = []
+        if not str(row["name"]).strip():
+            errors.append("name is required")
+        if not str(row["description"]).strip():
+            errors.append("description is required for routing")
+        if not str(row["system_prompt"]).strip():
+            errors.append("system_prompt is required")
+        profile = row["routing_profile"] or {}
+        if not isinstance(profile, dict) or not str(profile.get("use_when", "")).strip():
+            errors.append("routing_profile.use_when is required")
+        if errors:
+            return err("agent is not publishable", 422, details=errors)
+        published = (
+            await conn.execute(
+                text(
+                    "UPDATE agent_configs SET publication_state = 'published', "
+                    "published_version = version, published_at = NOW() "
+                    "WHERE id = :id RETURNING *"
+                ),
+                {"id": aid},
+            )
+        ).mappings().first()
+    invalidate_subagent(aid)
+    invalidate_supervisor(user_id)
+    return ok(dict(published))
+
+
+async def unpublish_agent(request: Request) -> Response:
+    """Remove an agent from routing while retaining its draft configuration."""
+    aid = request.path_params["id"]
+    user_id = current_user_id(request)
+    async with transaction() as conn:
+        row = (
+            await conn.execute(
+                text(
+                    "UPDATE agent_configs SET publication_state = 'draft' "
+                    "WHERE id = :id AND owner_id = :u RETURNING *"
+                ),
+                {"id": aid, "u": user_id},
+            )
+        ).mappings().first()
+    if row is None:
+        return err("not found", 404)
+    invalidate_subagent(aid)
+    invalidate_supervisor(user_id)
+    return ok(dict(row))
 
 
 # ---- Attached skills -------------------------------------------------------
@@ -199,6 +273,7 @@ async def attach_skill(request: Request) -> Response:
     if isinstance(parsed, JSONResponse):
         return parsed
     body: AgentSkillAssignment = parsed  # type: ignore[assignment]
+    user_id = current_user_id(request)
 
     async with transaction() as conn:
         await conn.execute(
@@ -211,19 +286,26 @@ async def attach_skill(request: Request) -> Response:
             ),
             {"a": aid, "s": str(body.skill_id), "m": body.load_mode.value},
         )
+        if not await _bump_agent_version_if_exists(aid, conn):
+            return err("agent not found", 404)
     invalidate_subagent(aid)
+    invalidate_supervisor(user_id)
     return ok({"agent_id": aid, "skill_id": str(body.skill_id), "load_mode": body.load_mode.value})
 
 
 async def detach_skill(request: Request) -> Response:
     aid = request.path_params["id"]
     sid = request.path_params["skill_id"]
+    user_id = current_user_id(request)
     async with transaction() as conn:
         await conn.execute(
             text("DELETE FROM agent_skills WHERE agent_id = :a AND skill_id = :s"),
             {"a": aid, "s": sid},
         )
+        if not await _bump_agent_version_if_exists(aid, conn):
+            return err("agent not found", 404)
     invalidate_subagent(aid)
+    invalidate_supervisor(user_id)
     return ok({"detached": sid})
 
 
@@ -248,6 +330,7 @@ async def add_agent_mcp(request: Request) -> Response:
     if isinstance(parsed, JSONResponse):
         return parsed
     body: AgentMcpServerCreate = parsed  # type: ignore[assignment]
+    user_id = current_user_id(request)
 
     async with transaction() as conn:
         row = (
@@ -267,19 +350,26 @@ async def add_agent_mcp(request: Request) -> Response:
                 },
             )
         ).mappings().first()
+        if not await _bump_agent_version_if_exists(aid, conn):
+            return err("agent not found", 404)
     invalidate_subagent(aid)
+    invalidate_supervisor(user_id)
     return ok(dict(row), 201)
 
 
 async def remove_agent_mcp(request: Request) -> Response:
     aid = request.path_params["id"]
     mcp_id = request.path_params["mcp_id"]
+    user_id = current_user_id(request)
     async with transaction() as conn:
         await conn.execute(
             text("DELETE FROM agent_mcp_servers WHERE id = :m AND agent_id = :a"),
             {"m": mcp_id, "a": aid},
         )
+        if not await _bump_agent_version_if_exists(aid, conn):
+            return err("agent not found", 404)
     invalidate_subagent(aid)
+    invalidate_supervisor(user_id)
     return ok({"deleted": mcp_id})
 
 
@@ -303,6 +393,7 @@ async def attach_tool(request: Request) -> Response:
     body = await request.json()
     tool_name = body.get("tool_name")
     config = body.get("config", {})
+    user_id = current_user_id(request)
     if not tool_name:
         return err("tool_name required", 400)
     async with transaction() as conn:
@@ -316,13 +407,17 @@ async def attach_tool(request: Request) -> Response:
             ),
             {"a": aid, "t": tool_name, "c": _jsonb(config)},
         )
+        if not await _bump_agent_version_if_exists(aid, conn):
+            return err("agent not found", 404)
     invalidate_subagent(aid)
+    invalidate_supervisor(user_id)
     return ok({"agent_id": aid, "tool_name": tool_name})
 
 
 async def detach_tool(request: Request) -> Response:
     aid = request.path_params["id"]
     tool_name = request.path_params["tool_name"]
+    user_id = current_user_id(request)
     async with transaction() as conn:
         await conn.execute(
             text(
@@ -330,7 +425,10 @@ async def detach_tool(request: Request) -> Response:
             ),
             {"a": aid, "t": tool_name},
         )
+        if not await _bump_agent_version_if_exists(aid, conn):
+            return err("agent not found", 404)
     invalidate_subagent(aid)
+    invalidate_supervisor(user_id)
     return ok({"detached": tool_name})
 
 
@@ -349,7 +447,8 @@ async def _bump_agent_version_if_exists(aid: str, conn: Any) -> bool:
     """
     result = await conn.execute(
         text(
-            "UPDATE agent_configs SET version = version + 1 "
+            "UPDATE agent_configs SET version = version + 1, "
+            "publication_state = 'draft' "
             "WHERE id = :id RETURNING id"
         ),
         {"id": aid},
@@ -426,6 +525,7 @@ async def add_sub_subagent(request: Request) -> Response:
         )
         await _bump_agent_version_if_exists(aid, conn)
     invalidate_subagent(aid)
+    invalidate_supervisor(user_id)
     return ok(
         {
             "agent_id": aid,
@@ -484,6 +584,7 @@ async def update_sub_subagent(request: Request) -> Response:
             return err("sub-subagent not found", 404)
         await _bump_agent_version_if_exists(aid, conn)
     invalidate_subagent(aid)
+    invalidate_supervisor(user_id)
     return ok({"agent_id": aid, "name": name})
 
 
@@ -513,10 +614,26 @@ async def delete_sub_subagent(request: Request) -> Response:
             return err("sub-subagent not found", 404)
         await _bump_agent_version_if_exists(aid, conn)
     invalidate_subagent(aid)
+    invalidate_supervisor(user_id)
     return ok({"deleted": name})
 
 
 # ---- Test panel ------------------------------------------------------------
+
+
+async def preview_routing_plan(request: Request) -> Response:
+    parsed = await parse_body(request, RoutingPreviewRequest)
+    if isinstance(parsed, JSONResponse):
+        return parsed
+    body: RoutingPreviewRequest = parsed  # type: ignore[assignment]
+    try:
+        result = await preview_routing(
+            current_user_id(request), body.message, str(body.agent_id) if body.agent_id else None
+        )
+    except Exception as exc:  # pragma: no cover - provider/network dependent
+        log.exception("routing.preview_failed", error=str(exc))
+        return err(f"routing preview failed: {exc}", 502)
+    return ok(result)
 
 
 async def test_agent(request: Request) -> Response:
@@ -642,10 +759,13 @@ def _extract_final_content(result: Any) -> str:
 routes: list[Route] = [
     Route("/agents", list_agents, methods=["GET"]),
     Route("/agents", create_agent, methods=["POST"]),
+    Route("/routing/preview", preview_routing_plan, methods=["POST"]),
     Route("/agents/test", test_agent, methods=["POST"]),
     Route("/agents/{id}", get_agent, methods=["GET"]),
     Route("/agents/{id}", update_agent, methods=["PATCH"]),
     Route("/agents/{id}", delete_agent, methods=["DELETE"]),
+    Route("/agents/{id}/publish", publish_agent, methods=["POST"]),
+    Route("/agents/{id}/unpublish", unpublish_agent, methods=["POST"]),
     Route("/agents/{id}/skills", list_agent_skills, methods=["GET"]),
     Route("/agents/{id}/skills", attach_skill, methods=["POST"]),
     Route("/agents/{id}/skills/{skill_id}", detach_skill, methods=["DELETE"]),

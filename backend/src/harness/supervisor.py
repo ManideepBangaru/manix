@@ -43,8 +43,15 @@ from datetime import UTC, datetime
 from typing import Annotated, Any, TypedDict
 
 from langchain.chat_models import init_chat_model
-from langchain_core.messages import AIMessage, BaseMessage, BaseMessageChunk, SystemMessage
+from langchain_core.messages import (
+    AIMessage,
+    BaseMessage,
+    BaseMessageChunk,
+    HumanMessage,
+    SystemMessage,
+)
 from langchain_core.runnables import RunnableConfig
+from langgraph.errors import GraphInterrupt
 from langgraph.graph import END, START, StateGraph
 from langgraph.graph.message import add_messages
 from langgraph.types import Send
@@ -66,6 +73,7 @@ from harness.subagent_factory import SubagentBuild, build_subagent
 log = get_logger(__name__)
 
 _TTL_SECONDS = 60
+_SUBAGENT_TIMEOUT_SECONDS = 180.0
 
 
 # ---------------------------------------------------------------------------
@@ -313,7 +321,7 @@ async def build_supervisor(user_id: str | None = None) -> Any:
 
     router_system = build_router_system_prompt(
         routing_prompt_extra=settings["routing_prompt"] or "",
-        registry=[(b.name, b.description) for b in builds],
+        registry=[(b.name, b.description, b.routing_profile) for b in builds],
     )
 
     # -----------------------------------------------------------------------
@@ -634,9 +642,43 @@ async def build_supervisor(user_id: str | None = None) -> Any:
             pass
 
         t0 = time.monotonic()
-        result = await invoke_subagent(
-            build=build, task=task, parent_cfg=parent_cfg, call_id=call_id
-        )
+        try:
+            async with asyncio.timeout(_SUBAGENT_TIMEOUT_SECONDS):
+                result = await invoke_subagent(
+                    build=build, task=task, parent_cfg=parent_cfg, call_id=call_id
+                )
+        except GraphInterrupt:
+            # HITL interrupts are control flow, not failures. Let LangGraph
+            # bubble them through the supervisor so the frontend can resume.
+            raise
+        except TimeoutError:
+            message = (
+                f"(specialist '{agent_name}' timed out after "
+                f"{int(_SUBAGENT_TIMEOUT_SECONDS)} seconds)"
+            )
+            result = {
+                "agent_name": agent_name,
+                "agent_id": build.id,
+                "content": message,
+                "call_id": call_id,
+                "transcript": [],
+                "transcript_truncated": False,
+                "status": "timeout",
+                "error": message,
+            }
+        except Exception as exc:  # pragma: no cover - provider/network dependent
+            message = f"(specialist '{agent_name}' failed: {exc})"
+            log.exception("subagent.dispatch_failed", agent=agent_name, error=str(exc))
+            result = {
+                "agent_name": agent_name,
+                "agent_id": build.id,
+                "content": message,
+                "call_id": call_id,
+                "transcript": [],
+                "transcript_truncated": False,
+                "status": "error",
+                "error": str(exc),
+            }
         duration_ms = int((time.monotonic() - t0) * 1000)
         result["stage"] = stage_idx
 
@@ -648,6 +690,7 @@ async def build_supervisor(user_id: str | None = None) -> Any:
             "agent_name": result["agent_name"],
             "agent_id": result.get("agent_id", ""),
             "content": result["content"],
+            "status": result.get("status", "completed"),
             "transcript": result.get("transcript", []),
             "transcript_truncated": bool(result.get("transcript_truncated")),
             "duration_ms": duration_ms,
@@ -660,6 +703,7 @@ async def build_supervisor(user_id: str | None = None) -> Any:
                         "agent_name": result["agent_name"],
                         "call_id": call_id,
                         "content": result["content"],
+                        "status": result.get("status", "completed"),
                     }
                 ]
             },
@@ -840,6 +884,77 @@ async def build_supervisor(user_id: str | None = None) -> Any:
     return compiled
 
 
+async def preview_routing(
+    user_id: str, message: str, preview_agent_id: str | None = None
+) -> dict[str, Any]:
+    """Run the structured router without dispatching workers or tools."""
+    settings = await _load_supervisor_settings(user_id)
+    async with connection() as conn:
+        rows = list(
+            await conn.execute(
+                text(
+                    "SELECT id::text AS id, name, description, routing_profile "
+                    "FROM agent_configs "
+                    "WHERE subagent_enabled = TRUE AND publication_state = 'published' "
+                    "AND (owner_id = :u OR id IN ("
+                    "SELECT agent_id FROM subscriptions "
+                    "WHERE user_id = :u AND ended_at IS NULL) "
+                    "OR visibility = 'public') ORDER BY name"
+                ),
+                {"u": user_id},
+            )
+        ).mappings().all()
+        if preview_agent_id and not any(r["id"] == preview_agent_id for r in rows):
+            draft = (
+                await conn.execute(
+                    text(
+                        "SELECT id::text AS id, name, description, routing_profile "
+                        "FROM agent_configs WHERE id = :id AND owner_id = :u"
+                    ),
+                    {"id": preview_agent_id, "u": user_id},
+                )
+            ).mappings().first()
+            if draft is not None:
+                rows.append(draft)
+    registry = [
+        (r["name"], r["description"], dict(r["routing_profile"] or {}))
+        for r in rows
+    ]
+    router_system = build_router_system_prompt(
+        routing_prompt_extra=settings["routing_prompt"] or "",
+        registry=registry,
+    )
+    model = init_chat_model(
+        model=settings["supervisor_model"],
+        model_provider=_provider_for(settings["supervisor_model"]),
+    ).with_structured_output(PlanLLM)
+    plan: PlanLLM = await model.ainvoke(
+        [SystemMessage(content=router_system), HumanMessage(content=message)]
+    )
+    known = {r["name"] for r in rows}
+    unknown = sorted(
+        {
+            task.agent_name
+            for stage in plan.stages
+            for task in stage
+            if task.agent_name not in known
+        }
+    )
+    return {
+        "message": message,
+        "plan": plan.model_dump(mode="json"),
+        "published_agents": [
+            {
+                "name": name,
+                "description": description,
+                "routing_profile": profile,
+            }
+            for name, description, profile in registry
+        ],
+        "unknown_agents": unknown,
+    }
+
+
 def invalidate_supervisor(user_id: str | None = None) -> None:
     if user_id is None:
         _cache.clear()
@@ -888,7 +1003,7 @@ async def _list_visible_agents(user_id: str) -> list[str]:
     sql = text(
         """
         SELECT id::text AS id FROM agent_configs
-        WHERE subagent_enabled = TRUE AND (
+        WHERE subagent_enabled = TRUE AND publication_state = 'published' AND (
               owner_id = :u
            OR id IN (
                 SELECT agent_id FROM subscriptions
