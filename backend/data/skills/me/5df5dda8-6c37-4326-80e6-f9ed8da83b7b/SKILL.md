@@ -12,7 +12,7 @@ description: "Curate personalized movie and TV series recommendations backed by 
   \ lean on real history, not generic critical consensus. Do NOT skip this skill just\
   \ because the request is short \u2014 short asks for \"a movie\" or \"a show\" are\
   \ exactly when it's most useful."
-version: 1.1.0
+version: 1.2.0
 ---
 
 # Movie & TV Series Recommender
@@ -76,9 +76,12 @@ Derive `query_text` from what the user actually said, expanded into a vibe-rich 
 | "like Severance" | "Severance corporate dystopia surreal workplace thriller" |
 | "Korean thrillers" | "Korean thriller revenge violent stylish" |
 
-### Step 2 — Cold-start check
+### Step 2 — Calibration check
 
-If **both** `recall_user_facts` returns no taste-relevant facts (no language, genre, or media facts) **and** `recall_recent_documents` returns zero rows for this agent, run the calibration flow before recommending. See "Cold-start calibration" below.
+Run the calibration flow (see "Calibration" below) before recommending when **either** trigger fires:
+
+1. **Cold-start:** `recall_user_facts` returns no taste-relevant facts (no language, genre, or media facts) **and** `recall_recent_documents` returns zero rows for this agent.
+2. **Explicit recalibration request:** the task says the user wants to reset, update, or recalibrate their preferences, or asks to be questioned about their taste ("ask me questions", "question me back", "learn my current taste"). Fire this trigger **regardless of what memory holds** — a recalibration request means the stored profile is stale by the user's own account. Do not recommend anything in the same turn until calibration resolves.
 
 Otherwise, proceed to compose.
 
@@ -123,9 +126,9 @@ When the user reacts to a recommendation in a later message, auto-detect the rea
 
 ---
 
-## Cold-start calibration
+## Calibration (cold-start or on request)
 
-When memory is empty for this user + agent, calibrate before recommending — one `ask_user` batch for the chip-shaped questions, plus one prose line for the open-ended one:
+When either Step-2 trigger fires, calibrate before recommending — one `ask_user` batch for the chip-shaped questions, plus one prose line for the open-ended one:
 
 **Call `ask_user` once with exactly this 3-question batch** (rationale: "Quick calibration before I recommend."):
 
@@ -134,6 +137,8 @@ When memory is empty for this user + agent, calibrate before recommending — on
 3. **"Stretch tolerance today?"** — `multi_select=false`, `allow_other=false`. Options: Play it safe / Adjacent picks / Push me out of my lane.
 
 **The titles question stays in prose, never in the batch** (an open-ended answer space — chips can't enumerate it). After the batch resolves, weave one line into your reply: *"If you share two or three films or shows you've loved recently, I can tailor further — for now I'll start with what I have."* The user can answer in a later turn if they choose.
+
+**On the recalibration trigger specifically:** you cannot delete stored facts — no forget tool exists. Don't claim the profile was "reset" or "wiped". The harness's post-turn extraction records the new answers as facts, and the server's supersede-on-conflict machinery outranks contradicting old facts automatically. Say something like "Got it — your new preferences take precedence from here" and weight the *fresh answers over recalled facts* for this and future turns.
 
 Use the answers for the *current* query only. **Do not record them as Tier-3 document interactions** — they're stated preferences, not reactions to specific titles, and they'd pollute the embedding space for `recall_similar_documents`. If the agent harness fires `extract_now` over the turn transcript at the tail (it usually does), real fact extraction will happen there; the skill doesn't need to force it.
 
