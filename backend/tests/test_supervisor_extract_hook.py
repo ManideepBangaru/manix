@@ -141,17 +141,34 @@ async def test_trigger_extract_returns_skip_on_empty_input() -> None:
 async def test_trigger_extract_invalidates_cache_when_facts_change(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """When the server returns inserted/superseded ids, drop the profile cache.
+    """prepare → (default-model LLM) → apply; cache invalidated on a change.
 
-    The cache invalidation is what makes the DoD work — without it the
-    next turn would still read the pre-extract profile block from
-    `get_user_profile_block` for up to 60s (ADR-0006 #4).
+    The LLM runs in the harness now (ADR-0006 amendment / v1.9): the memory
+    server exposes prepare_extraction + apply_extraction, and the extraction
+    itself goes through the user's default model (stubbed here). Cache
+    invalidation on inserted/superseded ids is load-bearing for the DoD.
     """
 
-    class _FakeTool:
-        name = "extract_now"
+    class _PrepareTool:
+        name = "prepare_extraction"
 
-        async def ainvoke(self, _args: dict[str, Any]) -> dict[str, Any]:
+        async def ainvoke(self, args: dict[str, Any]) -> dict[str, Any]:
+            assert args["thread_id"] == "t-1"
+            return {
+                "skipped": False,
+                "skip_reason": None,
+                "source": "thread:t-1:up_to_msg:u-1",
+                "source_label": "thread transcript slice",
+                "source_text": "User: I use Linux at home.",
+                "existing_facts": [],
+            }
+
+    class _ApplyTool:
+        name = "apply_extraction"
+        seen: dict[str, Any] = {}
+
+        async def ainvoke(self, args: dict[str, Any]) -> dict[str, Any]:
+            _ApplyTool.seen = args
             return {
                 "inserted_ids": ["new-1"],
                 "superseded_ids": [],
@@ -162,10 +179,18 @@ async def test_trigger_extract_invalidates_cache_when_facts_change(
     class _FakeClient:
         async def get_tools(self, *, server_name: str) -> list[Any]:
             assert server_name == "memory"
-            return [_FakeTool()]
+            return [_PrepareTool(), _ApplyTool()]
 
     async def fake_get_client() -> _FakeClient:
         return _FakeClient()
+
+    async def fake_run_extraction(**kwargs: Any) -> dict[str, Any]:
+        assert kwargs["user_id"] == "me"
+        assert kwargs["source_text"] == "User: I use Linux at home."
+        return {
+            "new_facts": [{"fact": "The user uses Linux at home.", "confidence": 0.9, "scope": "global"}],
+            "supersedes": [],
+        }
 
     invalidated_for: list[str] = []
     original_invalidate = memory_client.invalidate
@@ -175,13 +200,53 @@ async def test_trigger_extract_invalidates_cache_when_facts_change(
             invalidated_for.append(user_id)
         original_invalidate(user_id)
 
+    from harness import memory_extract
+
     monkeypatch.setattr(memory_client, "_get_client", fake_get_client)
     monkeypatch.setattr(memory_client, "invalidate", track_invalidate)
+    monkeypatch.setattr(memory_extract, "run_extraction", fake_run_extraction)
 
+    payload = await memory_client.trigger_extract(
+        user_id="me",
+        thread_id="t-1",
+        transcript=[{"id": "u-1", "role": "user", "content": "I use Linux at home."}],
+    )
+    assert payload["inserted_ids"] == ["new-1"]
+    assert invalidated_for == ["me"]
+    # apply got the LLM's facts + the prepare cursor.
+    assert _ApplyTool.seen["source"] == "thread:t-1:up_to_msg:u-1"
+    assert _ApplyTool.seen["new_facts"][0]["fact"] == "The user uses Linux at home."
+
+
+@pytest.mark.asyncio
+async def test_trigger_extract_skips_when_prepare_skips(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A prepare guard-hit short-circuits before the LLM / apply."""
+
+    class _PrepareTool:
+        name = "prepare_extraction"
+
+        async def ainvoke(self, _args: dict[str, Any]) -> dict[str, Any]:
+            return {"skipped": True, "skip_reason": "too_few_new_messages"}
+
+    class _ApplyTool:
+        name = "apply_extraction"
+
+        async def ainvoke(self, _args: dict[str, Any]) -> dict[str, Any]:
+            raise AssertionError("apply must not be called when prepare skips")
+
+    class _FakeClient:
+        async def get_tools(self, *, server_name: str) -> list[Any]:
+            return [_PrepareTool(), _ApplyTool()]
+
+    async def fake_get_client() -> _FakeClient:
+        return _FakeClient()
+
+    monkeypatch.setattr(memory_client, "_get_client", fake_get_client)
     payload = await memory_client.trigger_extract(
         user_id="me",
         thread_id="t-1",
         transcript=[{"id": "u-1", "role": "user", "content": "hi"}],
     )
-    assert payload["inserted_ids"] == ["new-1"]
-    assert invalidated_for == ["me"]
+    assert payload == {"skipped": True, "skip_reason": "too_few_new_messages"}

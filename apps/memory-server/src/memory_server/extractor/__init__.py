@@ -17,14 +17,20 @@ recovered by the next trigger re-running on the same source — see ADR-0004.
 
 from .runner import (
     ExtractionResult,
+    PrepareResult,
     TranscriptMessage,
+    apply_extracted,
+    prepare_thread_slice,
     run_for_document,
     run_for_thread,
 )
 
 __all__ = [
     "ExtractionResult",
+    "PrepareResult",
     "TranscriptMessage",
+    "apply_extracted",
+    "prepare_thread_slice",
     "run_for_document",
     "run_for_thread",
 ]

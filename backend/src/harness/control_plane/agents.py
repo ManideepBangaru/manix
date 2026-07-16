@@ -18,7 +18,9 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
 
+from harness import model_registry
 from harness.control_plane._helpers import current_user_id, err, ok, parse_body
+from harness.crypto import encrypt
 from harness.db import connection, transaction
 from harness.logging_setup import get_logger
 from harness.models import (
@@ -59,12 +61,25 @@ async def list_agents(request: Request) -> Response:
     return ok([dict(r) for r in rows])
 
 
+def _catalog_error(provider: str, model: str) -> Response:
+    return err(
+        f"model {model!r} ({provider}) is not in your enabled catalog — "
+        "add it in Settings → Models & keys",
+        400,
+    )
+
+
 async def create_agent(request: Request) -> Response:
     parsed = await parse_body(request, AgentConfigCreate)
     if isinstance(parsed, JSONResponse):
         return parsed
     body: AgentConfigCreate = parsed  # type: ignore[assignment]
     user_id = current_user_id(request)
+
+    # Hard-enforce the model catalog (ADR-0009): an agent can only use a model
+    # that exists + is enabled in the `models` table.
+    if not await model_registry.is_enabled(user_id, body.provider.value, body.model):
+        return _catalog_error(body.provider.value, body.model)
 
     async with transaction() as conn:
         row = (
@@ -127,6 +142,23 @@ async def update_agent(request: Request) -> Response:
     fields = body.model_dump(exclude_unset=True)
     if not fields:
         return err("no fields to update", 400)
+
+    # If provider/model change, the resulting pair must be in the enabled
+    # catalog (ADR-0009). Resolve the effective pair against the current row.
+    if "provider" in fields or "model" in fields:
+        async with connection() as conn:
+            current = (
+                await conn.execute(
+                    text("SELECT provider, model FROM agent_configs WHERE id = :id AND owner_id = :u"),
+                    {"id": aid, "u": user_id},
+                )
+            ).mappings().first()
+        if current is None:
+            return err("not found", 404)
+        eff_provider = body.provider.value if body.provider is not None else current["provider"]
+        eff_model = body.model if body.model is not None else current["model"]
+        if not await model_registry.is_enabled(user_id, eff_provider, eff_model):
+            return _catalog_error(eff_provider, eff_model)
 
     sets: list[str] = []
     params: dict[str, object] = {"id": aid, "u": user_id}
@@ -230,6 +262,18 @@ async def detach_skill(request: Request) -> Response:
 # ---- Attached MCP servers --------------------------------------------------
 
 
+def _mcp_public(row: dict[str, object]) -> dict[str, object]:
+    """Project an agent_mcp_servers row for the API — never leak the token."""
+    return {
+        "id": row["id"],
+        "agent_id": row["agent_id"],
+        "name": row["name"],
+        "url": row["url"],
+        "enabled": row["enabled"],
+        "has_auth_token": bool(row.get("auth_token_encrypted")),
+    }
+
+
 async def list_agent_mcps(request: Request) -> Response:
     aid = request.path_params["id"]
     async with connection() as conn:
@@ -239,7 +283,7 @@ async def list_agent_mcps(request: Request) -> Response:
                 {"id": aid},
             )
         ).mappings().all()
-    return ok([dict(r) for r in rows])
+    return ok([_mcp_public(dict(r)) for r in rows])
 
 
 async def add_agent_mcp(request: Request) -> Response:
@@ -249,12 +293,13 @@ async def add_agent_mcp(request: Request) -> Response:
         return parsed
     body: AgentMcpServerCreate = parsed  # type: ignore[assignment]
 
+    enc = encrypt(body.auth_token) if body.auth_token else None
     async with transaction() as conn:
         row = (
             await conn.execute(
                 text(
                     """
-                    INSERT INTO agent_mcp_servers (agent_id, name, url, auth_secret_ref, enabled)
+                    INSERT INTO agent_mcp_servers (agent_id, name, url, auth_token_encrypted, enabled)
                     VALUES (:a, :n, :u, :s, :e) RETURNING *
                     """
                 ),
@@ -262,13 +307,13 @@ async def add_agent_mcp(request: Request) -> Response:
                     "a": aid,
                     "n": body.name,
                     "u": body.url,
-                    "s": body.auth_secret_ref,
+                    "s": enc,
                     "e": body.enabled,
                 },
             )
         ).mappings().first()
     invalidate_subagent(aid)
-    return ok(dict(row), 201)
+    return ok(_mcp_public(dict(row)), 201)
 
 
 async def remove_agent_mcp(request: Request) -> Response:
@@ -531,6 +576,10 @@ async def test_agent(request: Request) -> Response:
         return parsed
     body: TestAgentRequest = parsed  # type: ignore[assignment]
     user_id = current_user_id(request)
+
+    # Even a throwaway test run must use a catalogued, enabled model (ADR-0009).
+    if not await model_registry.is_enabled(user_id, body.provider.value, body.model):
+        return _catalog_error(body.provider.value, body.model)
 
     cfg: dict[str, Any] = {
         "id": str(body.agent_id) if body.agent_id else "test",

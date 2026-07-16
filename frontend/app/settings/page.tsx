@@ -4,11 +4,12 @@ import { useEffect, useState } from "react";
 import { Icons } from "@/components/icons";
 import {
   getSupervisorSettings,
-  listProviders,
+  listModels,
   updateSupervisorSettings,
-  type ProviderInfo,
+  type ModelEntry,
   type SupervisorSettings,
 } from "@/lib/control-plane";
+import { ModelsModal } from "@/components/settings/ModelsModal";
 import { toast } from "@/components/ui/Toast";
 import { useTweaks } from "@/components/admin/TweaksProvider";
 import type { Accent, ChatStyle, Density, FontMono, FontSans, Theme } from "@/components/admin/TweaksProvider";
@@ -24,21 +25,28 @@ const PALETTES: Array<{ id: Accent; c: string }> = [
 export default function SettingsPage() {
   const { tweaks, setTweak, reset } = useTweaks();
   const [settings, setSettings] = useState<SupervisorSettings | null>(null);
-  const [providers, setProviders] = useState<ProviderInfo[]>([]);
+  const [models, setModels] = useState<ModelEntry[]>([]);
   const [model, setModel] = useState("");
   const [prompt, setPrompt] = useState("");
   const [saving, setSaving] = useState(false);
+  const [modelsOpen, setModelsOpen] = useState(false);
+
+  function refreshModels() {
+    listModels().then(setModels).catch(() => {});
+  }
 
   useEffect(() => {
-    Promise.all([getSupervisorSettings(), listProviders()])
-      .then(([s, p]) => {
+    Promise.all([getSupervisorSettings(), listModels()])
+      .then(([s, m]) => {
         setSettings(s);
-        setProviders(p);
+        setModels(m);
         setModel(s.supervisor_model);
         setPrompt(s.routing_prompt);
       })
       .catch((e) => toast(String(e), "err"));
   }, []);
+
+  const enabledModels = models.filter((m) => m.enabled);
 
   async function save() {
     setSaving(true);
@@ -194,18 +202,26 @@ export default function SettingsPage() {
 
             <div className="rf-field" style={{ marginBottom: 14 }}>
               <label>Supervisor model</label>
-              <input
-                className="rf-input mono"
-                value={model}
-                onChange={(e) => setModel(e.target.value)}
-                list="model-suggestions"
-              />
-              <datalist id="model-suggestions">
-                {providers.flatMap((p) => p.models).map((m) => (
-                  <option key={m} value={m} />
-                ))}
-              </datalist>
-              <div className="hint">Default is Claude Haiku 4.5 — mini-class is the sweet spot for routing.</div>
+              {enabledModels.length === 0 ? (
+                <div className="hint" style={{ marginTop: 4 }}>
+                  No models configured yet — add one below, then pick it here.
+                </div>
+              ) : (
+                <select
+                  className="rf-input rf-select mono"
+                  value={model}
+                  onChange={(e) => setModel(e.target.value)}
+                >
+                  {/* keep the stored value selectable even if now disabled/removed */}
+                  {!enabledModels.some((m) => m.model === model) && model ? (
+                    <option value={model}>{model} (not in catalog)</option>
+                  ) : null}
+                  {enabledModels.map((m) => (
+                    <option key={m.id} value={m.model}>{m.model} · {m.provider}</option>
+                  ))}
+                </select>
+              )}
+              <div className="hint">A mini-class model is the sweet spot for routing. Only enabled catalog models can be chosen.</div>
             </div>
 
             <div className="rf-field">
@@ -223,50 +239,24 @@ export default function SettingsPage() {
           </section>
 
           <section className="rf-settings-section">
-            <h3>Providers</h3>
-            <div className="sec-sub">
-              Keys configured in the backend&apos;s <code>.env</code>. Restart to pick up changes.
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: 16 }}>
+              <div>
+                <h3>Models &amp; keys</h3>
+                <div className="sec-sub" style={{ margin: 0 }}>
+                  {models.length === 0
+                    ? "No models yet — add a provider + model, paste the key, Test, then Save."
+                    : `${models.length} model${models.length === 1 ? "" : "s"} across ${new Set(models.map((m) => m.provider)).size} provider${new Set(models.map((m) => m.provider)).size === 1 ? "" : "s"} · ${enabledModels.length} enabled.`}
+                </div>
+              </div>
+              <button className="rf-primary-btn" onClick={() => setModelsOpen(true)}>
+                <Icons.Settings size={13} /> Manage models &amp; keys
+              </button>
             </div>
-            <ul style={{ listStyle: "none", margin: 0, padding: 0, display: "flex", flexDirection: "column" }}>
-              {providers.map((p, i) => (
-                <li
-                  key={p.id}
-                  style={{
-                    display: "flex", justifyContent: "space-between", alignItems: "center",
-                    padding: "12px 0",
-                    borderTop: i === 0 ? "none" : "1px solid var(--line-soft)",
-                  }}
-                >
-                  <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
-                    <span style={{
-                      width: 32, height: 32, borderRadius: 8,
-                      background: "color-mix(in oklab, var(--accent) 14%, var(--bg-sunken))",
-                      color: "var(--accent)",
-                      display: "grid", placeItems: "center",
-                      fontWeight: 700, fontSize: 13,
-                      border: "1px solid var(--line-soft)",
-                    }}>{p.name[0]}</span>
-                    <div>
-                      <div style={{ fontSize: 13.5, fontWeight: 500 }}>{p.name}</div>
-                      <div className="mono" style={{ fontSize: 11.5, color: "var(--fg-subtle)" }}>
-                        {p.models.length} model{p.models.length === 1 ? "" : "s"} · {p.configured ? "key present" : "no key"}
-                      </div>
-                    </div>
-                  </div>
-                  <span style={{
-                    display: "inline-flex", alignItems: "center", gap: 6,
-                    fontSize: 12, fontWeight: 500,
-                    color: p.configured ? "var(--ok)" : "var(--fg-faint)",
-                  }}>
-                    <span className="rf-pip" data-state={p.configured ? "on" : "off"} />
-                    {p.configured ? "Connected" : "Missing key"}
-                  </span>
-                </li>
-              ))}
-            </ul>
           </section>
         </>
       )}
+      <ModelsModal open={modelsOpen} onClose={() => setModelsOpen(false)} onChanged={refreshModels} />
     </div></div>
   );
 }
+

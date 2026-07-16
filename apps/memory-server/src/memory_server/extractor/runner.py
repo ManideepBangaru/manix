@@ -20,7 +20,7 @@ from __future__ import annotations
 
 import time
 from dataclasses import dataclass, field
-from typing import Literal, Sequence
+from typing import Any, Literal, Sequence
 
 import structlog
 
@@ -75,6 +75,26 @@ class ExtractionResult:
     skip_reason: str | None = None
 
 
+@dataclass
+class PrepareResult:
+    """The pre-LLM half of a thread extraction (ADR-0006, v1.9 split).
+
+    The harness runs the extraction LLM with the user's default model, so the
+    memory server exposes the two halves separately: ``prepare`` (guards +
+    cursor slice + current facts) and ``apply`` (insert + supersede). When
+    ``skipped`` the caller does nothing; otherwise it feeds ``source_label`` /
+    ``source_text`` / ``existing_facts`` to the LLM and passes the result plus
+    ``source`` back to :func:`apply_extracted`.
+    """
+
+    skipped: bool = False
+    skip_reason: str | None = None
+    source: str | None = None
+    source_label: str | None = None
+    source_text: str | None = None
+    existing_facts: list[dict[str, Any]] = field(default_factory=list)
+
+
 # ---------------------------------------------------------------------------
 # Public entry points
 # ---------------------------------------------------------------------------
@@ -123,21 +143,22 @@ async def run_for_document(
         )
 
 
-async def run_for_thread(
+async def prepare_thread_slice(
     *,
     owner_user_id: str,
     thread_id: str,
     transcript: Sequence[TranscriptMessage],
-) -> ExtractionResult:
-    """Awaitable extraction over a transcript slice.
+) -> PrepareResult:
+    """Pre-LLM half: guards + cursor slice + current facts (ADR-0006 / v1.9).
 
-    Applies the cheap guards (ADR-0006) before the LLM call. The caller
-    receives the result so post-conditions can be asserted (verify.py,
-    tests) or the supervisor can invalidate its profile cache only when
-    something actually changed.
+    Returns a :class:`PrepareResult`. On a guard hit it is ``skipped`` and the
+    caller does nothing. Otherwise it carries the ``source`` cursor, the
+    rendered slice text, and the owner's current global facts — everything the
+    (harness-side) LLM needs. Reserves the rate-limit slot so concurrent
+    triggers serialise, exactly as the old in-process path did.
     """
     if not thread_id:
-        return ExtractionResult(skipped=True, skip_reason="missing thread_id")
+        return PrepareResult(skipped=True, skip_reason="missing thread_id")
 
     cursor_prefix = f"thread:{thread_id}:up_to_msg:"
     last_cursor = await semantic.find_last_source_cursor(
@@ -169,45 +190,96 @@ async def run_for_thread(
 
     # Guard 1: too few messages to bother.
     if len(slice_msgs) < _MIN_NEW_MESSAGES:
-        return ExtractionResult(skipped=True, skip_reason="too_few_new_messages")
+        return PrepareResult(skipped=True, skip_reason="too_few_new_messages")
 
     # Guard 2: no user assertions in the slice. The whole point of the
     # extractor is to learn from the user — pure assistant chatter has
     # nothing to extract.
     user_msgs = [m for m in slice_msgs if m.role == "user"]
     if not user_msgs:
-        return ExtractionResult(skipped=True, skip_reason="no_user_messages")
+        return PrepareResult(skipped=True, skip_reason="no_user_messages")
 
     # Guard 3: rate-limit back-to-back turns on the same thread.
     rate_key = (owner_user_id, thread_id)
     now = time.monotonic()
     last_ts = _last_extract_ts.get(rate_key)
     if last_ts is not None and (now - last_ts) < _RECENT_EXTRACT_WINDOW_SECONDS:
-        return ExtractionResult(skipped=True, skip_reason="rate_limited")
+        return PrepareResult(skipped=True, skip_reason="rate_limited")
     # Reserve the slot before the LLM call so concurrent triggers serialise.
     _last_extract_ts[rate_key] = now
 
     # Cursor for THIS extraction = the id of the last message in the slice.
-    # We write it onto every new fact derived from this slice; the next
-    # call's slice will start after this message id.
     new_cursor = slice_msgs[-1].id
     source = f"{cursor_prefix}{new_cursor}"
 
-    rendered = _render_transcript(slice_msgs)
+    existing_facts = await semantic.recall_facts(owner_user_id=owner_user_id, scope="global")
+    existing_payload = [
+        {"id": f.id, "fact": f.fact, "confidence": f.confidence} for f in existing_facts
+    ]
+    return PrepareResult(
+        source=source,
+        source_label="thread transcript slice",
+        source_text=_render_transcript(slice_msgs),
+        existing_facts=existing_payload,
+    )
+
+
+async def apply_extracted(
+    *,
+    owner_user_id: str,
+    source: str,
+    new_facts: Sequence[dict[str, Any]],
+    supersedes: Sequence[dict[str, Any]],
+) -> ExtractionResult:
+    """Post-LLM half: insert new facts + apply supersedes (server is authority).
+
+    Re-reads current facts so the strictly-higher-confidence supersede
+    adjudication uses truth as of apply time, not prepare time.
+    """
+    existing_facts = await semantic.recall_facts(owner_user_id=owner_user_id, scope="global")
+    return await _apply_payload(
+        owner_user_id=owner_user_id,
+        source=source,
+        existing_facts=existing_facts,
+        payload={"new_facts": list(new_facts), "supersedes": list(supersedes)},
+    )
+
+
+async def run_for_thread(
+    *,
+    owner_user_id: str,
+    thread_id: str,
+    transcript: Sequence[TranscriptMessage],
+) -> ExtractionResult:
+    """Awaitable all-in-one extraction (legacy / non-harness MCP clients).
+
+    The harness path now calls ``prepare`` + its own LLM + ``apply`` so it can
+    use the user's default model. This in-process variant still runs the
+    OpenAI extractor (``llm.extract``) for callers like Claude Desktop that
+    invoke ``extract_now`` directly.
+    """
+    prep = await prepare_thread_slice(
+        owner_user_id=owner_user_id, thread_id=thread_id, transcript=transcript
+    )
+    if prep.skipped:
+        return ExtractionResult(skipped=True, skip_reason=prep.skip_reason)
+    assert prep.source is not None and prep.source_label is not None and prep.source_text is not None
     try:
-        return await _extract_and_apply(
-            owner_user_id=owner_user_id,
-            source=source,
-            source_label="thread transcript slice",
-            source_text=rendered,
+        payload = await llm.extract(
+            settings=get_settings(),
+            source_label=prep.source_label,
+            source_text=prep.source_text,
+            existing_facts=prep.existing_facts,
         )
     except Exception as exc:  # noqa: BLE001
-        log.warning(
-            "extractor.thread.failed",
-            thread_id=thread_id,
-            error=str(exc),
-        )
+        log.warning("extractor.thread.failed", thread_id=thread_id, error=str(exc))
         return ExtractionResult(skipped=True, skip_reason=f"error:{exc}")
+    return await apply_extracted(
+        owner_user_id=owner_user_id,
+        source=prep.source,
+        new_facts=payload.get("new_facts") or [],
+        supersedes=payload.get("supersedes") or [],
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -222,6 +294,7 @@ async def _extract_and_apply(
     source_label: str,
     source_text: str,
 ) -> ExtractionResult:
+    """In-process extract (OpenAI) + apply. Used by the document path."""
     settings = get_settings()
 
     # Load current-truth globals only. Superseded rows are not handed to
@@ -245,6 +318,23 @@ async def _extract_and_apply(
         source_text=source_text,
         existing_facts=existing_payload,
     )
+    return await _apply_payload(
+        owner_user_id=owner_user_id,
+        source=source,
+        existing_facts=existing_facts,
+        payload=payload,
+    )
+
+
+async def _apply_payload(
+    *,
+    owner_user_id: str,
+    source: str,
+    existing_facts: list[Any],
+    payload: dict[str, Any],
+) -> ExtractionResult:
+    """Insert new facts + apply supersedes. The server is the authority for
+    the strictly-higher-confidence supersede rule (advisor #6 + ADR-0006)."""
     new_facts_raw = payload.get("new_facts") or []
     supersedes_raw = payload.get("supersedes") or []
     if not isinstance(new_facts_raw, list) or not isinstance(supersedes_raw, list):
@@ -363,7 +453,10 @@ def _render_transcript(messages: Sequence[TranscriptMessage]) -> str:
 
 __all__ = [
     "ExtractionResult",
+    "PrepareResult",
     "TranscriptMessage",
+    "apply_extracted",
+    "prepare_thread_slice",
     "reset_rate_limit_for_tests",
     "run_for_document",
     "run_for_thread",

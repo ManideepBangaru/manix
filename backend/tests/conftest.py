@@ -7,7 +7,7 @@ Start one with: ``docker compose up -d postgres``.
 from __future__ import annotations
 
 import os
-from pathlib import Path
+from collections.abc import Iterator
 
 import pytest
 
@@ -28,15 +28,26 @@ os.environ.setdefault(
 # env var be present. Dummy value is fine — never dialed.
 os.environ.setdefault("REDIS_URI", "redis://localhost:6379")
 
+# Secrets are encrypted at rest (ADR-0009). Tests need a valid Fernet key in
+# the env before any harness import; there is no .env anymore. A fresh key per
+# session is fine — the test DB is disposable.
+if not os.environ.get("HARNESS_ENCRYPTION_KEY"):
+    from cryptography.fernet import Fernet
+
+    os.environ["HARNESS_ENCRYPTION_KEY"] = Fernet.generate_key().decode()
+
 
 @pytest.fixture(autouse=True)
-def _isolate_skills_root(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Each test gets its own skills_root directory."""
-    monkeypatch.setenv("HARNESS_SKILLS_ROOT", str(tmp_path / "skills"))
-    # Bust the lru_cache so the new env var is picked up.
-    from harness.config import get_settings
+def _reset_caches() -> Iterator[None]:
+    """Bust in-process config/model caches so tests don't see stale rows."""
+    from harness import model_registry
+    from harness.app_config import invalidate_app_config
 
-    get_settings.cache_clear()
+    model_registry.invalidate()
+    invalidate_app_config()
+    yield
+    model_registry.invalidate()
+    invalidate_app_config()
 
 
 @pytest.fixture

@@ -31,7 +31,7 @@ from typing import Any
 
 from langchain_mcp_adapters.client import MultiServerMCPClient
 
-from harness.config import get_settings
+from harness.app_config import load_app_config
 from harness.logging_setup import get_logger
 
 log = get_logger(__name__)
@@ -75,14 +75,14 @@ async def _get_client() -> MultiServerMCPClient:
         return _client
     async with _client_lock:
         if _client is None:
-            settings = get_settings()
+            cfg = await load_app_config()
             entry: dict[str, Any] = {
-                "url": settings.memory_server_url,
-                "transport": _detect_transport(settings.memory_server_url),
+                "url": cfg.memory_server_url,
+                "transport": _detect_transport(cfg.memory_server_url),
             }
-            if settings.memory_server_bearer_token:
+            if cfg.memory_server_bearer_token:
                 entry["headers"] = {
-                    "Authorization": f"Bearer {settings.memory_server_bearer_token}"
+                    "Authorization": f"Bearer {cfg.memory_server_bearer_token}"
                 }
             _client = MultiServerMCPClient({"memory": entry})
     return _client
@@ -236,56 +236,74 @@ async def trigger_extract(
     thread_id: str,
     transcript: list[dict[str, Any]],
 ) -> dict[str, Any]:
-    """Call the memory server's ``extract_now`` tool over MCP.
+    """Extract memory facts using the user's DEFAULT model (ADR-0006 / v1.9).
+
+    The LLM call runs here (``harness.memory_extract``, via ``model_registry``)
+    so extraction uses whatever provider/model the user set as default — not a
+    hardcoded OpenAI key. The memory server still owns storage: we call its
+    ``prepare_extraction`` (guards + cursor slice + current facts), run the LLM,
+    then ``apply_extraction`` (insert + supersede).
 
     ``transcript`` is the supervisor's filtered slice — user + assistant
-    messages only, oldest first, each a dict ``{"id": ..., "role": ...,
-    "content": ...}``. The memory server's extractor handles cursor
-    bookkeeping and the cheap pre-LLM guards; this seam is just the
-    transport.
-
-    Returns the tool's payload (``inserted_ids``, ``superseded_ids``,
-    ``skipped``, ``skip_reason``) on success, or ``{"skipped": True,
-    "skip_reason": "harness_error:<exc>"}`` on any failure. Callers should
-    use ``inserted_ids`` (or any non-empty supersession list) to decide
-    whether to ``invalidate(user_id)`` — there's no point dropping the
-    profile cache when the extractor returned no changes.
+    messages only, oldest first, each ``{"id", "role", "content"}``. Returns the
+    apply payload (``inserted_ids``/``superseded_ids``/``skipped``/
+    ``skip_reason``) or a ``{"skipped": True, ...}`` marker. Fail-soft: a broken
+    extractor never breaks the reply path.
     """
     if not thread_id or not transcript:
         return {"skipped": True, "skip_reason": "harness_empty_input"}
     try:
+        from harness.memory_extract import run_extraction
+
         client = await _get_client()
         tools = await client.get_tools(server_name="memory")
-        extract = next((t for t in tools if t.name == "extract_now"), None)
-        if extract is None:
-            log.warning("memory_client.tool_missing", tool="extract_now")
+        by_name = {t.name: t for t in tools}
+        prepare = by_name.get("prepare_extraction")
+        apply = by_name.get("apply_extraction")
+        if prepare is None or apply is None:
+            log.warning("memory_client.tool_missing", tools=list(by_name))
             return {"skipped": True, "skip_reason": "tool_missing"}
-        raw = await extract.ainvoke(
-            {
-                "thread_id": thread_id,
-                "transcript": transcript,
-            }
+
+        prep = _unwrap_single_result(
+            await prepare.ainvoke({"thread_id": thread_id, "transcript": transcript})
         )
-        payload = _unwrap_single_result(raw)
-        if not isinstance(payload, dict):
-            log.warning(
-                "memory_client.extract.bad_payload",
-                type=type(payload).__name__,
+        if not isinstance(prep, dict):
+            return {"skipped": True, "skip_reason": "bad_prepare_payload"}
+        if prep.get("skipped"):
+            return {"skipped": True, "skip_reason": prep.get("skip_reason")}
+
+        extracted = await run_extraction(
+            user_id=user_id,
+            source_label=prep.get("source_label") or "thread transcript slice",
+            source_text=prep.get("source_text") or "",
+            existing_facts=prep.get("existing_facts") or [],
+        )
+        if extracted is None:
+            return {"skipped": True, "skip_reason": "no_default_model_or_extract_failed"}
+
+        payload = _unwrap_single_result(
+            await apply.ainvoke(
+                {
+                    "source": prep.get("source"),
+                    "new_facts": extracted["new_facts"],
+                    "supersedes": extracted["supersedes"],
+                }
             )
-            return {"skipped": True, "skip_reason": "bad_payload"}
+        )
+        if not isinstance(payload, dict):
+            return {"skipped": True, "skip_reason": "bad_apply_payload"}
+
         inserted = payload.get("inserted_ids") or []
         superseded = payload.get("superseded_ids") or []
         if inserted or superseded:
-            # Drop the profile-block cache for this user so the next turn's
-            # chitchat / subagent reads the new facts. ADR-0006 names this
-            # invalidation as load-bearing for the DoD.
+            # Drop the profile-block cache so the next turn reads the new facts
+            # (ADR-0006 names this invalidation load-bearing for the DoD).
             invalidate(user_id)
         log.info(
             "memory_client.extract.applied",
             thread_id=thread_id,
             inserted=len(inserted),
             superseded=len(superseded),
-            skipped=payload.get("skipped"),
         )
         return payload
     except Exception as exc:  # pragma: no cover - network dependent

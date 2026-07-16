@@ -55,7 +55,24 @@ export function AgentForm({ initial, hideActions }: Props) {
   const [providers, setProviders] = useState<ProviderInfo[]>([]);
   const [saving, setSaving] = useState(false);
 
-  useEffect(() => { listProviders().then(setProviders).catch(() => undefined); }, []);
+  useEffect(() => {
+    listProviders()
+      .then((ps) => {
+        setProviders(ps);
+        // New-agent form: default provider/model follow the user's
+        // install-time choice (is_default from /providers) — but only while
+        // the fields are untouched, so we never clobber user input.
+        const def = ps.find((p) => p.is_default);
+        if (def && !initial) {
+          setForm((f) =>
+            f.provider === blank.provider && f.model === blank.model
+              ? { ...f, provider: def.id, model: def.default_model ?? def.models[0] ?? f.model }
+              : f,
+          );
+        }
+      })
+      .catch(() => undefined);
+  }, [initial]);
 
   function set<K extends keyof Form>(k: K, v: Form[K]) {
     setForm((f) => ({ ...f, [k]: v }));
@@ -122,7 +139,7 @@ export function AgentForm({ initial, hideActions }: Props) {
             ))}
           </Select>
         </Field>
-        <Field label="Model" hint="Suggested: claude-sonnet-4-5 for engineering tasks.">
+        <Field label="Model" hint="Only enabled catalog models can be used.">
           <Select value={form.model} onChange={(v) => set("model", v)} mono>
             {(providerInfo?.models ?? [form.model]).map((m) => (
               <option key={m} value={m}>{m}</option>
@@ -170,9 +187,15 @@ export function AgentForm({ initial, hideActions }: Props) {
         />
       </div>
 
+      {providers.length === 0 ? (
+        <div style={{ marginTop: 12, fontSize: 12.5, color: "var(--fg-subtle)" }}>
+          No enabled models yet — add one in <strong>Settings → Models &amp; keys</strong>, then pick it here.
+        </div>
+      ) : null}
+
       {!hideActions ? (
         <div style={{ display: "flex", gap: 8, paddingTop: 8 }}>
-          <button onClick={save} disabled={saving || !form.name} style={primaryBtnStyle}>
+          <button onClick={save} disabled={saving || !form.name || providers.length === 0} style={primaryBtnStyle}>
             {saving ? "Saving…" : initial ? "Save changes" : "Create"}
           </button>
           <button onClick={() => router.back()} style={ghostBtnStyle}>Cancel</button>
