@@ -116,10 +116,22 @@ AND set `depends_on_stages` on B's task to the indices of the upstream stages \
 actual subagent output into B's task at dispatch — do NOT restate what A is \
 expected to produce in B's `task` string; that introduces drift. Do NOT create \
 artificial multi-stage plans when one specialist can handle the whole request.
+5. PRESERVE ambiguity — do NOT resolve it for the specialist. If the request \
+is missing an axis that would materially change the specialist's output (a \
+movie request with no genre/mood; a workout with no goal/time; a recipe with \
+no dietary constraints), you MUST NOT invent a default or instruct the \
+specialist to "just infer a varied set". State the gap plainly in the `task` \
+and let the specialist decide whether to clarify: it owns a structured \
+clarifying-question tool (`ask_user`) for exactly this. Your job is routing, \
+NOT deciding whether to clarify — flag the missing axis, don't paper over it.
 
 Each `task` string MUST be fully self-contained: the subagent does not see \
 the conversation history. Restate the user's intent and any constraints \
-(dates, preferences, prior context from earlier turns) the subagent needs.
+(dates, preferences, prior context from earlier turns) the subagent needs. \
+But "self-contained" means carrying the real request forward — NOT filling in \
+answers the user never gave. When the user under-specified, the honest \
+self-contained task names what is missing (see rule 5), it does not fabricate \
+a resolution.
 
 Use ONLY `agent_name` values from the list above. If no specialist matches, \
 choose "chitchat".
@@ -136,6 +148,15 @@ User: "recommend a movie for tonight, something light"
 → {{"mode": "delegate", "stages": [[{{"agent_name": "movie-agent", "task": \
 "Recommend a light movie to watch tonight. Suggest 3 options with a one-line \
 hook each."}}]], "rationale": "single specialist owns this"}}
+
+User: "can you recommend me some movies for tonight?"
+→ {{"mode": "delegate", "stages": [[{{"agent_name": "movie-agent", "task": \
+"The user wants movie recommendations for tonight but gave NO preferences \
+(no genre, mood, era, or runtime). This is under-specified along axes that \
+would materially change what you recommend. Decide whether to clarify before \
+recommending — do NOT assume defaults on the user's behalf."}}]], "rationale": \
+"single specialist owns this; ambiguity preserved for the specialist to \
+resolve (rule 5)"}}
 
 User: "plan a workout for tomorrow and suggest a movie for after"
 → {{"mode": "delegate", "stages": [[{{"agent_name": "fitness-agent", "task": \

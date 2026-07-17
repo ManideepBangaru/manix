@@ -444,6 +444,98 @@ def test_skill_update_bumps_attached_agent_version(client: TestClient) -> None:
 
 
 # ---------------------------------------------------------------------------
+# /generate — AI-assisted authoring (default model patched; no LLM key needed)
+# ---------------------------------------------------------------------------
+
+
+def _patch_generate_model(
+    monkeypatch: pytest.MonkeyPatch, result: Any
+) -> None:
+    """Point the default-model resolution at a fake chat that returns `result`."""
+
+    class _Structured:
+        async def ainvoke(self, _messages: Any) -> Any:
+            return result
+
+    class _Chat:
+        def with_structured_output(self, _schema: Any) -> Any:
+            return _Structured()
+
+    async def _fake_default(_uid: str) -> tuple[str, str]:
+        return ("anthropic", "claude-x")
+
+    async def _fake_build(*_a: Any, **_k: Any) -> Any:
+        return _Chat()
+
+    monkeypatch.setattr("harness.model_registry.default_provider_and_model", _fake_default)
+    monkeypatch.setattr("harness.model_registry.build_chat_model", _fake_build)
+
+
+def test_generate_agent_prompt_happy(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from harness.control_plane.generate import _AgentPromptDraft
+
+    _patch_generate_model(
+        monkeypatch,
+        _AgentPromptDraft(
+            description="Handles movie recommendations.",
+            system_prompt="You are a movie expert.",
+        ),
+    )
+    r = client.post(
+        "/generate/agent-prompt",
+        json={"name": "movie", "description": "recommends films based on taste"},
+    )
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["description"] == "Handles movie recommendations."
+    assert body["system_prompt"] == "You are a movie expert."
+
+
+def test_generate_skill_happy(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from harness.control_plane.generate import _SkillDraft
+
+    _patch_generate_model(
+        monkeypatch,
+        _SkillDraft(
+            name="movie-recommender",
+            description="Use when the user wants film suggestions.",
+            body="# Movie recommender\n\nSteps...",
+        ),
+    )
+    r = client.post("/generate/skill", json={"description": "recommend movies"})
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["name"] == "movie-recommender"
+    assert "Movie recommender" in body["body"]
+
+
+def test_generate_validates_empty_description(client: TestClient) -> None:
+    # Missing field -> 422 from parse_body; blank string -> 422 from the guard.
+    assert client.post("/generate/agent-prompt", json={}).status_code == 422
+    r = client.post("/generate/skill", json={"description": "   "})
+    assert r.status_code == 422
+
+
+def test_generate_no_default_model_is_clear_error(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Empty catalog -> UnknownModelError -> a 400 the frontend can show."""
+    from harness.model_registry import UnknownModelError
+
+    async def _no_default(_uid: str) -> tuple[str, str]:
+        raise UnknownModelError("no models configured")
+
+    monkeypatch.setattr("harness.model_registry.default_provider_and_model", _no_default)
+    r = client.post("/generate/agent-prompt", json={"description": "do a thing"})
+    assert r.status_code == 400
+    assert "default model" in r.json().get("error", "").lower()
+
+
+# ---------------------------------------------------------------------------
 # /threads — list (forks/history/title need an actual graph run; out of scope
 # for a route-shape smoke test).
 # ---------------------------------------------------------------------------

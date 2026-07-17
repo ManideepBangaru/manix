@@ -228,6 +228,23 @@ class TestAgentRequest(BaseModel):
     message: str
 
 
+class GenerateAgentPromptRequest(BaseModel):
+    """Payload for POST /generate/agent-prompt.
+
+    Takes the rough description the user typed and asks the owner's DEFAULT
+    catalog model to draft a routing description + a full system prompt.
+    """
+
+    name: str = ""
+    description: str
+
+
+class GenerateSkillRequest(BaseModel):
+    """Payload for POST /generate/skill — draft a whole SKILL.md from a hint."""
+
+    description: str
+
+
 class SupervisorSettings(BaseModel):
     user_id: str
     supervisor_model: str

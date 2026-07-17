@@ -100,6 +100,31 @@ export const testAgent = (body: TestAgentRequest) =>
     body: JSON.stringify(body),
   });
 
+// ---- AI-assisted authoring ------------------------------------------------
+// One-shot calls that draft fields from a rough description, on the owner's
+// default catalog model. Errors surface via the thrown Error in `call`.
+
+export interface GenerateAgentPromptResponse {
+  description: string;
+  system_prompt: string;
+}
+export const generateAgentPrompt = (body: { name?: string; description: string }) =>
+  call<GenerateAgentPromptResponse>("/generate/agent-prompt", {
+    method: "POST",
+    body: JSON.stringify(body),
+  });
+
+export interface GenerateSkillResponse {
+  name: string;
+  description: string;
+  body: string;
+}
+export const generateSkill = (body: { description: string }) =>
+  call<GenerateSkillResponse>("/generate/skill", {
+    method: "POST",
+    body: JSON.stringify(body),
+  });
+
 // ---- Skills ---------------------------------------------------------------
 
 export interface Skill {
