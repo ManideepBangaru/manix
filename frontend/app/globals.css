@@ -1422,3 +1422,134 @@ kbd {
 }
 .rf-palette-foot .grow { flex: 1; }
 .rf-palette-foot .kbd-grp { display: inline-flex; gap: 4px; align-items: center; }
+
+/* Layout utilities extracted from inline component styles so the responsive
+   layer below can collapse them (media queries can't override inline styles). */
+.rf-grid-2col { display: grid; grid-template-columns: repeat(2, 1fr); gap: 0 20px; }
+.rf-skill-meta-grid { display: grid; grid-template-columns: 1fr 2fr 1fr; gap: 16px; }
+.rf-editor-shell { display: grid; grid-template-columns: 1fr 240px; gap: 20px; min-height: 460px; }
+/* Columns supplied per-instance via the --cols custom property; collapses to a
+   single column on mobile. */
+.rf-inline-grid { display: grid; gap: 10px; grid-template-columns: var(--cols, 1fr); align-items: end; }
+
+/* ─────────────────────────────────────────────────────────────
+   RESPONSIVE / MOBILE OVERRIDE LAYER
+   The rules above are the desktop (≥1180px) baseline. Everything below
+   retrofits smaller viewports without touching them. Two tiers:
+     • ≤1179px  — release the 1180px desktop lock so the shell flexes down
+                  (kills the horizontal-scroll dead zone between tablet and
+                  desktop).
+     • ≤767px   — full phone layout: rail → bottom tab bar, side panel →
+                  overlay drawer, every fixed multi-column grid → single
+                  column, docked composer, safe-area insets.
+   The rail↔bottom-nav and panel↔drawer switch is driven by AdminShell via
+   useIsMobile() (the panel width is an inline style that CSS can't override);
+   this layer styles the resulting DOM.
+   ───────────────────────────────────────────────────────────── */
+
+/* ── Tablet / mid band: release the desktop min-width lock ── */
+@media (max-width: 1179px) {
+  body { min-width: 0; }
+  .rf-topbar-search { min-width: 0; }
+  .rf-crumb { max-width: 220px; }
+}
+
+/* ── Phone layout ── */
+@media (max-width: 767px) {
+  /* Shell becomes a vertical stack: main content grows, bottom nav sits under
+     it in normal flow (no fixed positioning needed). dvh tracks the mobile
+     URL bar. */
+  .rf-shell { flex-direction: column; height: 100dvh; }
+  .rf-main { width: 100%; }
+
+  /* Side panel → full-screen overlay drawer + scrim. */
+  .rf-drawer-scrim {
+    position: fixed; inset: 0; z-index: 60;
+    background: var(--bg-overlay);
+    animation: fade .18s var(--ease);
+  }
+  .rf-side[data-drawer] {
+    position: fixed; top: 0; left: 0;
+    height: 100dvh; width: min(320px, 86vw);
+    z-index: 61;
+    padding-top: env(safe-area-inset-top);
+    box-shadow: var(--shadow-lg);
+    border-right: 1px solid var(--line);
+    transform: translateX(-100%);
+    transition: transform var(--dur) var(--ease);
+  }
+  .rf-side[data-drawer][data-open="true"] { transform: translateX(0); }
+
+  /* Topbar: compact, notch-aware, single leaf title. */
+  .rf-topbar[data-mobile] {
+    height: auto; min-height: 48px;
+    padding: 8px 10px;
+    padding-top: calc(8px + env(safe-area-inset-top));
+    gap: 6px;
+  }
+  .rf-topbar-title {
+    font-size: 14.5px; font-weight: 600; color: var(--fg);
+    letter-spacing: -0.012em;
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+    min-width: 0;
+  }
+  .rf-topbar[data-mobile] .rf-topbar-icon-btn {
+    width: 40px; height: 40px; flex-shrink: 0;
+  }
+
+  /* Bottom tab bar (in-flow flex child of the shell). */
+  .rf-bottomnav {
+    display: flex; flex-shrink: 0;
+    border-top: 1px solid var(--line-soft);
+    background: var(--bg-sunken);
+    padding-bottom: env(safe-area-inset-bottom);
+  }
+  .rf-bottomnav-tab {
+    flex: 1;
+    display: flex; flex-direction: column; align-items: center; justify-content: center;
+    gap: 3px;
+    padding: 8px 0 7px;
+    min-height: 52px;
+    color: var(--fg-subtle);
+    transition: color .12s;
+  }
+  .rf-bottomnav-tab .lbl { font-size: 10px; font-weight: 500; letter-spacing: 0.01em; }
+  .rf-bottomnav-tab[data-active="true"] { color: var(--accent); }
+
+  /* Chat: relax the centered reading columns, dock the composer clear of the
+     home indicator, widen bubbles, drop keyboard hints, expose tap actions. */
+  .rf-chat-inner { max-width: none; padding: 16px 14px 12px; }
+  .rf-composer-inner { max-width: none; padding: 0 12px; }
+  .rf-composer-dock { padding-bottom: calc(12px + env(safe-area-inset-bottom)); }
+  .rf-asst-wrap { max-width: 92%; }
+  .rf-kbd-row { display: none; }
+  .rf-asst-actions { opacity: 1; }               /* no hover on touch */
+  .rf-suggest-grid { grid-template-columns: 1fr; max-width: none; }
+
+  /* Page chrome. */
+  .rf-page { padding: 16px 14px; }
+  .rf-page-head { flex-direction: column; align-items: stretch; gap: 12px; }
+  .rf-page-head .right { flex-wrap: wrap; }
+
+  /* Collapse fixed multi-column grids to a single column. (Grids defined via
+     inline styles — AgentForm, SkillEditor headers — are handled in the
+     components; these are the stylesheet-defined ones.) */
+  .rf-form-grid { grid-template-columns: 1fr; gap: 16px; }
+  .rf-row-2 { grid-template-columns: 1fr; }
+  .rf-hitl-grid { grid-template-columns: 1fr; gap: 4px; }
+  .rf-skill-editor { grid-template-columns: 1fr; }
+
+  /* Inline-grid components, now class-driven, collapse here. */
+  .rf-grid-2col { grid-template-columns: 1fr; row-gap: 14px; }
+  .rf-skill-meta-grid { grid-template-columns: 1fr; gap: 12px; }
+  .rf-editor-shell { grid-template-columns: 1fr; min-height: 0; }
+  .rf-inline-grid { grid-template-columns: 1fr; }
+
+  /* Test panel can't be a sticky full-height sidebar on a phone. */
+  .rf-test-panel { position: static; height: auto; }
+
+  /* Settings: full-width column, stacked label/control rows, wrapping segs. */
+  .rf-settings { max-width: none; padding: 20px 16px 72px; }
+  .rf-section-grid { grid-template-columns: 1fr; gap: 8px; }
+  .rf-seg { flex-wrap: wrap; }
+}

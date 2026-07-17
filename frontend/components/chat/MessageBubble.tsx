@@ -4,6 +4,7 @@ import { useEffect, useRef, useState } from "react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { Icons } from "@/components/icons";
+import { useIsMobile } from "@/lib/useMediaQuery";
 
 export interface DisplayMessage {
   id?: string;
@@ -55,6 +56,9 @@ function UserBubble({
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState(content);
   const [saving, setSaving] = useState(false);
+  // No hover on touch — reveal the edit/branch actions unconditionally on mobile.
+  const isMobile = useIsMobile();
+  const showActions = hover || isMobile;
   const taRef = useRef<HTMLTextAreaElement>(null);
 
   useEffect(() => {
@@ -123,8 +127,8 @@ function UserBubble({
           {onEdit && !editing ? (
             <div style={{
               display: "flex", gap: 2,
-              opacity: hover ? 1 : 0,
-              transform: hover ? "translateY(0)" : "translateY(-2px)",
+              opacity: showActions ? 1 : 0,
+              transform: showActions ? "translateY(0)" : "translateY(-2px)",
               transition: "opacity .15s, transform .15s",
             }}>
               <button

@@ -133,7 +133,7 @@ export function SkillEditor({ initial }: Props) {
           {generating ? "Generating…" : "Generate from description"}
         </button>
       </div>
-      <div style={{ display: "grid", gridTemplateColumns: "1fr 2fr 1fr", gap: 12 }}>
+      <div className="rf-skill-meta-grid">
         <Field label="Name" hint={errors.name}>
           <input
             style={errorOr(inputStyle, errors.name)}
@@ -175,7 +175,7 @@ export function SkillEditor({ initial }: Props) {
         }}>{previewFrontmatter}</pre>
       </div>
 
-      <div style={editorShell}>
+      <div className="rf-editor-shell">
         <div style={editorMain}>
           <div style={editorHead}>
             <div style={{ display: "flex", gap: 4 }}>
@@ -202,6 +202,9 @@ export function SkillEditor({ initial }: Props) {
                 scrollBeyondLastLine: false,
                 renderWhitespace: "selection",
                 tabSize: 2,
+                // Recompute size when the layout reflows (e.g. the aside
+                // stacks below the editor on mobile).
+                automaticLayout: true,
               }}
             />
           </div>
@@ -246,13 +249,6 @@ function errorOr(base: CSSProperties, err?: string): CSSProperties {
     ? { ...base, borderColor: "color-mix(in oklab, var(--err) 60%, var(--line))" }
     : base;
 }
-
-const editorShell: CSSProperties = {
-  display: "grid",
-  gridTemplateColumns: "1fr 240px",
-  gap: 14,
-  minHeight: 460,
-};
 
 const editorMain: CSSProperties = {
   border: "1px solid var(--line-soft)",

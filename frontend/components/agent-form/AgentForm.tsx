@@ -122,7 +122,7 @@ export function AgentForm({ initial, hideActions }: Props) {
 
   return (
     <div>
-      <div style={{ display: "grid", gridTemplateColumns: "repeat(2, 1fr)", gap: "0 20px" }}>
+      <div className="rf-grid-2col">
         <Field label="Display name">
           <input
             style={inputStyle}
@@ -204,7 +204,7 @@ export function AgentForm({ initial, hideActions }: Props) {
         </span>
       </div>
 
-      <div style={{ display: "grid", gridTemplateColumns: "repeat(2, 1fr)", gap: "0 20px" }}>
+      <div className="rf-grid-2col">
         <Switch
           label="Require tool approval (HITL)"
           hint="Pauses execution before destructive tools so a human can confirm."
