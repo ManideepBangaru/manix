@@ -1,4 +1,4 @@
-import type { Metadata } from "next";
+import type { Metadata, Viewport } from "next";
 import "./globals.css";
 import { AdminShell } from "@/components/admin/AdminShell";
 import { ToastHost } from "@/components/ui/Toast";
@@ -7,6 +7,30 @@ import { TweaksProvider } from "@/components/admin/TweaksProvider";
 export const metadata: Metadata = {
   title: "Manix — Agent Harness",
   description: "Self-hosted multi-agent platform",
+  applicationName: "Manix",
+  manifest: "/manifest.webmanifest",
+  appleWebApp: {
+    capable: true,
+    statusBarStyle: "black-translucent",
+    title: "Manix",
+  },
+  icons: {
+    icon: [
+      { url: "/icons/icon-192.png", sizes: "192x192", type: "image/png" },
+      { url: "/icons/icon-512.png", sizes: "512x512", type: "image/png" },
+    ],
+    apple: [{ url: "/icons/apple-touch-icon.png", sizes: "180x180" }],
+  },
+};
+
+// Next 15 keeps viewport separate from metadata. viewportFit:"cover" enables
+// the env(safe-area-inset-*) values the mobile shell relies on. themeColor is
+// static (see manifest.ts) — the in-app light/dark toggle can't drive it here.
+export const viewport: Viewport = {
+  themeColor: "#1a1a1f",
+  width: "device-width",
+  initialScale: 1,
+  viewportFit: "cover",
 };
 
 // Inline pre-paint script: reads ``manix.tweaks`` from localStorage and
