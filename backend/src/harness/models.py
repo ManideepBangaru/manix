@@ -412,6 +412,9 @@ class ActivityEventAskedUser(TypedDict, total=False):
 class SupervisorConfigurable(TypedDict, total=False):
     user_id: str
     supervisor_model: str
+    override_provider: str  # per-request model override (paired with override_model)
+    override_model: str
+    forced_agent: str  # agent NAME to force; absent/"" = auto-route
 
 
 class SubagentConfigurable(TypedDict, total=False):

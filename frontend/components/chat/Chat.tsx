@@ -3,10 +3,11 @@
 import { useStream } from "@langchain/langgraph-sdk/react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { env } from "@/lib/env";
-import { titleThread } from "@/lib/control-plane";
+import { titleThread, listAgents, listProviders } from "@/lib/control-plane";
 import { toast } from "@/components/ui/Toast";
 import { Icons } from "@/components/icons";
 import { Composer } from "./Composer";
+import { ChatControls, type ProviderModels } from "./ChatControls";
 import { MessageBubble, type DisplayMessage, type SiblingNav } from "./MessageBubble";
 import { HitlApprovalCard, type ToolApprovalPayload } from "./HitlApprovalCard";
 import {
@@ -33,6 +34,38 @@ export function Chat({ threadId }: Props) {
   // Deferred skeleton: only show after a short delay so fast thread switches
   // don't flicker through a placeholder.
   const [showDelayedSkeleton, setShowDelayedSkeleton] = useState(false);
+
+  // Chat-time overrides (session-sticky, not persisted): force a specific
+  // agent instead of auto-routing, and/or run the turn on a chosen model.
+  // Applied per-message via `config.configurable`; reset on reload.
+  const [forcedAgent, setForcedAgent] = useState("auto");
+  const [overrideProvider, setOverrideProvider] = useState("");
+  const [overrideModel, setOverrideModel] = useState("");
+  const [enabledAgents, setEnabledAgents] = useState<string[]>([]);
+  const [providerModels, setProviderModels] = useState<ProviderModels[]>([]);
+
+  useEffect(() => {
+    let alive = true;
+    void listAgents()
+      .then((agents) => {
+        if (alive) setEnabledAgents(agents.filter((a) => a.subagent_enabled).map((a) => a.name));
+      })
+      .catch(() => {});
+    void listProviders()
+      .then((provs) => {
+        if (!alive) return;
+        // Only providers with a key AND at least one enabled model can run.
+        setProviderModels(
+          provs
+            .filter((p) => p.configured && p.models.length > 0)
+            .map((p) => ({ id: p.id, name: p.name, models: p.models })),
+        );
+      })
+      .catch(() => {});
+    return () => {
+      alive = false;
+    };
+  }, []);
 
   // Activity stream — owns its own custom-event accumulator. The hook
   // returns a stable `pushCustomEvent` callback we forward via a ref so the
@@ -194,6 +227,18 @@ export function Chat({ threadId }: Props) {
   // would land in thread state while the graph is still paused.
   const interruptPending = !!approval || !!askUser || !!askUserLegacy;
 
+  // Per-message configurable, carrying the sticky agent/model selection.
+  // Empty selections are omitted so the backend keeps its defaults.
+  function configurable() {
+    return {
+      owner_id: env.ownerId,
+      ...(forcedAgent !== "auto" ? { forced_agent: forcedAgent } : {}),
+      ...(overrideProvider && overrideModel
+        ? { override_provider: overrideProvider, override_model: overrideModel }
+        : {}),
+    };
+  }
+
   function send(text: string) {
     lastSentRef.current = text;
     const isFirstMessage = (stream.messages?.length ?? 0) === 0;
@@ -204,7 +249,7 @@ export function Chat({ threadId }: Props) {
     stream.submit(
       { messages: [{ type: "human", content: text }] },
       {
-        config: { configurable: { owner_id: env.ownerId } },
+        config: { configurable: configurable() },
         metadata: { owner_id: env.ownerId },
         streamMode: ["values", "messages", "updates", "custom"],
         optimisticValues: (prev) => ({
@@ -241,7 +286,7 @@ export function Chat({ threadId }: Props) {
       { messages: [{ type: orig.type ?? "human", content: newContent }] },
       {
         checkpoint,
-        config: { configurable: { owner_id: env.ownerId } },
+        config: { configurable: configurable() },
         metadata: { owner_id: env.ownerId },
         streamMode: ["values", "messages", "updates", "custom"],
         optimisticValues: (prev) => {
@@ -430,7 +475,24 @@ export function Chat({ threadId }: Props) {
 
       <div className="rf-composer-dock">
         <div className="rf-composer-inner">
-          <Composer onSend={send} disabled={stream.isLoading || interruptPending} />
+          <Composer
+            onSend={send}
+            disabled={stream.isLoading || interruptPending}
+            controls={
+              <ChatControls
+                agents={enabledAgents}
+                forcedAgent={forcedAgent}
+                onForcedAgent={setForcedAgent}
+                providers={providerModels}
+                overrideProvider={overrideProvider}
+                overrideModel={overrideModel}
+                onModel={(provider, model) => {
+                  setOverrideProvider(provider);
+                  setOverrideModel(model);
+                }}
+              />
+            }
+          />
         </div>
       </div>
     </div>

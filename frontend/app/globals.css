@@ -620,6 +620,32 @@ kbd {
   background: var(--accent-soft);
   font-size: 11.5px; font-weight: 500;
 }
+
+/* composer controls — agent routing + model override, styled as pill chips
+   with a native <select> that fills the chip (so the whole pill is clickable). */
+.rf-ctrls { display: inline-flex; align-items: center; gap: 6px; }
+.rf-ctrl-chip {
+  display: inline-flex; align-items: center; gap: 5px;
+  padding: 4px 7px;
+  border-radius: 999px;
+  color: var(--accent);
+  background: var(--accent-soft);
+  font-size: 11.5px; font-weight: 500;
+  cursor: pointer;
+  max-width: 190px;
+}
+.rf-ctrl-chip select {
+  appearance: none; -webkit-appearance: none;
+  border: 0; outline: 0; background: transparent;
+  color: inherit; font: inherit; font-weight: 500;
+  cursor: pointer;
+  padding: 0; margin: 0;
+  max-width: 150px; text-overflow: ellipsis;
+}
+/* Dropdown list items render in the UA palette — keep them legible. */
+.rf-ctrl-chip select option,
+.rf-ctrl-chip select optgroup { color: var(--fg); background: var(--bg-elev); }
+.rf-ctrl-chip:hover { background: color-mix(in oklab, var(--accent) 18%, transparent); }
 .rf-kbd-row { font-size: 11px; color: var(--fg-faint); display: flex; align-items: center; gap: 6px; }
 .rf-send-btn {
   display: inline-flex; align-items: center; gap: 6px;
@@ -1524,6 +1550,14 @@ kbd {
   .rf-asst-wrap { max-width: 92%; }
   .rf-kbd-row { display: none; }
   .rf-asst-actions { opacity: 1; }               /* no hover on touch */
+
+  /* Composer controls: let the routing/model chips share and truncate the
+     available width so the Send button always stays on-screen. */
+  .rf-composer-bar { gap: 6px; }
+  .rf-composer-bar .left { min-width: 0; flex: 1; }
+  .rf-ctrls { min-width: 0; flex: 1; overflow: hidden; }
+  .rf-ctrl-chip { min-width: 0; max-width: 42vw; }
+  .rf-ctrl-chip select { max-width: 100%; }
   .rf-suggest-grid { grid-template-columns: 1fr; max-width: none; }
 
   /* Page chrome. */

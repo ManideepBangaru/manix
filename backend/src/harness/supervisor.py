@@ -38,7 +38,7 @@ import asyncio
 import operator
 import time
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from typing import Annotated, Any, TypedDict
 
@@ -62,11 +62,104 @@ from harness.router_prompt import (
     build_router_system_prompt,
 )
 from harness.subagent_dispatch import invoke_subagent
-from harness.subagent_factory import SubagentBuild, build_subagent
+from harness.subagent_factory import (
+    SubagentBuild,
+    build_subagent,
+    build_with_model_override,
+)
 
 log = get_logger(__name__)
 
 _TTL_SECONDS = 60
+
+
+# ---------------------------------------------------------------------------
+# Per-request overrides (chat-time model + forced-agent selection)
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class _ModelCacheEntry:
+    model: Any
+    expires_at: float
+
+
+# Chat-time override models, resolved at node time and memoised per
+# (user_id, provider, model). A session-sticky chat override sends the same
+# pair every message; memoising keeps us from rebuilding the chat model each
+# turn. Entries expire with the same TTL as the graph cache. This is
+# deliberately NOT folded into the per-user graph cache: overrides resolve at
+# node time so the shared graph cache is never re-keyed / poisoned by a
+# per-request choice.
+_override_model_cache: dict[tuple[str, str, str], _ModelCacheEntry] = {}
+
+
+def _read_overrides(cfg: RunnableConfig | None) -> tuple[str, str, str]:
+    """Extract ``(override_provider, override_model, forced_agent)`` from config."""
+    configurable = (cfg or {}).get("configurable") or {}
+    return (
+        str(configurable.get("override_provider") or ""),
+        str(configurable.get("override_model") or ""),
+        str(configurable.get("forced_agent") or ""),
+    )
+
+
+async def _resolve_override_model(user_id: str, provider: str, model: str) -> Any | None:
+    """Build a chat model for a chat-time override, or ``None`` to fall back.
+
+    Validates the ``(provider, model)`` pair against the enabled catalog by
+    provider — never by model name alone (the same model string can exist under
+    two rows, e.g. Ollama local vs cloud). On an unknown/disabled pair — an edge
+    case, since the UI only offers enabled models — logs and returns ``None`` so
+    the caller uses the default model rather than hard-failing the turn.
+    Memoised per ``(user_id, provider, model)``.
+    """
+    if not provider or not model:
+        return None
+    key = (user_id, provider, model)
+    now = time.time()
+    cached = _override_model_cache.get(key)
+    if cached and cached.expires_at > now:
+        return cached.model
+    if not await model_registry.is_enabled(user_id, provider, model):
+        log.warning("supervisor.override_invalid", provider=provider, model=model)
+        return None
+    built = await model_registry.build_chat_model(user_id, provider, model)
+    _override_model_cache[key] = _ModelCacheEntry(model=built, expires_at=now + _TTL_SECONDS)
+    return built
+
+
+def _latest_human_text(history: list[BaseMessage]) -> str:
+    """Return the text content of the most recent human turn (or "")."""
+    for m in reversed(history):
+        if getattr(m, "type", None) == "human":
+            content: Any = m.content
+            return content if isinstance(content, str) else str(content)
+    return ""
+
+
+def _forced_plan(forced_agent: str, history: list[BaseMessage]) -> dict[str, Any]:
+    """Synthesize a one-stage/one-task delegate plan for a user-forced agent.
+
+    Mirrors the router LLM's plan shape (including a sealed ``call_id``) so the
+    rest of the graph is agnostic to whether routing was forced from the
+    composer or decided by the model. Using this bypasses the router LLM
+    entirely — the user already made the routing decision.
+    """
+    return {
+        "mode": "delegate",
+        "stages": [
+            [
+                {
+                    "agent_name": forced_agent,
+                    "task": _latest_human_text(history),
+                    "call_id": uuid.uuid4().hex,
+                    "depends_on_stages": [],
+                }
+            ]
+        ],
+        "rationale": "forced by user selection",
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -338,62 +431,85 @@ async def build_supervisor(user_id: str | None = None) -> Any:
     # -----------------------------------------------------------------------
 
     async def router_node(state: _SupervisorState) -> dict[str, Any]:
+        from langgraph.config import get_config
+
         history = state.get("messages") or []
-        # Pass the trailing window only — router does not need full history.
-        trailing = [m for m in history if not isinstance(m, SystemMessage)][-6:]
-        plan_llm: PlanLLM = await router_model.ainvoke(
-            [SystemMessage(content=router_system), *trailing]
-        )
+        _ov_provider, _ov_model, forced_agent = _read_overrides(get_config())
 
-        # Validate agent names; fall back to chitchat if any are unknown.
-        fell_back = False
-        fallback_reason = ""
-        if plan_llm.mode == "delegate":
-            unknown: list[str] = []
-            for stage in plan_llm.stages:
-                for t in stage:
-                    if t.agent_name not in registry:
-                        unknown.append(t.agent_name)
-            if unknown or not plan_llm.stages:
-                log.warning(
-                    "router.unknown_agents_or_empty",
-                    unknown=unknown,
-                    stages=len(plan_llm.stages),
-                )
-                fell_back = True
-                fallback_reason = (
-                    f"router fell back to chitchat (unknown agents: {unknown})"
-                    if unknown
-                    else "router fell back to chitchat (empty plan)"
-                )
-
-        if fell_back:
-            plan_dict: dict[str, Any] = {
-                "mode": "chitchat",
-                "stages": [],
-                "rationale": plan_llm.rationale or fallback_reason,
-            }
+        # Forced-agent branch: the user pinned a specific agent in the composer.
+        # Skip the router LLM entirely and synthesize a one-stage/one-task plan
+        # that dispatches exactly that agent with the latest user turn. A forced
+        # agent that's no longer visible (disabled/renamed after page load)
+        # falls through to normal LLM routing.
+        if forced_agent and forced_agent in registry:
+            plan_dict: dict[str, Any] = _forced_plan(forced_agent, history)
         else:
-            # Seal deterministic call_ids into the plan so HITL resume reuses
-            # the same checkpoint_ns and the subagent picks up from its
-            # checkpoint.
-            stages_with_ids = [
-                [
-                    {
-                        "agent_name": t.agent_name,
-                        "task": t.task,
-                        "call_id": uuid.uuid4().hex,
-                        "depends_on_stages": list(t.depends_on_stages or []),
-                    }
-                    for t in stage
+            if forced_agent:
+                log.warning("router.forced_agent_missing", forced_agent=forced_agent)
+
+            # Chat-time model override applies to the routing LLM in auto-route.
+            override_model = await _resolve_override_model(user_id, _ov_provider, _ov_model)
+            active_router = (
+                override_model.with_structured_output(PlanLLM)
+                if override_model is not None
+                else router_model
+            )
+
+            # Pass the trailing window only — router does not need full history.
+            trailing = [m for m in history if not isinstance(m, SystemMessage)][-6:]
+            plan_llm: PlanLLM = await active_router.ainvoke(
+                [SystemMessage(content=router_system), *trailing]
+            )
+
+            # Validate agent names; fall back to chitchat if any are unknown.
+            fell_back = False
+            fallback_reason = ""
+            if plan_llm.mode == "delegate":
+                unknown: list[str] = []
+                for stage in plan_llm.stages:
+                    for t in stage:
+                        if t.agent_name not in registry:
+                            unknown.append(t.agent_name)
+                if unknown or not plan_llm.stages:
+                    log.warning(
+                        "router.unknown_agents_or_empty",
+                        unknown=unknown,
+                        stages=len(plan_llm.stages),
+                    )
+                    fell_back = True
+                    fallback_reason = (
+                        f"router fell back to chitchat (unknown agents: {unknown})"
+                        if unknown
+                        else "router fell back to chitchat (empty plan)"
+                    )
+
+            if fell_back:
+                plan_dict = {
+                    "mode": "chitchat",
+                    "stages": [],
+                    "rationale": plan_llm.rationale or fallback_reason,
+                }
+            else:
+                # Seal deterministic call_ids into the plan so HITL resume reuses
+                # the same checkpoint_ns and the subagent picks up from its
+                # checkpoint.
+                stages_with_ids = [
+                    [
+                        {
+                            "agent_name": t.agent_name,
+                            "task": t.task,
+                            "call_id": uuid.uuid4().hex,
+                            "depends_on_stages": list(t.depends_on_stages or []),
+                        }
+                        for t in stage
+                    ]
+                    for stage in plan_llm.stages
                 ]
-                for stage in plan_llm.stages
-            ]
-            plan_dict = {
-                "mode": plan_llm.mode,
-                "stages": stages_with_ids,
-                "rationale": plan_llm.rationale,
-            }
+                plan_dict = {
+                    "mode": plan_llm.mode,
+                    "stages": stages_with_ids,
+                    "rationale": plan_llm.rationale,
+                }
 
         log.info(
             "router.plan",
@@ -427,8 +543,14 @@ async def build_supervisor(user_id: str | None = None) -> Any:
         }
 
     async def chitchat_node(state: _SupervisorState) -> dict[str, Any]:
+        from langgraph.config import get_config
+
         history = state.get("messages") or []
         trailing = [m for m in history if not isinstance(m, SystemMessage)][-8:]
+        # Chat-time model override applies to the chitchat reply too.
+        _ov_provider, _ov_model, _ = _read_overrides(get_config())
+        override_model = await _resolve_override_model(user_id, _ov_provider, _ov_model)
+        active_model = override_model if override_model is not None else model
         # Step 4 pre-model hook: fetch the user's global semantic facts from
         # the standalone memory MCP server (ADR-0001) and prepend them to
         # the chitchat system prompt. This is what makes
@@ -450,7 +572,7 @@ async def build_supervisor(user_id: str | None = None) -> Any:
         # reconciles the streamed in-progress message with the canonical
         # state message cleanly instead of treating them as two messages.
         aggregated: BaseMessageChunk | None = None
-        stream_iter: Any = model.astream(
+        stream_iter: Any = active_model.astream(
             [SystemMessage(content=system_content), *trailing]
         )
         async for chunk in stream_iter:
@@ -633,6 +755,16 @@ async def build_supervisor(user_id: str | None = None) -> Any:
 
         parent_cfg: RunnableConfig = get_config() or {}  # type: ignore[assignment]
 
+        # Chat-time model override cascades into the executing subagent: rebuild
+        # it on the picked (provider, model), preserving everything else about
+        # the agent (HITL included). On an invalid pair the resolver returns
+        # None and the agent runs on its own configured model.
+        dispatch_build = build
+        _ov_provider, _ov_model, _ = _read_overrides(parent_cfg)
+        if await _resolve_override_model(user_id, _ov_provider, _ov_model) is not None:
+            ov_graph = await build_with_model_override(build.id, _ov_provider, _ov_model)
+            dispatch_build = replace(build, graph=ov_graph)
+
         # Emit `subagent_started` to the live custom-event channel BEFORE
         # invoking the subagent. The activity_log entry (returned at node
         # exit) is the durable source of truth for cold load / time travel,
@@ -652,7 +784,7 @@ async def build_supervisor(user_id: str | None = None) -> Any:
 
         t0 = time.monotonic()
         result = await invoke_subagent(
-            build=build, task=task, parent_cfg=parent_cfg, call_id=call_id
+            build=dispatch_build, task=task, parent_cfg=parent_cfg, call_id=call_id
         )
         duration_ms = int((time.monotonic() - t0) * 1000)
         result["stage"] = stage_idx

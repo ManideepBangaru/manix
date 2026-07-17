@@ -95,6 +95,49 @@ async def build_subagent(agent_id: UUID | str) -> SubagentBuild:
 
 def invalidate_subagent(agent_id: UUID | str) -> None:
     _cache.pop(str(agent_id), None)
+    for key in [k for k in _override_cache if k[0] == str(agent_id)]:
+        _override_cache.pop(key, None)
+
+
+# Per-request model-override builds. Keyed by (agent_id, version, provider,
+# model) so a session-sticky chat override reuses the compiled graph across
+# messages instead of reloading MCP tools + recompiling every turn. Separate
+# from ``_cache`` because the same agent can be live under both its own model
+# and one or more override models at once.
+_override_cache: dict[tuple[str, int, str, str], _CacheEntry] = {}
+
+
+async def build_with_model_override(
+    agent_id: UUID | str, provider: str, model: str
+) -> Any:
+    """Compile a subagent on an override ``(provider, model)``, preserving HITL.
+
+    Everything else about the agent — system prompt, skills, MCP servers,
+    sub-subagents, ``model_params`` and (crucially) ``require_tool_approval`` —
+    is kept exactly as stored. Unlike :func:`build_transient`, this does NOT
+    disable the HITL gate; a chat-time model swap must not silently drop tool
+    approval. Memoised per ``(agent_id, version, provider, model)`` so repeated
+    sends in a sticky session are cheap; the first use of a combo still pays one
+    compile + MCP-tool load.
+    """
+    aid = str(agent_id)
+    config = await _load_agent_full(aid)
+    if config is None:
+        raise LookupError(f"agent_config {aid} not found")
+
+    version = config["version"]
+    key = (aid, version, provider, model)
+    cached = _override_cache.get(key)
+    now = time.time()
+    if cached and cached.version == version and cached.expires_at > now:
+        return cached.graph
+
+    config = {**config, "provider": provider, "model": model}
+    graph = await _compile(config)
+    _override_cache[key] = _CacheEntry(
+        graph=graph, version=version, expires_at=now + _TTL_SECONDS
+    )
+    return graph
 
 
 async def hydrate_for_test(agent_id: UUID | str) -> dict[str, Any] | None:

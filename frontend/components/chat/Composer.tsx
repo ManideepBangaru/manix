@@ -1,14 +1,16 @@
 "use client";
 
-import { useRef, useState, type FormEvent, type KeyboardEvent } from "react";
+import { useRef, useState, type FormEvent, type KeyboardEvent, type ReactNode } from "react";
 import { Icons } from "@/components/icons";
 
 interface Props {
   onSend: (text: string) => void;
   disabled?: boolean;
+  /** Composer controls (agent routing + model override); rendered in the left cluster. */
+  controls?: ReactNode;
 }
 
-export function Composer({ onSend, disabled }: Props) {
+export function Composer({ onSend, disabled, controls }: Props) {
   const [value, setValue] = useState("");
   const ref = useRef<HTMLTextAreaElement>(null);
 
@@ -50,11 +52,7 @@ export function Composer({ onSend, disabled }: Props) {
         <div className="left">
           <button type="button" className="rf-icon-btn" title="Attach"><Icons.Clip size={15} /></button>
           <button type="button" className="rf-icon-btn" title="Slash command"><Icons.Bolt size={15} /></button>
-          <span className="rf-route-chip">
-            <Icons.Sparkle size={11} />
-            auto-route
-            <Icons.ChevronD size={11} />
-          </span>
+          {controls}
         </div>
         <div className="right">
           <span className="rf-kbd-row">
