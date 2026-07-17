@@ -100,6 +100,31 @@ export const testAgent = (body: TestAgentRequest) =>
     body: JSON.stringify(body),
   });
 
+// ---- AI-assisted authoring ------------------------------------------------
+// One-shot calls that draft fields from a rough description, on the owner's
+// default catalog model. Errors surface via the thrown Error in `call`.
+
+export interface GenerateAgentPromptResponse {
+  description: string;
+  system_prompt: string;
+}
+export const generateAgentPrompt = (body: { name?: string; description: string }) =>
+  call<GenerateAgentPromptResponse>("/generate/agent-prompt", {
+    method: "POST",
+    body: JSON.stringify(body),
+  });
+
+export interface GenerateSkillResponse {
+  name: string;
+  description: string;
+  body: string;
+}
+export const generateSkill = (body: { description: string }) =>
+  call<GenerateSkillResponse>("/generate/skill", {
+    method: "POST",
+    body: JSON.stringify(body),
+  });
+
 // ---- Skills ---------------------------------------------------------------
 
 export interface Skill {
@@ -108,7 +133,6 @@ export interface Skill {
   name: string;
   description: string;
   version: string;
-  folder_path: string;
   body?: string;
   assets?: Record<string, string>;
 }
@@ -122,8 +146,18 @@ export const createSkill = (body: {
   body: string;
   assets?: Record<string, string>;
 }) => call<Skill>("/skills", { method: "POST", body: JSON.stringify(body) });
-export const updateSkill = (id: string, body: Partial<Skill> & { body: string }) =>
-  call<Skill>(`/skills/${id}`, { method: "PATCH", body: JSON.stringify(body) });
+export const updateSkill = (
+  id: string,
+  body: {
+    name: string;
+    description: string;
+    version: string;
+    body: string;
+    // Omit `assets` to leave existing assets untouched (body-only save);
+    // send {} to clear them, or a map to replace them. See ADR-0011.
+    assets?: Record<string, string>;
+  },
+) => call<Skill>(`/skills/${id}`, { method: "PATCH", body: JSON.stringify(body) });
 export const deleteSkill = (id: string) =>
   call<{ deleted: string }>(`/skills/${id}`, { method: "DELETE" });
 
@@ -145,12 +179,15 @@ export interface AgentMcp {
   agent_id: string;
   name: string;
   url: string;
-  auth_secret_ref: string | null;
+  has_auth_token: boolean;
   enabled: boolean;
 }
 export const listAgentMcps = (id: string) => call<AgentMcp[]>(`/agents/${id}/mcps`);
-export const addAgentMcp = (id: string, body: Omit<AgentMcp, "id" | "agent_id">) =>
-  call<AgentMcp>(`/agents/${id}/mcps`, { method: "POST", body: JSON.stringify(body) });
+export const addAgentMcp = (
+  id: string,
+  // auth_token is write-only; the response carries has_auth_token, not the token.
+  body: { name: string; url: string; enabled: boolean; auth_token?: string | null },
+) => call<AgentMcp>(`/agents/${id}/mcps`, { method: "POST", body: JSON.stringify(body) });
 export const removeAgentMcp = (id: string, mcpId: string) =>
   call<unknown>(`/agents/${id}/mcps/${mcpId}`, { method: "DELETE" });
 
@@ -210,10 +247,76 @@ export interface ProviderInfo {
   name: string;
   configured: boolean;
   models: string[];
+  /** True on the provider chosen at install time (HARNESS_SUPERVISOR_MODEL). */
+  is_default?: boolean;
+  /** The install-time model preference; also listed first in `models`. */
+  default_model?: string;
 }
 export const listProviders = () => call<ProviderInfo[]>("/providers");
 export const listBuiltinTools = () =>
   call<Array<{ name: string; description: string }>>("/tools/builtin");
+
+// ---- Model catalog (the `models` table) -----------------------------------
+// API keys are write-only: never returned, only `has_key`.
+
+export interface ModelEntry {
+  id: string;
+  provider: string;
+  model: string;
+  enabled: boolean;
+  is_default: boolean;
+  has_key: boolean;
+  /** Ollama only: "local" | "cloud". */
+  deployment?: string | null;
+  /** Ollama cloud / custom endpoint (not a secret). */
+  base_url?: string | null;
+}
+export interface ModelWrite {
+  provider: string;
+  model: string;
+  api_key?: string;
+  enabled?: boolean;
+  deployment?: string | null;
+  base_url?: string | null;
+}
+export const listModels = () => call<ModelEntry[]>("/models");
+export const createModel = (body: ModelWrite) =>
+  call<ModelEntry>("/models", { method: "POST", body: JSON.stringify(body) });
+export const updateModel = (
+  id: string,
+  body: { enabled?: boolean; api_key?: string; is_default?: boolean; deployment?: string | null; base_url?: string | null },
+) => call<ModelEntry>(`/models/${id}`, { method: "PATCH", body: JSON.stringify(body) });
+export const deleteModel = (id: string) =>
+  call<{ deleted: string }>(`/models/${id}`, { method: "DELETE" });
+export const setProviderKey = (provider: string, apiKey: string) =>
+  call<{ provider: string; updated: number }>(
+    `/providers/${encodeURIComponent(provider)}/key`,
+    { method: "PUT", body: JSON.stringify({ api_key: apiKey }) },
+  );
+
+// Verify a provider/model/key live before saving (test-before-save).
+export interface ProbeResult {
+  ok: boolean;
+  status: "valid" | "rejected" | "unreachable";
+  detail?: string;
+}
+export const testProvider = (
+  provider: string,
+  body: { api_key?: string; model?: string; deployment?: string; base_url?: string },
+) =>
+  call<ProbeResult>(`/providers/${encodeURIComponent(provider)}/test`, {
+    method: "POST",
+    body: JSON.stringify(body),
+  });
+// List models an endpoint reports (Ollama /api/tags). Empty ⇒ free-text entry.
+export const listProviderModels = (
+  provider: string,
+  body: { deployment?: string; base_url?: string; api_key?: string },
+) =>
+  call<{ models: string[] }>(`/providers/${encodeURIComponent(provider)}/available-models`, {
+    method: "POST",
+    body: JSON.stringify(body),
+  });
 
 // ---- Threads (harness-scoped) ---------------------------------------------
 

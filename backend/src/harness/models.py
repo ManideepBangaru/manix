@@ -94,7 +94,7 @@ class Skill(BaseModel):
     name: str
     description: str
     version: str
-    folder_path: str
+    body: str = ""  # markdown body of SKILL.md (sans frontmatter); omitted from list
     created_at: datetime
     updated_at: datetime
 
@@ -105,6 +105,16 @@ class SkillCreate(BaseModel):
     version: str = "1.0.0"
     body: str  # raw markdown body of SKILL.md (sans frontmatter)
     assets: dict[str, str] = Field(default_factory=dict)  # relative_path -> text content
+
+
+class SkillUpdate(BaseModel):
+    name: str
+    description: str
+    version: str = "1.0.0"
+    body: str
+    # None = leave assets untouched (e.g. a body-only save from the editor);
+    # {} = clear all assets; a dict = full replace. See ADR-0011 / skills.py.
+    assets: dict[str, str] | None = None
 
 
 class AgentSkillAssignment(BaseModel):
@@ -118,15 +128,54 @@ class AgentMcpServer(BaseModel):
     agent_id: UUID
     name: str
     url: str
-    auth_secret_ref: str | None = None
+    has_auth_token: bool = False
     enabled: bool = True
 
 
 class AgentMcpServerCreate(BaseModel):
     name: str
     url: str
-    auth_secret_ref: str | None = None
+    auth_token: str | None = None  # write-only; encrypted at rest (ADR-0009)
     enabled: bool = True
+
+
+# ---------------------------------------------------------------------------
+# Model catalog (the `models` table) — API payloads
+# ---------------------------------------------------------------------------
+
+
+class ModelCreate(BaseModel):
+    provider: Provider
+    model: str
+    api_key: str | None = None  # write-only; encrypted at rest
+    enabled: bool = True
+    deployment: str | None = None  # 'local' | 'cloud' (Ollama)
+    base_url: str | None = None  # cloud / custom endpoint (not a secret)
+
+
+class ModelUpdate(BaseModel):
+    enabled: bool | None = None
+    api_key: str | None = None  # write-only
+    is_default: bool | None = None
+    deployment: str | None = None
+    base_url: str | None = None
+
+
+class ProviderKeyUpdate(BaseModel):
+    api_key: str  # write-only; fans out to all of the provider's models
+
+
+class ProviderTestRequest(BaseModel):
+    api_key: str | None = None
+    model: str | None = None
+    deployment: str | None = None  # 'local' | 'cloud' (Ollama)
+    base_url: str | None = None
+
+
+class ProviderModelsRequest(BaseModel):
+    deployment: str | None = None
+    base_url: str | None = None
+    api_key: str | None = None
 
 
 class AgentBuiltinTool(BaseModel):
@@ -177,6 +226,23 @@ class TestAgentRequest(BaseModel):
     model_params: dict[str, Any] = Field(default_factory=dict)
     system_prompt: str
     message: str
+
+
+class GenerateAgentPromptRequest(BaseModel):
+    """Payload for POST /generate/agent-prompt.
+
+    Takes the rough description the user typed and asks the owner's DEFAULT
+    catalog model to draft a routing description + a full system prompt.
+    """
+
+    name: str = ""
+    description: str
+
+
+class GenerateSkillRequest(BaseModel):
+    """Payload for POST /generate/skill — draft a whole SKILL.md from a hint."""
+
+    description: str
 
 
 class SupervisorSettings(BaseModel):

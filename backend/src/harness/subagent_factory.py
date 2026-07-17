@@ -9,14 +9,12 @@ their first message (the lock-config-per-thread rule from CLAUDE.md).
 from __future__ import annotations
 
 import asyncio
-import os
 import time
 from dataclasses import dataclass
 from typing import Any
 from uuid import UUID
 
 from deepagents import create_deep_agent
-from langchain.chat_models import init_chat_model
 from langchain_core.language_models import BaseChatModel
 from langchain_core.tools import BaseTool, StructuredTool
 from langchain_mcp_adapters.client import MultiServerMCPClient
@@ -24,10 +22,11 @@ from langgraph.types import interrupt
 from pydantic import BaseModel
 from sqlalchemy import text
 
-from harness.config import get_settings
+from harness import model_registry
+from harness.crypto import DecryptionError, decrypt
 from harness.db import connection
 from harness.logging_setup import get_logger
-from harness.skill_loader import build_skill_bundle
+from harness.skill_loader import build_skill_bundle, fetch_skills_for_agent
 from harness.tools.ask_user import INSTRUCTION_BLOCK as ASK_USER_INSTRUCTIONS
 from harness.tools.ask_user import build_ask_user_tool
 from harness.tools.builtin import resolve_builtin_tools
@@ -141,20 +140,12 @@ async def _load_agent_full(agent_id: str) -> dict[str, Any] | None:
         if row is None:
             return None
 
-        skills = (
-            await conn.execute(
-                text(
-                    "SELECT skill_id::text AS skill_id, load_mode "
-                    "FROM agent_skills WHERE agent_id = :id"
-                ),
-                {"id": agent_id},
-            )
-        ).mappings().all()
+        skills = await fetch_skills_for_agent(conn, agent_id)
 
         mcps = (
             await conn.execute(
                 text(
-                    "SELECT name, url, auth_secret_ref "
+                    "SELECT name, url, auth_token_encrypted "
                     "FROM agent_mcp_servers WHERE agent_id = :id AND enabled = TRUE"
                 ),
                 {"id": agent_id},
@@ -180,7 +171,7 @@ async def _load_agent_full(agent_id: str) -> dict[str, Any] | None:
 
         return {
             **dict(row),
-            "skills": [(r["skill_id"], r["load_mode"]) for r in skills],
+            "skills": skills,
             "mcps": [dict(r) for r in mcps],
             "builtins": [(r["tool_name"], dict(r["config"] or {})) for r in builtins],
             "sub_subagents": [
@@ -200,12 +191,11 @@ async def _load_agent_full(agent_id: str) -> dict[str, Any] | None:
 # ---------------------------------------------------------------------------
 
 
-def _build_model(provider: str, model: str, params: dict[str, Any]) -> BaseChatModel:
-    """Provider-aware LLM construction via ``init_chat_model``."""
-    kwargs: dict[str, Any] = dict(params or {})
-    if provider == "ollama":
-        kwargs.setdefault("base_url", get_settings().ollama_base_url)
-    return init_chat_model(model=model, model_provider=provider, **kwargs)
+async def _build_model(
+    owner_id: str, provider: str, model: str, params: dict[str, Any]
+) -> BaseChatModel:
+    """Provider-aware LLM construction with a DB-sourced, decrypted API key."""
+    return await model_registry.build_chat_model(owner_id, provider, model, params)
 
 
 async def _build_mcp_tools(mcps: list[dict[str, Any]]) -> list[BaseTool]:
@@ -214,13 +204,13 @@ async def _build_mcp_tools(mcps: list[dict[str, Any]]) -> list[BaseTool]:
     server_map: dict[str, dict[str, Any]] = {}
     for row in mcps:
         entry: dict[str, Any] = {"url": row["url"], "transport": _detect_transport(row["url"])}
-        ref = row.get("auth_secret_ref")
-        if ref:
-            token = os.environ.get(ref)
-            if token:
+        enc = row.get("auth_token_encrypted")
+        if enc:
+            try:
+                token = decrypt(enc)
                 entry["headers"] = {"Authorization": f"Bearer {token}"}
-            else:
-                log.warning("mcp.missing_secret", server=row["name"], ref=ref)
+            except DecryptionError:
+                log.warning("mcp.token_decrypt_failed", server=row["name"])
         server_map[row["name"]] = entry
 
     try:
@@ -292,7 +282,7 @@ def _wrap_tool(tool: BaseTool, agent_name: str) -> BaseTool:
 
 async def _compile(cfg: dict[str, Any]) -> Any:
     # 1. Skills → instruction appendix + VFS files + discoverable tools
-    bundle = build_skill_bundle(cfg["owner_id"], cfg["skills"])
+    bundle = build_skill_bundle(cfg["skills"])
 
     # 2. Tools: builtin + MCP + discoverable skill loaders
     builtin_tools = resolve_builtin_tools(cfg["builtins"])
@@ -336,7 +326,9 @@ async def _compile(cfg: dict[str, Any]) -> Any:
     # effect in MessageBubble (see useTypewriter) — it fires once emit_final
     # lands and the panel collapses, giving the post-completion stream-in
     # the user expects without any actual chunk-streaming through the bubble.
-    model = _build_model(cfg["provider"], cfg["model"], cfg["model_params"] or {})
+    model = await _build_model(
+        cfg["owner_id"], cfg["provider"], cfg["model"], cfg["model_params"] or {}
+    )
     existing_tags: list[str] = list(getattr(model, "tags", None) or [])
     if "nostream" not in existing_tags:
         existing_tags.append("nostream")

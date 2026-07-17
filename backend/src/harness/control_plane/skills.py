@@ -1,24 +1,44 @@
-"""CRUD on skills. Filesystem is the source of truth; DB is the index."""
+"""CRUD on skills. Storage is DB-only (ADR-0011): body + assets are rows."""
 
 from __future__ import annotations
-
-import asyncio
 
 from sqlalchemy import text
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
 
-from harness.config import get_settings
 from harness.control_plane._helpers import current_user_id, err, ok, parse_body
 from harness.db import connection, transaction
 from harness.logging_setup import get_logger
-from harness.models import SkillCreate
-from harness.skill_loader import delete_skill_folder, load_skill, write_skill_folder
+from harness.models import SkillCreate, SkillUpdate
 from harness.subagent_factory import invalidate_subagent
 from harness.supervisor import invalidate_supervisor
 
 log = get_logger(__name__)
+
+_MAX_ASSET_BYTES = 1_000_000  # 1 MB per asset (text-only; binary deferred)
+
+# Columns returned for list/summary views — deliberately omit `body` so the
+# list endpoint stays light now that the body lives in the table.
+_SUMMARY_COLS = "id, owner_id, name, description, version, created_at, updated_at"
+
+
+def _too_large(assets: dict[str, str]) -> str | None:
+    for path, content in assets.items():
+        if len(content.encode("utf-8")) > _MAX_ASSET_BYTES:
+            return path
+    return None
+
+
+async def _insert_assets(conn, skill_id: str, assets: dict[str, str]) -> None:
+    for path, content in assets.items():
+        await conn.execute(
+            text(
+                "INSERT INTO skill_assets (skill_id, path, content) "
+                "VALUES (:s, :p, :c)"
+            ),
+            {"s": skill_id, "p": path, "c": content},
+        )
 
 
 async def list_skills(request: Request) -> Response:
@@ -26,7 +46,7 @@ async def list_skills(request: Request) -> Response:
     async with connection() as conn:
         rows = (
             await conn.execute(
-                text("SELECT * FROM skills WHERE owner_id = :u ORDER BY name"),
+                text(f"SELECT {_SUMMARY_COLS} FROM skills WHERE owner_id = :u ORDER BY name"),
                 {"u": user_id},
             )
         ).mappings().all()
@@ -40,41 +60,28 @@ async def create_skill(request: Request) -> Response:
     body: SkillCreate = parsed  # type: ignore[assignment]
     user_id = current_user_id(request)
 
+    oversized = _too_large(body.assets)
+    if oversized:
+        return err(f"asset {oversized!r} exceeds {_MAX_ASSET_BYTES} bytes", 413)
+
     async with transaction() as conn:
         row = (
             await conn.execute(
                 text(
-                    """
-                    INSERT INTO skills (owner_id, name, description, version, folder_path)
-                    VALUES (:u, :n, :d, :v, :p)
-                    RETURNING *
-                    """
+                    "INSERT INTO skills (owner_id, name, description, version, body) "
+                    "VALUES (:u, :n, :d, :v, :b) RETURNING *"
                 ),
                 {
                     "u": user_id,
                     "n": body.name,
                     "d": body.description,
                     "v": body.version,
-                    "p": "",  # filled after we know the id
+                    "b": body.body,
                 },
             )
         ).mappings().first()
-        skill_id = str(row["id"])
-        folder = await asyncio.to_thread(
-            write_skill_folder,
-            user_id,
-            skill_id,
-            name=body.name,
-            description=body.description,
-            version=body.version,
-            body=body.body,
-            assets=body.assets,
-        )
-        await conn.execute(
-            text("UPDATE skills SET folder_path = :p WHERE id = :id"),
-            {"p": str(folder), "id": skill_id},
-        )
-    return ok({**dict(row), "folder_path": str(folder)}, 201)
+        await _insert_assets(conn, str(row["id"]), body.assets)
+    return ok({**dict(row), "assets": body.assets}, 201)
 
 
 async def get_skill(request: Request) -> Response:
@@ -87,35 +94,36 @@ async def get_skill(request: Request) -> Response:
                 {"id": sid, "u": user_id},
             )
         ).mappings().first()
-    if row is None:
-        return err("not found", 404)
-    try:
-        loaded = await asyncio.to_thread(load_skill, user_id, sid)
-        return ok(
-            {**dict(row), "body": loaded.body, "assets": loaded.assets}
-        )
-    except FileNotFoundError:
-        return ok({**dict(row), "body": "", "assets": {}})
+        if row is None:
+            return err("not found", 404)
+        assets = (
+            await conn.execute(
+                text("SELECT path, content FROM skill_assets WHERE skill_id = :id"),
+                {"id": sid},
+            )
+        ).mappings().all()
+    return ok({**dict(row), "assets": {a["path"]: a["content"] for a in assets}})
 
 
 async def update_skill(request: Request) -> Response:
     sid = request.path_params["id"]
     user_id = current_user_id(request)
-    parsed = await parse_body(request, SkillCreate)
+    parsed = await parse_body(request, SkillUpdate)
     if isinstance(parsed, JSONResponse):
         return parsed
-    body: SkillCreate = parsed  # type: ignore[assignment]
+    body: SkillUpdate = parsed  # type: ignore[assignment]
+
+    if body.assets is not None:
+        oversized = _too_large(body.assets)
+        if oversized:
+            return err(f"asset {oversized!r} exceeds {_MAX_ASSET_BYTES} bytes", 413)
 
     async with transaction() as conn:
         row = (
             await conn.execute(
                 text(
-                    """
-                    UPDATE skills
-                       SET name = :n, description = :d, version = :v
-                     WHERE id = :id AND owner_id = :u
-                     RETURNING *
-                    """
+                    "UPDATE skills SET name = :n, description = :d, version = :v, body = :b "
+                    "WHERE id = :id AND owner_id = :u RETURNING *"
                 ),
                 {
                     "id": sid,
@@ -123,21 +131,21 @@ async def update_skill(request: Request) -> Response:
                     "n": body.name,
                     "d": body.description,
                     "v": body.version,
+                    "b": body.body,
                 },
             )
         ).mappings().first()
         if row is None:
             return err("not found", 404)
-        await asyncio.to_thread(
-            write_skill_folder,
-            user_id,
-            sid,
-            name=body.name,
-            description=body.description,
-            version=body.version,
-            body=body.body,
-            assets=body.assets,
-        )
+
+        # assets=None → leave untouched (body-only save); a dict → full replace.
+        if body.assets is not None:
+            await conn.execute(
+                text("DELETE FROM skill_assets WHERE skill_id = :id"),
+                {"id": sid},
+            )
+            await _insert_assets(conn, sid, body.assets)
+
         # Skill body is baked into the compiled deepagent system prompt at
         # build time, so every agent that attaches this skill must bump its
         # version. The bump invalidates the subagent factory cache on next
@@ -176,12 +184,7 @@ async def delete_skill(request: Request) -> Response:
         )
     if result.rowcount == 0:
         return err("not found", 404)
-    await asyncio.to_thread(delete_skill_folder, user_id, sid)
     return ok({"deleted": sid})
-
-
-# Sanity touch — silence the unused-import linter if ever pruned.
-_ = get_settings
 
 
 routes: list[Route] = [

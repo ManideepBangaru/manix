@@ -5,6 +5,7 @@ import { useRouter } from "next/navigation";
 import {
   createAgent,
   updateAgent,
+  generateAgentPrompt,
   listProviders,
   type Agent,
   type ProviderInfo,
@@ -17,6 +18,7 @@ import {
   inputStyle,
   primaryBtnStyle,
 } from "@/components/ui/Field";
+import { Icons } from "@/components/icons";
 import { toast } from "@/components/ui/Toast";
 import { TestPanel } from "@/components/agent-form/TestPanel";
 
@@ -54,11 +56,48 @@ export function AgentForm({ initial, hideActions }: Props) {
   const [form, setForm] = useState<Form>(initial ? toForm(initial) : blank);
   const [providers, setProviders] = useState<ProviderInfo[]>([]);
   const [saving, setSaving] = useState(false);
+  const [generating, setGenerating] = useState(false);
 
-  useEffect(() => { listProviders().then(setProviders).catch(() => undefined); }, []);
+  useEffect(() => {
+    listProviders()
+      .then((ps) => {
+        setProviders(ps);
+        // New-agent form: default provider/model follow the user's
+        // install-time choice (is_default from /providers) — but only while
+        // the fields are untouched, so we never clobber user input.
+        const def = ps.find((p) => p.is_default);
+        if (def && !initial) {
+          setForm((f) =>
+            f.provider === blank.provider && f.model === blank.model
+              ? { ...f, provider: def.id, model: def.default_model ?? def.models[0] ?? f.model }
+              : f,
+          );
+        }
+      })
+      .catch(() => undefined);
+  }, [initial]);
 
   function set<K extends keyof Form>(k: K, v: Form[K]) {
     setForm((f) => ({ ...f, [k]: v }));
+  }
+
+  // Turn the rough description into a polished description + system prompt via
+  // the default model. Replaces both fields (per the user flow).
+  async function generate() {
+    if (!form.description.trim()) {
+      toast("Write a short description first", "err");
+      return;
+    }
+    setGenerating(true);
+    try {
+      const r = await generateAgentPrompt({ name: form.name, description: form.description });
+      setForm((f) => ({ ...f, description: r.description, system_prompt: r.system_prompt }));
+      toast("Generated");
+    } catch (e) {
+      toast(String(e), "err");
+    } finally {
+      setGenerating(false);
+    }
   }
 
   async function save() {
@@ -122,7 +161,7 @@ export function AgentForm({ initial, hideActions }: Props) {
             ))}
           </Select>
         </Field>
-        <Field label="Model" hint="Suggested: claude-sonnet-4-5 for engineering tasks.">
+        <Field label="Model" hint="Only enabled catalog models can be used.">
           <Select value={form.model} onChange={(v) => set("model", v)} mono>
             {(providerInfo?.models ?? [form.model]).map((m) => (
               <option key={m} value={m}>{m}</option>
@@ -140,14 +179,30 @@ export function AgentForm({ initial, hideActions }: Props) {
         />
       </Field>
 
-      <Field label="System prompt" hint="What this agent does and the policies it must follow.">
+      <div style={{ marginBottom: 16 }}>
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 12 }}>
+          <span style={{ fontSize: 12.5, fontWeight: 500, color: "var(--fg)" }}>System prompt</span>
+          <button
+            type="button"
+            onClick={generate}
+            disabled={generating || !form.description.trim() || providers.length === 0}
+            title="Draft the description and system prompt from your description using the default model"
+            style={{ ...ghostBtnStyle, fontSize: 12, padding: "5px 10px", opacity: generating || !form.description.trim() ? 0.6 : 1 }}
+          >
+            <Icons.Sparkle size={13} />
+            {generating ? "Generating…" : "Generate from description"}
+          </button>
+        </div>
         <textarea
-          style={{ ...inputStyle, fontFamily: "var(--font-mono)", lineHeight: 1.6, resize: "vertical" }}
+          style={{ ...inputStyle, marginTop: 6, fontFamily: "var(--font-mono)", lineHeight: 1.6, resize: "vertical" }}
           rows={10}
           value={form.system_prompt}
           onChange={(e) => set("system_prompt", e.target.value)}
         />
-      </Field>
+        <span style={{ display: "block", marginTop: 5, fontSize: 11.5, color: "var(--fg-subtle)" }}>
+          What this agent does and the policies it must follow. Generate rewrites both this and the description.
+        </span>
+      </div>
 
       <div style={{ display: "grid", gridTemplateColumns: "repeat(2, 1fr)", gap: "0 20px" }}>
         <Switch
@@ -170,9 +225,15 @@ export function AgentForm({ initial, hideActions }: Props) {
         />
       </div>
 
+      {providers.length === 0 ? (
+        <div style={{ marginTop: 12, fontSize: 12.5, color: "var(--fg-subtle)" }}>
+          No enabled models yet — add one in <strong>Settings → Models &amp; keys</strong>, then pick it here.
+        </div>
+      ) : null}
+
       {!hideActions ? (
         <div style={{ display: "flex", gap: 8, paddingTop: 8 }}>
-          <button onClick={save} disabled={saving || !form.name} style={primaryBtnStyle}>
+          <button onClick={save} disabled={saving || !form.name || providers.length === 0} style={primaryBtnStyle}>
             {saving ? "Saving…" : initial ? "Save changes" : "Create"}
           </button>
           <button onClick={() => router.back()} style={ghostBtnStyle}>Cancel</button>

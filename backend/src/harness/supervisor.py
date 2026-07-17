@@ -42,7 +42,6 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Annotated, Any, TypedDict
 
-from langchain.chat_models import init_chat_model
 from langchain_core.messages import AIMessage, BaseMessage, BaseMessageChunk, SystemMessage
 from langchain_core.runnables import RunnableConfig
 from langgraph.graph import END, START, StateGraph
@@ -50,11 +49,13 @@ from langgraph.graph.message import add_messages
 from langgraph.types import Send
 from sqlalchemy import text
 
+from harness import model_registry
+from harness.app_config import current_app_config
 from harness.checkpoint import get_checkpointer
-from harness.config import get_settings
 from harness.db import connection
 from harness.logging_setup import get_logger
 from harness.memory_client import get_user_profile_block, trigger_extract
+from harness.model_registry import UnknownModelError
 from harness.router_prompt import (
     CHITCHAT_SYSTEM_PROMPT,
     PlanLLM,
@@ -281,7 +282,7 @@ def _schedule_post_turn_extract(
 
 async def build_supervisor(user_id: str | None = None) -> Any:
     """Return a compiled supervisor graph for ``user_id`` (default: solo owner)."""
-    user_id = user_id or get_settings().owner_id
+    user_id = user_id or current_app_config().owner_id
 
     settings = await _load_supervisor_settings(user_id)
     stamp = settings["updated_at"].isoformat()
@@ -304,12 +305,28 @@ async def build_supervisor(user_id: str | None = None) -> Any:
         subagents=[b.name for b in builds],
     )
 
-    model = init_chat_model(
-        model=settings["supervisor_model"],
-        model_provider=_provider_for(settings["supervisor_model"]),
-    )
-    router_model = model.with_structured_output(PlanLLM)
     checkpointer = await get_checkpointer()
+
+    # Provider + decrypted key come from the models catalog (ADR-0009); ollama
+    # base_url is injected by build_chat_model. If the supervisor model isn't in
+    # the enabled catalog the app isn't configured yet (empty-catalog first boot
+    # is the default now). Return a terminal stub graph that tells the user to
+    # add a model — this keeps the server BOOTING HEALTHY (the runtime may build
+    # graphs eagerly at startup) so they can actually reach Settings. Adding a
+    # model calls invalidate_supervisor, so the next request builds for real.
+    try:
+        model = await model_registry.build_model_for(user_id, settings["supervisor_model"])
+    except UnknownModelError:
+        log.warning(
+            "supervisor.unconfigured",
+            user_id=user_id,
+            model=settings["supervisor_model"],
+            hint="add a model in Settings → Models & keys",
+        )
+        graph = _build_unconfigured_graph(checkpointer)
+        _cache[user_id] = _CacheEntry(graph=graph, settings_stamp=stamp, expires_at=now + _TTL_SECONDS)
+        return graph
+    router_model = model.with_structured_output(PlanLLM)
 
     router_system = build_router_system_prompt(
         routing_prompt_extra=settings["routing_prompt"] or "",
@@ -848,6 +865,35 @@ def invalidate_supervisor(user_id: str | None = None) -> None:
 
 
 # ---------------------------------------------------------------------------
+# Unconfigured fallback (empty model catalog → first-run before Settings)
+# ---------------------------------------------------------------------------
+
+_UNCONFIGURED_MESSAGE = (
+    "No usable model is configured yet. Open **Settings → Models & keys**, add a "
+    "provider + model (paste the API key, click **Test**, then **Save**), set one "
+    "as the default, and pick it as the supervisor model. Then start a new chat."
+)
+
+
+def _build_unconfigured_graph(checkpointer: Any) -> Any:
+    """A terminal graph that only tells the user to configure a model.
+
+    Used when the supervisor model isn't in the enabled catalog so the server
+    still boots healthy (see build_supervisor). Compiled with the shared
+    checkpointer so it behaves like any other thread.
+    """
+
+    async def _needs_config(_state: _SupervisorState) -> dict[str, Any]:
+        return {"messages": [AIMessage(content=_UNCONFIGURED_MESSAGE)]}
+
+    g: StateGraph = StateGraph(_SupervisorState)
+    g.add_node("needs_config", _needs_config)
+    g.add_edge(START, "needs_config")
+    g.add_edge("needs_config", END)
+    return g.compile(checkpointer=checkpointer)
+
+
+# ---------------------------------------------------------------------------
 # LangGraph Server entry point — registered in langgraph.json
 # ---------------------------------------------------------------------------
 
@@ -902,25 +948,6 @@ async def _list_visible_agents(user_id: str) -> list[str]:
     async with connection() as conn:
         rows = (await conn.execute(sql, {"u": user_id})).all()
     return [r[0] for r in rows]
-
-
-def _provider_for(model_name: str) -> str:
-    """Heuristic provider inference for the supervisor's model id.
-
-    The default is Anthropic's claude-haiku — but we keep this open so the
-    user's ``user_supervisor_settings.supervisor_model`` can point anywhere
-    ``init_chat_model`` understands.
-    """
-    name = model_name.lower()
-    if name.startswith("claude"):
-        return "anthropic"
-    if name.startswith(("gpt-", "o1", "o3", "o4")):
-        return "openai"
-    if name.startswith(("gemini", "google")):
-        return "google_genai"
-    if name.startswith(("ollama", "llama", "qwen", "mistral")):
-        return "ollama"
-    return "anthropic"
 
 
 # Re-export legacy name so external callers (if any) keep importing.

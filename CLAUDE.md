@@ -52,8 +52,7 @@ A self-hosted multi-agent platform built on LangGraph + deepagents. Single user 
 - Supervisor and all subagents share the same `PostgresSaver` so HITL interrupts unwind cleanly across the boundary
 
 ### Supervisor
-- **Default model:** `claude-haiku-4-5-20251001` (mini-class — handles dependency reasoning for parallel/sequential delegation reliably)
-- Configurable per-user via `user_supervisor_settings.supervisor_model`
+- **Model resolution (2026-07-16, DB-first — ADR-0009):** the supervisor model is `user_supervisor_settings.supervisor_model`, chosen in **Settings → Models & keys** from the enabled `models` catalog. Its provider + API key are resolved from the `models` table via `harness.model_registry` — a DB lookup, never a name-prefix heuristic. There is no `HARNESS_SUPERVISOR_MODEL` env var. **The catalog is hard-enforced** (`model_registry.is_enabled`): creating/editing an agent, the test panel, and the supervisor model all reject any model not present + enabled in `models`. `setup.sh` no longer configures models — the catalog is managed entirely in the frontend (add model id + key → Test live-ping → Save). First boot has an empty catalog; add a model before agents/supervisor work. Ollama models carry a `deployment` (`local`|`cloud`) + optional `base_url` (migration 006).
 - Routing prompt includes explicit examples of parallel-vs-sequential delegation
 
 ### Subagents
@@ -67,7 +66,7 @@ A self-hosted multi-agent platform built on LangGraph + deepagents. Single user 
 
 ### Skills
 - **Anthropic-style markdown packs:** a folder containing `SKILL.md` (YAML frontmatter with `name` + `description` + `version`, then markdown body) plus optional asset files (`references/`, `scripts/`, etc.)
-- **Storage:** filesystem under `backend/data/skills/<owner_id>/<skill_id>/`. Indexed by the `skills` table for metadata + lookup. Body is loaded from disk at runtime — never stored in DB.
+- **Storage (DB-only — ADR-0011):** the `SKILL.md` body lives in `skills.body` and asset files in the `skill_assets` table (text-only). No filesystem, no `folder_path`, no volume mount. `harness.skill_loader` reads them; `build_skill_bundle` is a pure function over loaded skills.
 - **Two load modes per agent assignment** (column on `agent_skills`):
   - `always` — body appended to deepagent instructions; assets preloaded into virtual filesystem
   - `discoverable` — registered as a `load_skill_<name>` tool; body + assets fetched into context only on tool invocation
@@ -75,7 +74,7 @@ A self-hosted multi-agent platform built on LangGraph + deepagents. Single user 
 ### MCP integration
 - Per agent: a list of MCP server URLs + auth secret refs (`agent_mcp_servers` table)
 - At subagent build time, `MultiServerMCPClient` is constructed from the agent's MCP list, tools are loaded
-- **Secrets are env-var refs only for v1** (e.g. `auth_secret_ref = 'OPENAI_API_KEY'`). Raw secrets in DB is forbidden.
+- **Secrets are encrypted in the DB (ADR-0009).** MCP auth tokens live in `agent_mcp_servers.auth_token_encrypted`, encrypted with Fernet (`harness.crypto`) keyed by `HARNESS_ENCRYPTION_KEY`. Never returned by the API (write-only; responses carry `has_auth_token`). Provider API keys are the same story in the `models` table.
 
 ### Auth & multi-tenancy
 - **v1 = solo mode.** No login UI. `user_id = 'me'` baked in. Add NextAuth in the future.
@@ -204,7 +203,9 @@ docker compose down -v           # nuke volumes (resets DB)
 - **Do not** implement anything in `DEFERRED.md` without explicit user request. The deferral is intentional, the rationale is documented, do not "be helpful" by sneaking it in.
 - **Do not** swap `uv` for `pip`, or `pnpm` for `npm`/`yarn`, for convenience.
 - **Do not** bypass the lock-config-per-thread rule. Threads snapshot agent config at first message, period.
-- **Do not** put raw secrets in the database. Env-var refs only for v1.
+- **Do not** store secrets in the DB in plaintext. Always encrypt via `harness.crypto` (Fernet, `HARNESS_ENCRYPTION_KEY`) — see ADR-0009. Never return a key/token in an API response.
+- **Do not** reintroduce a `.env` file or `load_dotenv()`. Application config comes from the DB (`app_settings`, `models`); only boot-only values (`DATABASE_*`, `LANGSMITH_*`, `HARNESS_ENCRYPTION_KEY`, memory boot vars) come from the compose override — ADR-0010.
+- **Do not** infer a model's provider from its name prefix. Resolve it through `harness.model_registry` (the `models` table) — ADR-0009.
 - **Do not** skip LangSmith tracing — it's wired from day one, not bolted on.
 - **Do not** use `MemorySaver` anywhere, even in dev. Always `PostgresSaver` against a Postgres container.
 - **Do not** add a separate FastAPI service for the control plane. It's mounted as custom HTTP routes inside LangGraph Server.

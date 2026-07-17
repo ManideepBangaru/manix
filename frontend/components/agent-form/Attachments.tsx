@@ -129,7 +129,7 @@ function McpsSection({ agentId }: { agentId: string }) {
   const [list, setList] = useState<AgentMcp[]>([]);
   const [name, setName] = useState("");
   const [url, setUrl] = useState("");
-  const [secretRef, setSecretRef] = useState("");
+  const [authToken, setAuthToken] = useState("");
 
   async function refresh() { setList(await listAgentMcps(agentId)); }
   useEffect(() => { refresh().catch((e) => toast(String(e), "err")); }, [agentId]);
@@ -137,9 +137,9 @@ function McpsSection({ agentId }: { agentId: string }) {
   async function add() {
     if (!name || !url) return;
     try {
-      await addAgentMcp(agentId, { name, url, auth_secret_ref: secretRef || null, enabled: true });
+      await addAgentMcp(agentId, { name, url, auth_token: authToken || null, enabled: true });
       toast("MCP server added");
-      setName(""); setUrl(""); setSecretRef("");
+      setName(""); setUrl(""); setAuthToken("");
       await refresh();
     } catch (e) { toast(String(e), "err"); }
   }
@@ -150,7 +150,7 @@ function McpsSection({ agentId }: { agentId: string }) {
 
   return (
     <section>
-      <SectionHead title="MCP servers" sub="Per-agent MCP servers loaded as tools at run time. Secrets are env-var references, not raw values." />
+      <SectionHead title="MCP servers" sub="Per-agent MCP servers loaded as tools at run time. Auth tokens are encrypted at rest — you enter the value once and it's never shown again." />
       {list.length === 0 ? (
         <div style={{ fontSize: 12, color: "var(--fg-subtle)", marginBottom: 10 }}>None attached.</div>
       ) : (
@@ -161,7 +161,7 @@ function McpsSection({ agentId }: { agentId: string }) {
                 <span className="mono" style={{ fontSize: 13 }}>{m.name}</span>
                 <span style={{ fontSize: 11.5, color: "var(--fg-subtle)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
                   {m.url}
-                  {m.auth_secret_ref ? <> · <span className="mono">${m.auth_secret_ref}</span></> : null}
+                  {m.has_auth_token ? <> · <span className="mono">token set</span></> : null}
                 </span>
               </div>
               <button onClick={() => remove(m.id)} style={ghostBtnStyle}>Remove</button>
@@ -176,8 +176,8 @@ function McpsSection({ agentId }: { agentId: string }) {
         <Field label="URL">
           <input style={inputStyle} value={url} onChange={(e) => setUrl(e.target.value)} placeholder="https://…/sse" />
         </Field>
-        <Field label="Auth env-var" hint="Name of env var; never the secret itself.">
-          <input style={inputStyle} value={secretRef} onChange={(e) => setSecretRef(e.target.value)} placeholder="EXAMPLE_MCP_TOKEN" />
+        <Field label="Auth token" hint="Bearer token; encrypted at rest, write-only.">
+          <input type="password" style={inputStyle} value={authToken} onChange={(e) => setAuthToken(e.target.value)} placeholder="secret token (optional)" />
         </Field>
       </div>
       <div>

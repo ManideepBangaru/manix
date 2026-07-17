@@ -10,8 +10,8 @@ Both share one process and one Postgres pool.
 from __future__ import annotations
 
 import logging
+from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
-from typing import AsyncIterator
 
 
 # ---------------------------------------------------------------------------
@@ -42,11 +42,14 @@ from starlette.requests import Request
 from starlette.responses import Response
 from starlette.routing import Route
 
+from harness.app_config import load_app_config
 from harness.checkpoint import get_checkpointer
-from harness.control_plane import agents, settings, skills, threads
+from harness.control_plane import agents, generate, models, settings, skills, threads
 from harness.control_plane._helpers import ok
 from harness.logging_setup import configure_logging, get_logger
 from harness.migrate import run as run_migrations
+from harness.seed import seed_default_agent, seed_example_skill
+from harness.skill_import import import_legacy_skill_folders
 
 log = get_logger(__name__)
 
@@ -56,6 +59,10 @@ async def lifespan(_app: Starlette) -> AsyncIterator[None]:
     configure_logging()
     log.info("harness.boot")
     await run_migrations()  # bootstraps the DB if missing, then applies migrations
+    await load_app_config()  # prime the app-config cache (owner id, urls, flags)
+    await import_legacy_skill_folders()  # one-time: pre-005 skill folders → DB
+    await seed_default_agent()  # first boot: one agent on the chosen provider
+    await seed_example_skill()  # first boot: an example skill so /skills isn't empty
     await get_checkpointer()  # eager setup so the first request doesn't pay for it
     log.info("harness.ready")
     yield
@@ -72,6 +79,8 @@ _routes: list[Route] = [
     *skills.routes,
     *threads.routes,
     *settings.routes,
+    *models.routes,
+    *generate.routes,
 ]
 
 app = Starlette(routes=_routes, lifespan=lifespan)

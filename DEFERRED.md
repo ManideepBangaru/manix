@@ -20,6 +20,7 @@ We are past v1.0. Treat the items below as deferred *from this baseline*, not fr
 - **v1.5 (shipped)** — Sharper Orchestration: (a) `POST /agents/test` + inline Test panel, (b) user-configurable sub-sub-agents (`agent_sub_subagents` table + per-agent UI tab), (c) typed inter-stage data channel (`stage_outputs` reducer + `depends_on_stages` on `TaskSpecLLM` + server-side splicing in `fan_out`).
 - **v1.6 (shipped)** — Ask-User HITL: builtin `ask_user(question, options[], allow_other, multi_select, rationale)` tool injected into every subagent (`agent_configs.ask_user_enabled DEFAULT TRUE`), `interrupt(...)`-based chip-card UI in chat (`AskUserCard.tsx`), Skip + Other support, hard cap of 3 distinct asks per dispatch, Test-panel preview via `GraphInterrupt` capture. See [ADR-0007](docs/adr/0007-ask-user-hitl-via-builtin-tool.md).
 - **v1.7 (shipped)** — Batched Ask-User: `ask_user(questions[1-3], rationale)` replaces the single-question schema; one `interrupt(...)` renders one card with stacked question groups, one Submit, position-matched `{answers: [...]}` resume. `ASK_USER_BATCH_CAP = 1` distinct batch per dispatch (total question budget ≤3 unchanged). Movie-recommender cold-start migrated to prose-titles-ask + one 3-question batch. See [ADR-0008](docs/adr/0008-ask-user-batched-asks.md).
+- **v1.8 (shipped)** — DB-first configuration: the `models` table + encrypted API keys are the source of truth (Fernet, `HARNESS_ENCRYPTION_KEY`); `app_settings` holds general app config; `.env` is gone (boot-only secrets live in a setup.sh-generated `docker-compose.override.yml`); skills move DB-only (`skills.body` + `skill_assets`); `setup.sh` provisions the DB first then writes config via `python -m harness.setup_cli apply`. See [ADR-0009](docs/adr/0009-models-and-secrets-in-postgres.md), [ADR-0010](docs/adr/0010-zero-dotenv-db-first-setup.md), [ADR-0011](docs/adr/0011-skills-storage-db-only.md).
 - **Lock-config-per-thread (partially shipped)** — version snapshot + drift warning is live; full historical replay is still in this file (see v1.5 section below).
 
 Anything below that does *not* contradict the above is still deferred.
@@ -241,13 +242,23 @@ lands.
 
 ### Pluggable secret backend
 
-**Why deferred.** Env-var refs are sufficient for solo mode. Adding Vault / Doppler / SOPS in v1 would slow the initial build with no current threat.
+**Why deferred.** As of v1.8 ([ADR-0009](docs/adr/0009-models-and-secrets-in-postgres.md)) secrets are Fernet-encrypted in Postgres (`models.api_key_encrypted`, `agent_mcp_servers.auth_token_encrypted`), keyed by `HARNESS_ENCRYPTION_KEY`. That's sufficient for solo mode. A managed backend (Vault / Doppler / SOPS) would slow the build with no current threat.
 
-**Trigger.** MCP server count grows past ~5 per agent (env-var sprawl); shared agents introduce auth-secret leakage risk; first non-owner subscriber.
+**Trigger.** Shared agents introduce auth-secret leakage risk; first non-owner subscriber; compliance requires a managed KMS.
 
-**Plan.** Replace `auth_secret_ref` resolution from `os.environ[ref]` to a pluggable `SecretBackend.resolve(ref)` interface. Default impl reads env. Alt impls: Doppler SDK, SOPS-decrypted file, Vault transit. Configured via env var `SECRET_BACKEND={env|doppler|vault|sops}`.
+**Plan.** Introduce a `SecretBackend.resolve(ref)` seam in `harness.crypto` / `harness.model_registry`. Default impl decrypts the DB column with the local Fernet key. Alt impls: AWS KMS / Vault transit (the DB stores a ciphertext blob the backend decrypts) or a manager ref (Doppler/SOPS) the DB stores instead of a token.
 
-**Schema hooks.** `auth_secret_ref` column already abstract enough — the format becomes backend-specific (e.g., `vault:secret/data/openai#api_key` instead of `OPENAI_API_KEY`).
+**Schema hooks.** `api_key_encrypted` / `auth_token_encrypted` are opaque strings — a backend can reinterpret them (e.g. `vault:transit/keys/openai#<ciphertext>`) with no migration.
+
+### Encryption-key rotation & envelope encryption
+
+**Why deferred.** v1.8 uses a single symmetric Fernet key (`HARNESS_ENCRYPTION_KEY`) for all secrets, generated once by `setup.sh`. Rotating it means re-encrypting every `models.api_key_encrypted` / `agent_mcp_servers.auth_token_encrypted` / encrypted `app_settings` row under the new key — there is no rotation path today. Fine for solo local use.
+
+**Trigger.** The key is suspected leaked; a shared/hosted deployment needs periodic rotation; compliance mandates envelope encryption (per-secret data keys wrapped by a KMS master key).
+
+**Plan.** Add `python -m harness.setup_cli rotate-key` that takes old+new keys, decrypts-then-re-encrypts every secret column in one transaction, then swaps `HARNESS_ENCRYPTION_KEY` in the override. For envelope encryption, store a wrapped data key per row and unwrap via KMS — pairs with the pluggable-secret-backend entry above.
+
+**Schema hooks.** None — the encrypted columns already hold opaque tokens.
 
 ### Cross-tenant secret isolation
 
@@ -255,7 +266,41 @@ lands.
 
 **Trigger.** First subscriber pays for access to an owner's agent that uses MCP servers with private auth.
 
-**Plan.** Two paths: (a) shared agents are forbidden from using non-public MCP servers (simplest); (b) per-subscriber MCP credential overrides where the subscriber supplies their own auth at subscription time. (a) for the initial sharing rollout; (b) when needed.
+**Plan.** Two paths: (a) shared agents are forbidden from using non-public MCP servers (simplest); (b) per-subscriber MCP credential overrides where the subscriber supplies their own auth at subscription time. (a) for the initial sharing rollout; (b) when needed. Note: MCP tokens are now encrypted per-agent (`agent_mcp_servers.auth_token_encrypted`, ADR-0009), so a shared agent would expose the owner's token to subscribers at runtime — (a) or (b) is required before any sharing.
+
+---
+
+## v1.8 — DB-first configuration follow-ups
+
+### Binary skill assets
+
+**Why deferred.** `skill_assets.content` is `TEXT` (ADR-0011), matching the deepagent virtual filesystem, which is text-only. Binary assets (images, PDFs, zipped scaffolds) would need `BYTEA` + base64 in the API and a VFS that can carry bytes — scope creep with no current consumer.
+
+**Trigger.** A skill needs to ship a real binary asset, or deepagents gains binary VFS support.
+
+**Plan.** Add a `skill_assets.content_bytes BYTEA` column (or a `is_binary` flag + base64 in `content`), teach `build_skill_bundle` / the Monaco editor to round-trip base64, and gate on VFS binary support.
+
+**Schema hooks.** `skill_assets` is additive — a `BYTEA` column drops in cleanly.
+
+### Remove the transitional legacy-skills mount
+
+**Why deferred.** Migration 005 keeps a **read-only** `./backend/data/skills` volume mount (+ `HARNESS_SKILLS_ROOT` env) on the backend service for exactly one boot, so the in-container backfill (`harness.skill_import`) can see pre-005 folders. `backend/.dockerignore` keeps those folders out of the image, so the mount is the only in-container access. Leaving it one release is the safe path.
+
+**Trigger.** The first successful boot on migration 005 has run everywhere (all installs backfilled).
+
+**Plan.** Delete the `volumes:` block and `HARNESS_SKILLS_ROOT` from the backend service in `docker-compose.yml`, delete `harness.skill_import` + its lifespan call, and remove `backend/data/` from the repo. One small PR.
+
+**Schema hooks.** None.
+
+### Randomized Postgres credentials
+
+**Why deferred.** The base `docker-compose.yml` uses static `harness/harness` Postgres creds (local-only v1). Fine behind localhost; a hosted deploy should not ship default creds.
+
+**Trigger.** Any non-localhost Postgres exposure.
+
+**Plan.** Have `setup.sh` generate a random `POSTGRES_PASSWORD` into the override and thread it through `DATABASE_URI` / `DATABASE_URL` / `MEMORY_DATABASE_URL`. One-line-per-service override change.
+
+**Schema hooks.** None — all connection strings are already env-driven.
 
 ---
 
@@ -265,29 +310,15 @@ Two entries surfaced by the 2026-07-02 architecture scalability review. Both
 are invisible in solo single-container mode and become real the moment a
 second backend replica (or an ephemeral cloud filesystem) exists.
 
-### Skills storage → object storage / shared volume
+### ~~Skills storage → object storage / shared volume~~ — superseded 2026-07-16
 
-**Why deferred.** Skills live on the container's local filesystem
-(`backend/data/skills/<owner_id>/<skill_id>/`) and ARCHITECTURE.md declares
-the filesystem the source of truth (version-controllable, IDE-editable,
-survives DB resets). With one backend container this is strictly better than
-DB blobs. With two replicas, a skill created via replica A doesn't exist on
-replica B; on an ephemeral cloud filesystem, skills vanish on redeploy.
-
-**Trigger.** Any of: a second backend replica; deploying to a platform with
-an ephemeral filesystem (Fly.io machines, Cloud Run, App Platform without a
-volume); skills authored anywhere other than the single dev box.
-
-**Plan.** Introduce a `SkillStore` interface with the current filesystem impl
-as default. Add an object-storage impl (S3/R2/GCS — folder = key prefix,
-`SKILL.md` + assets as objects) or, for the smallest step, a shared volume
-mount. `skill_loader.build_skill_bundle` and the `/skills` control-plane
-routes go through the interface; the `skills.folder_path` column becomes a
-backend-specific ref (e.g. `s3://bucket/me/<skill_id>/`). Cache bundle reads
-per `(skill_id, version)` to keep the hot path off the network.
-
-**Schema hooks.** `skills.folder_path` is already an opaque string; no
-migration needed to reinterpret it.
+**Status.** Superseded by [ADR-0011](docs/adr/0011-skills-storage-db-only.md).
+Skills now live in Postgres (`skills.body` + `skill_assets`), not the local
+filesystem — so the multi-replica / ephemeral-filesystem problem this entry
+described is solved by the DB (shared, transactional, backed up). The
+`folder_path` column and the volume mount are gone. Object storage is no
+longer needed; if skills ever grow large binary assets, see "Binary skill
+assets" below.
 
 ### Cross-replica cache invalidation (supervisor + subagent memoization)
 

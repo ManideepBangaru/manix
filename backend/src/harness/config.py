@@ -1,31 +1,40 @@
-"""Runtime configuration loaded from environment."""
+"""Boot-only runtime configuration.
+
+Everything that *can* live in Postgres now does (see ``harness.app_config`` and
+``harness.model_registry``). This module holds only the handful of values that
+physically cannot come from the DB because they are needed to reach the DB or
+are consumed by the LangGraph runtime at boot (ADR-0010):
+
+  - ``database_url``     — how to reach Postgres in the first place
+  - ``langsmith_*``      — the LangGraph runtime reads these at boot
+
+There is no ``.env`` file anymore. In docker these are set by the setup.sh-
+generated ``docker-compose.override.yml`` + base compose; for native
+``langgraph dev`` export them in your shell.
+"""
 
 from __future__ import annotations
 
 import os
 from functools import lru_cache
-from pathlib import Path
 
-from dotenv import load_dotenv
 from pydantic import BaseModel
 
-load_dotenv()
+# Solo-mode owner. Kept here (not in the DB) because the very first DB reads
+# need an owner id before app_config has loaded. Overridable via env for the
+# rare non-default install; app_config.owner_id is authoritative at runtime.
+DEFAULT_OWNER_ID = "me"
 
 
 class Settings(BaseModel):
     database_url: str
-    owner_id: str
-    skills_root: Path
-    ollama_base_url: str
     langsmith_tracing: bool
     langsmith_project: str
-    memory_server_url: str
-    memory_server_bearer_token: str
 
 
 @lru_cache(maxsize=1)
 def get_settings() -> Settings:
-    owner = os.environ.get("HARNESS_OWNER_ID", "me")
+    owner = os.environ.get("HARNESS_OWNER_ID", DEFAULT_OWNER_ID)
     # Default supervisor LangSmith project is ``harness-{owner}-supervisor``;
     # subagent invocations override per-call to ``harness-{owner}-{agent}``.
     # An explicit ``LANGSMITH_PROJECT`` env var takes precedence.
@@ -56,26 +65,6 @@ def get_settings() -> Settings:
 
     return Settings(
         database_url=db,
-        owner_id=owner,
-        skills_root=Path(
-            os.environ.get(
-                "HARNESS_SKILLS_ROOT",
-                str(Path(__file__).resolve().parents[2] / "data" / "skills"),
-            )
-        ),
-        ollama_base_url=os.environ.get("OLLAMA_BASE_URL", "http://host.docker.internal:11434"),
         langsmith_tracing=os.environ.get("LANGSMITH_TRACING", "true").lower() == "true",
         langsmith_project=project,
-        # Memory server (ADR-0001). Default URL targets the docker-compose
-        # service name; native dev outside compose should override to
-        # ``http://localhost:8765/mcp``. Bearer token MUST match the
-        # memory-server container's ``MEMORY_SERVER_BEARER_TOKEN`` — the
-        # two apps share the env var name so a single ``.env`` value
-        # configures both.
-        memory_server_url=os.environ.get(
-            "MEMORY_SERVER_URL", "http://memory-server:8765/mcp"
-        ),
-        memory_server_bearer_token=os.environ.get(
-            "MEMORY_SERVER_BEARER_TOKEN", ""
-        ),
     )

@@ -62,12 +62,30 @@ def test_health(client: TestClient) -> None:
 # ---------------------------------------------------------------------------
 
 
+_CATALOG_PROVIDER = "anthropic"
+_CATALOG_MODEL = "claude-haiku-4-5-20251001"
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _seed_catalog(client: TestClient) -> Iterator[None]:
+    """Agent creation is hard-enforced against the models catalog (ADR-0009),
+    so the model used by _agent_payload must exist + be enabled first."""
+    r = client.post(
+        "/models",
+        json={"provider": _CATALOG_PROVIDER, "model": _CATALOG_MODEL, "api_key": "sk-test"},
+    )
+    mid = r.json().get("id") if r.status_code in (200, 201) else None
+    yield
+    if mid:
+        client.delete(f"/models/{mid}")
+
+
 def _agent_payload(**overrides: Any) -> dict[str, Any]:
     base: dict[str, Any] = {
         "name": "test-agent",
         "description": "smoke",
-        "provider": "anthropic",
-        "model": "claude-haiku-4-5-20251001",
+        "provider": _CATALOG_PROVIDER,
+        "model": _CATALOG_MODEL,
         "system_prompt": "You are a smoke test.",
         "visibility": "private",
         "require_tool_approval": False,
@@ -75,6 +93,15 @@ def _agent_payload(**overrides: Any) -> dict[str, Any]:
     }
     base.update(overrides)
     return base
+
+
+def test_agent_create_rejects_offcatalog_model(client: TestClient) -> None:
+    r = client.post(
+        "/agents",
+        json=_agent_payload(name="offcatalog", model="totally-not-in-catalog"),
+    )
+    assert r.status_code == 400
+    assert "catalog" in r.json().get("error", "").lower()
 
 
 def test_list_agents(client: TestClient) -> None:
@@ -314,12 +341,19 @@ def test_list_skills(client: TestClient) -> None:
 
 
 def test_skill_crud_roundtrip(client: TestClient) -> None:
-    r = client.post("/skills", json=_skill_payload(name="route-test-skill-crud"))
+    r = client.post(
+        "/skills",
+        json=_skill_payload(
+            name="route-test-skill-crud",
+            assets={"references/a.md": "alpha"},
+        ),
+    )
     assert r.status_code == 201, r.text
     created = r.json()
     sid = created["id"]
     assert created["name"] == "route-test-skill-crud"
-    assert created["folder_path"]  # populated after second UPDATE inside create_skill
+    assert "folder_path" not in created  # storage is DB-only now (ADR-0011)
+    assert created["assets"] == {"references/a.md": "alpha"}
 
     try:
         r = client.get(f"/skills/{sid}")
@@ -327,13 +361,37 @@ def test_skill_crud_roundtrip(client: TestClient) -> None:
         body = r.json()
         assert body["id"] == sid
         assert "Test skill" in body["body"]
+        assert body["assets"] == {"references/a.md": "alpha"}
 
+        # PATCH without `assets` leaves existing assets untouched (wipe-guard).
         r = client.patch(
             f"/skills/{sid}",
-            json=_skill_payload(name="route-test-skill-crud", description="edited"),
+            json={
+                "name": "route-test-skill-crud",
+                "description": "edited",
+                "version": "1.0.0",
+                "body": "# Test skill\n\nedited body",
+            },
         )
         assert r.status_code == 200
         assert r.json()["description"] == "edited"
+        after = client.get(f"/skills/{sid}").json()
+        assert after["assets"] == {"references/a.md": "alpha"}, "body-only PATCH must keep assets"
+
+        # PATCH with assets replaces them wholesale.
+        r = client.patch(
+            f"/skills/{sid}",
+            json={
+                "name": "route-test-skill-crud",
+                "description": "edited",
+                "version": "1.0.0",
+                "body": "# Test skill\n\nedited body",
+                "assets": {"references/b.md": "beta"},
+            },
+        )
+        assert r.status_code == 200
+        after = client.get(f"/skills/{sid}").json()
+        assert after["assets"] == {"references/b.md": "beta"}
     finally:
         r = client.delete(f"/skills/{sid}")
         assert r.status_code == 200
@@ -386,6 +444,98 @@ def test_skill_update_bumps_attached_agent_version(client: TestClient) -> None:
 
 
 # ---------------------------------------------------------------------------
+# /generate — AI-assisted authoring (default model patched; no LLM key needed)
+# ---------------------------------------------------------------------------
+
+
+def _patch_generate_model(
+    monkeypatch: pytest.MonkeyPatch, result: Any
+) -> None:
+    """Point the default-model resolution at a fake chat that returns `result`."""
+
+    class _Structured:
+        async def ainvoke(self, _messages: Any) -> Any:
+            return result
+
+    class _Chat:
+        def with_structured_output(self, _schema: Any) -> Any:
+            return _Structured()
+
+    async def _fake_default(_uid: str) -> tuple[str, str]:
+        return ("anthropic", "claude-x")
+
+    async def _fake_build(*_a: Any, **_k: Any) -> Any:
+        return _Chat()
+
+    monkeypatch.setattr("harness.model_registry.default_provider_and_model", _fake_default)
+    monkeypatch.setattr("harness.model_registry.build_chat_model", _fake_build)
+
+
+def test_generate_agent_prompt_happy(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from harness.control_plane.generate import _AgentPromptDraft
+
+    _patch_generate_model(
+        monkeypatch,
+        _AgentPromptDraft(
+            description="Handles movie recommendations.",
+            system_prompt="You are a movie expert.",
+        ),
+    )
+    r = client.post(
+        "/generate/agent-prompt",
+        json={"name": "movie", "description": "recommends films based on taste"},
+    )
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["description"] == "Handles movie recommendations."
+    assert body["system_prompt"] == "You are a movie expert."
+
+
+def test_generate_skill_happy(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from harness.control_plane.generate import _SkillDraft
+
+    _patch_generate_model(
+        monkeypatch,
+        _SkillDraft(
+            name="movie-recommender",
+            description="Use when the user wants film suggestions.",
+            body="# Movie recommender\n\nSteps...",
+        ),
+    )
+    r = client.post("/generate/skill", json={"description": "recommend movies"})
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["name"] == "movie-recommender"
+    assert "Movie recommender" in body["body"]
+
+
+def test_generate_validates_empty_description(client: TestClient) -> None:
+    # Missing field -> 422 from parse_body; blank string -> 422 from the guard.
+    assert client.post("/generate/agent-prompt", json={}).status_code == 422
+    r = client.post("/generate/skill", json={"description": "   "})
+    assert r.status_code == 422
+
+
+def test_generate_no_default_model_is_clear_error(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Empty catalog -> UnknownModelError -> a 400 the frontend can show."""
+    from harness.model_registry import UnknownModelError
+
+    async def _no_default(_uid: str) -> tuple[str, str]:
+        raise UnknownModelError("no models configured")
+
+    monkeypatch.setattr("harness.model_registry.default_provider_and_model", _no_default)
+    r = client.post("/generate/agent-prompt", json={"description": "do a thing"})
+    assert r.status_code == 400
+    assert "default model" in r.json().get("error", "").lower()
+
+
+# ---------------------------------------------------------------------------
 # /threads — list (forks/history/title need an actual graph run; out of scope
 # for a route-shape smoke test).
 # ---------------------------------------------------------------------------
@@ -433,16 +583,133 @@ def test_get_supervisor_settings(client: TestClient) -> None:
     assert body["routing_prompt"]
 
 
-def test_list_providers(client: TestClient) -> None:
-    r = client.get("/providers")
-    assert r.status_code == 200
-    body = r.json()
-    assert isinstance(body, list)
-    ids = {p["id"] for p in body}
-    assert {"anthropic", "openai", "google", "ollama"}.issubset(ids)
+def test_list_providers_derived_from_models(client: TestClient) -> None:
+    """The provider catalog is built from the models table (ADR-0009)."""
+    r = client.post(
+        "/models",
+        json={"provider": "anthropic", "model": "claude-test-x", "api_key": "sk-x"},
+    )
+    assert r.status_code == 201, r.text
+    mid = r.json()["id"]
+    try:
+        r = client.get("/providers")
+        assert r.status_code == 200
+        catalog = r.json()
+        anthropic = next((p for p in catalog if p["id"] == "anthropic"), None)
+        assert anthropic is not None
+        assert anthropic["configured"] is True  # has a key row
+        assert "claude-test-x" in anthropic["models"]
+    finally:
+        client.delete(f"/models/{mid}")
 
 
 def test_list_builtin_tools(client: TestClient) -> None:
     r = client.get("/tools/builtin")
     assert r.status_code == 200
     assert isinstance(r.json(), list)
+
+
+# ---------------------------------------------------------------------------
+# /models — CRUD + the key is never returned
+# ---------------------------------------------------------------------------
+
+
+def test_model_crud_key_never_returned(client: TestClient) -> None:
+    r = client.post(
+        "/models",
+        json={"provider": "openai", "model": "gpt-test-y", "api_key": "sk-secret-123"},
+    )
+    assert r.status_code == 201, r.text
+    created = r.json()
+    mid = created["id"]
+    try:
+        assert created["has_key"] is True
+        assert "api_key" not in created
+        assert "api_key_encrypted" not in created
+        assert "sk-secret-123" not in r.text
+
+        # list never leaks the key either
+        r = client.get("/models")
+        assert r.status_code == 200
+        assert "sk-secret-123" not in r.text
+        row = next(m for m in r.json() if m["id"] == mid)
+        assert row["has_key"] is True
+
+        # toggling + default flag
+        r = client.patch(f"/models/{mid}", json={"is_default": True})
+        assert r.status_code == 200
+        assert r.json()["is_default"] is True
+
+        r = client.patch(f"/models/{mid}", json={"enabled": False})
+        assert r.status_code == 200
+        assert r.json()["enabled"] is False
+    finally:
+        r = client.delete(f"/models/{mid}")
+        assert r.status_code == 200
+
+
+def test_provider_key_fanout(client: TestClient) -> None:
+    ids = []
+    for model in ("g-test-1", "g-test-2"):
+        r = client.post("/models", json={"provider": "google", "model": model})
+        assert r.status_code == 201, r.text
+        ids.append(r.json()["id"])
+    try:
+        r = client.put("/providers/google/key", json={"api_key": "goog-key-abc"})
+        assert r.status_code == 200
+        assert r.json()["updated"] == 2
+        assert "goog-key-abc" not in r.text
+        rows = {m["id"]: m for m in client.get("/models").json()}
+        assert all(rows[i]["has_key"] for i in ids)
+    finally:
+        for i in ids:
+            client.delete(f"/models/{i}")
+
+
+def test_supervisor_model_must_be_in_catalog(client: TestClient) -> None:
+    r = client.patch(
+        "/settings/supervisor",
+        json={"supervisor_model": "definitely-not-a-real-model"},
+    )
+    assert r.status_code == 400
+
+
+def test_model_create_carries_ollama_deployment(client: TestClient) -> None:
+    r = client.post(
+        "/models",
+        json={
+            "provider": "ollama",
+            "model": "llama3.2",
+            "deployment": "cloud",
+            "base_url": "https://my-ollama.example.com",
+        },
+    )
+    assert r.status_code == 201, r.text
+    created = r.json()
+    mid = created["id"]
+    try:
+        assert created["deployment"] == "cloud"
+        assert created["base_url"] == "https://my-ollama.example.com"
+        row = next(m for m in client.get("/models").json() if m["id"] == mid)
+        assert row["deployment"] == "cloud"
+    finally:
+        client.delete(f"/models/{mid}")
+
+
+def test_provider_test_route(client: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:
+    """POST /providers/{p}/test returns a ProbeResult; key never echoed back."""
+    from harness import provider_probe
+    from harness.provider_probe import ProbeResult
+
+    async def _fake_probe(provider: str, **kwargs: Any) -> ProbeResult:
+        assert kwargs.get("api_key") == "sk-secret-probe"
+        return ProbeResult(ok=True, status="valid")
+
+    monkeypatch.setattr(provider_probe, "probe", _fake_probe)
+    r = client.post(
+        "/providers/anthropic/test",
+        json={"api_key": "sk-secret-probe", "model": "claude-x"},
+    )
+    assert r.status_code == 200, r.text
+    assert r.json() == {"ok": True, "status": "valid", "detail": None}
+    assert "sk-secret-probe" not in r.text

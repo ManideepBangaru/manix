@@ -25,7 +25,13 @@ from pydantic import BaseModel, Field
 from .auth import current_owner_user_id
 from .config import get_settings
 from .embeddings import embed_text
-from .extractor import TranscriptMessage, run_for_document, run_for_thread
+from .extractor import (
+    TranscriptMessage,
+    apply_extracted,
+    prepare_thread_slice,
+    run_for_document,
+    run_for_thread,
+)
 from .storage import episodic, semantic
 
 log = structlog.get_logger(__name__)
@@ -47,6 +53,19 @@ class TranscriptMessageIn(BaseModel):
     id: str
     role: Literal["user", "assistant"]
     content: str
+
+
+# Shapes for the harness-driven split (v1.9): the harness runs the extraction
+# LLM with the user's default model, then hands the result back to apply.
+class NewFactIn(BaseModel):
+    fact: str
+    confidence: float
+    scope: Literal["global"] = "global"
+
+
+class SupersedeIn(BaseModel):
+    old_fact_id: str
+    new_fact_index: int
 
 
 def register(mcp: FastMCP) -> None:
@@ -343,6 +362,65 @@ def register(mcp: FastMCP) -> None:
             owner_user_id=owner,
             thread_id=thread_id,
             transcript=msgs,
+        )
+        return {
+            "inserted_ids": result.inserted_ids,
+            "superseded_ids": result.superseded_ids,
+            "skipped": result.skipped,
+            "skip_reason": result.skip_reason,
+        }
+
+    # ── v1.9 — harness-driven extraction split (ADR-0006 amendment) ─────
+    # The harness runs the extraction LLM with the user's DEFAULT model
+    # (any provider), so the LLM call left the memory server. These two
+    # tools expose the halves that stay here: prepare (guards + cursor
+    # slice + current facts) and apply (insert + supersede, server is the
+    # confidence authority). No provider key ever reaches this server.
+
+    @mcp.tool
+    async def prepare_extraction(
+        thread_id: Annotated[str, Field(description="Supervisor thread id (cursor key).")],
+        transcript: Annotated[
+            list[TranscriptMessageIn],
+            Field(description="Recent user/assistant messages, oldest first."),
+        ],
+    ) -> dict[str, object]:
+        """Pre-LLM half: apply guards + cursor slice, return the slice text +
+        current global facts for the caller's LLM. `skipped` ⇒ do nothing."""
+        owner = current_owner_user_id()
+        msgs = [TranscriptMessage(id=m.id, role=m.role, content=m.content) for m in transcript]
+        prep = await prepare_thread_slice(
+            owner_user_id=owner, thread_id=thread_id, transcript=msgs
+        )
+        return {
+            "skipped": prep.skipped,
+            "skip_reason": prep.skip_reason,
+            "source": prep.source,
+            "source_label": prep.source_label,
+            "source_text": prep.source_text,
+            "existing_facts": prep.existing_facts,
+        }
+
+    @mcp.tool
+    async def apply_extraction(
+        source: Annotated[str, Field(description="The `source` cursor from prepare_extraction.")],
+        new_facts: Annotated[
+            list[NewFactIn],
+            Field(description="Facts the caller's LLM extracted."),
+        ],
+        supersedes: Annotated[
+            list[SupersedeIn],
+            Field(description="Supersede judgments (old_fact_id + new_fact_index)."),
+        ],
+    ) -> dict[str, object]:
+        """Post-LLM half: insert new facts + apply supersedes. The server
+        enforces the strictly-higher-confidence supersede rule."""
+        owner = current_owner_user_id()
+        result = await apply_extracted(
+            owner_user_id=owner,
+            source=source,
+            new_facts=[f.model_dump() for f in new_facts],
+            supersedes=[s.model_dump() for s in supersedes],
         )
         return {
             "inserted_ids": result.inserted_ids,

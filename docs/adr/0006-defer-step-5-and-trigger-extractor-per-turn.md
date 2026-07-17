@@ -4,6 +4,22 @@
 **Status:** Accepted
 **Classification:** Tweak (re-sequences the memory rollout; no data model impact)
 
+> **Amendment (2026-07-16, v1.9):** this ADR originally assumed *"the extraction
+> call runs on the memory server (OpenAI), not on the supervisor's provider."*
+> The DB-first refactor (ADR-0009/0010) moved provider API keys into the harness
+> `models` table and let the user pick a default model of any provider — and with
+> `OPENAI_API_KEY` now optional, the memory server's OpenAI-only extractor failed
+> silently. So the **extraction LLM call moved into the harness**
+> (`harness.memory_extract`, via `model_registry` — it now uses the user's
+> **default catalog model**, any provider). The memory server still owns storage:
+> the per-turn flow is now `prepare_extraction` (guards + cursor slice + current
+> facts) → harness LLM → `apply_extraction` (insert + supersede, server remains
+> the strictly-higher-confidence authority). No provider key crosses the MCP wire.
+> The legacy in-process `extract_now`/`run_for_thread` (OpenAI) stays for the
+> deferred document path and non-harness MCP clients. **Embeddings still use
+> OpenAI** (`OPENAI_API_KEY`, optional) — similarity recall degrades without it,
+> but fact extraction/storage no longer depends on it.
+
 ## Context
 
 Two questions came up at the start of Step 5 implementation:
