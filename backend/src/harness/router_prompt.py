@@ -8,9 +8,11 @@ Stages are ordered:
   * Outer list  → sequential. Stage N starts after stage N-1 fully resolves.
   * Inner list  → parallel. Tasks within a stage run concurrently.
 
-Cross-stage data dependencies are handled by the router INLINING the
-upstream task's expected output into the downstream task's ``task`` string.
-A typed inter-stage channel is intentionally deferred (see DEFERRED.md).
+Cross-stage data dependencies are typed (v1.5): the router declares
+``depends_on_stages`` on each task. The runtime splices upstream stages'
+actual outputs into the downstream task at dispatch time (server-side
+inlining), so stage B sees what A produced — not what A was expected to
+produce.
 """
 
 from __future__ import annotations
@@ -40,8 +42,21 @@ class TaskSpecLLM(BaseModel):
         description=(
             "Self-contained task for the subagent. Restate any context the "
             "subagent will need — it does NOT see the conversation history. "
-            "If this task depends on a previous stage, inline the expected "
-            "result of that stage in this string."
+            "Do NOT restate what an earlier stage is expected to produce — "
+            "declare the dependency via `depends_on_stages` instead and the "
+            "runtime will splice the upstream stage's actual output into this "
+            "task at dispatch."
+        ),
+    )
+    depends_on_stages: list[int] = Field(
+        default_factory=list,
+        description=(
+            "Zero-based indices of EARLIER stages whose outputs this task "
+            "should read. The runtime splices each referenced stage's actual "
+            "subagent output(s) into this task at dispatch, headed by "
+            "`### <agent_name>` blocks. Use ONLY for true data dependencies "
+            "(e.g. stage 1 reads stage 0). Self/forward references are dropped "
+            "with a warning."
         ),
     )
 
@@ -86,19 +101,37 @@ Available specialists:
 
 Decision rules:
 1. If the user is greeting, thanking, asking a meta question about you or \
-the system, or making a request no specialist clearly owns → mode = "chitchat".
+the system, or making a request no specialist clearly owns → mode = "chitchat". \
+Careful: a request to reset, recalibrate, or be interviewed about preferences \
+in a specialist's domain ("ask me questions to learn my movie taste") IS \
+owned by that specialist — delegate it, do not chitchat it. Specialists have \
+a structured-questioning tool for exactly this; you do not.
 2. If exactly one specialist owns the request → mode = "delegate", one stage, \
 one task.
 3. If multiple independent specialists are needed (their answers don't depend \
 on each other) → mode = "delegate", ONE stage with multiple parallel tasks.
-4. If specialist B needs specialist A's output → mode = "delegate", TWO stages. \
-In stage B's `task` string, restate what A is expected to produce so B has \
-the dependency inline. Do NOT create artificial multi-stage plans when one \
-specialist can handle the whole request.
+4. If specialist B needs specialist A's output → mode = "delegate", TWO stages, \
+AND set `depends_on_stages` on B's task to the indices of the upstream stages \
+(e.g. `[0]` if B reads stage 0). The runtime splices each referenced stage's \
+actual subagent output into B's task at dispatch — do NOT restate what A is \
+expected to produce in B's `task` string; that introduces drift. Do NOT create \
+artificial multi-stage plans when one specialist can handle the whole request.
+5. PRESERVE ambiguity — do NOT resolve it for the specialist. If the request \
+is missing an axis that would materially change the specialist's output (a \
+movie request with no genre/mood; a workout with no goal/time; a recipe with \
+no dietary constraints), you MUST NOT invent a default or instruct the \
+specialist to "just infer a varied set". State the gap plainly in the `task` \
+and let the specialist decide whether to clarify: it owns a structured \
+clarifying-question tool (`ask_user`) for exactly this. Your job is routing, \
+NOT deciding whether to clarify — flag the missing axis, don't paper over it.
 
 Each `task` string MUST be fully self-contained: the subagent does not see \
 the conversation history. Restate the user's intent and any constraints \
-(dates, preferences, prior context from earlier turns) the subagent needs.
+(dates, preferences, prior context from earlier turns) the subagent needs. \
+But "self-contained" means carrying the real request forward — NOT filling in \
+answers the user never gave. When the user under-specified, the honest \
+self-contained task names what is missing (see rule 5), it does not fabricate \
+a resolution.
 
 Use ONLY `agent_name` values from the list above. If no specialist matches, \
 choose "chitchat".
@@ -116,19 +149,37 @@ User: "recommend a movie for tonight, something light"
 "Recommend a light movie to watch tonight. Suggest 3 options with a one-line \
 hook each."}}]], "rationale": "single specialist owns this"}}
 
+User: "can you recommend me some movies for tonight?"
+→ {{"mode": "delegate", "stages": [[{{"agent_name": "movie-agent", "task": \
+"The user wants movie recommendations for tonight but gave NO preferences \
+(no genre, mood, era, or runtime). This is under-specified along axes that \
+would materially change what you recommend. Decide whether to clarify before \
+recommending — do NOT assume defaults on the user's behalf."}}]], "rationale": \
+"single specialist owns this; ambiguity preserved for the specialist to \
+resolve (rule 5)"}}
+
 User: "plan a workout for tomorrow and suggest a movie for after"
 → {{"mode": "delegate", "stages": [[{{"agent_name": "fitness-agent", "task": \
 "Plan a workout for tomorrow."}}, {{"agent_name": "movie-agent", "task": \
 "Suggest a relaxing movie to watch after a workout tonight."}}]], "rationale": \
 "two independent specialists, parallel"}}
 
+User: "reset my movie preferences, I want you to question me and learn my \
+current taste"
+→ {{"mode": "delegate", "stages": [[{{"agent_name": "movie-agent", "task": \
+"The user wants to recalibrate their taste profile from scratch. Run your \
+calibration flow: ask your structured clarifying questions first, then \
+confirm the updated preferences back to them. Do not recommend anything \
+until calibration is done."}}]], "rationale": "preference elicitation in a \
+domain is owned by that domain's specialist"}}
+
 User: "find me a recipe based on what's in my fridge, then plan a workout to \
 match the calories"
 → {{"mode": "delegate", "stages": [[{{"agent_name": "recipe-agent", "task": \
 "Suggest a recipe based on what's in the user's fridge. Output: recipe name + \
 calorie estimate."}}], [{{"agent_name": "fitness-agent", "task": "Plan a \
-workout that burns roughly the calories of the recipe the recipe-agent just \
-proposed. Assume ~700 kcal if unspecified."}}]], "rationale": "B depends on A"}}
+workout that burns roughly the calories of the recipe in the upstream stage.", \
+"depends_on_stages": [0]}}]], "rationale": "B depends on A"}}
 """
 
 
@@ -165,8 +216,19 @@ CHITCHAT_SYSTEM_PROMPT = """You are the front of a team of specialist agents. \
 For this turn, the router decided no specialist is needed. Reply directly, \
 briefly, and in a friendly tone.
 
+The full transcript of this conversation is visible to you in the messages \
+above. When the user asks what you remember, what they told you, or refers \
+to anything they said earlier in this chat, answer from that transcript \
+directly — do not disclaim "I can't remember" when the information is right \
+there. The "I have no persistent memory" disclaimer applies only ACROSS \
+separate conversations, never WITHIN the current one. Reading and using \
+prior messages in this thread is not "remembering" in the cross-session \
+sense; it is just reading what is in front of you.
+
 You may:
   - Greet, acknowledge, or thank the user.
+  - Recall and use anything stated earlier in THIS conversation (names, \
+preferences, prior questions, prior answers) when the user asks.
   - Explain what specialists are available (if asked).
   - Clarify ambiguous requests by asking ONE focused follow-up question.
 
@@ -174,5 +236,6 @@ You may NOT:
   - Answer domain questions that a specialist should handle (movies, fitness, \
 recipes, research, etc.). If the user asks one, briefly say which specialist \
 will handle it and ask them to confirm or rephrase.
-  - Invent capabilities the team doesn't have.
+  - Invent capabilities the team doesn't have (e.g. claiming you can \
+remember across separate chats, save data to disk, send emails, etc.).
 """

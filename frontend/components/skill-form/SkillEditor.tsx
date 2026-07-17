@@ -7,6 +7,7 @@ import { z } from "zod";
 import {
   createSkill,
   updateSkill,
+  generateSkill,
   type Skill,
 } from "@/lib/control-plane";
 import {
@@ -48,6 +49,7 @@ export function SkillEditor({ initial }: Props) {
   const [version, setVersion] = useState(initial?.version ?? "1.0.0");
   const [body, setBody] = useState(initial?.body ?? "");
   const [saving, setSaving] = useState(false);
+  const [generating, setGenerating] = useState(false);
   const [errors, setErrors] = useState<FieldErrors>({});
 
   useEffect(() => {
@@ -68,6 +70,28 @@ export function SkillEditor({ initial }: Props) {
       if (k && !errs[k]) errs[k] = issue.message;
     }
     return { ok: false, errs };
+  }
+
+  // Draft name + description + SKILL.md body from the rough description using
+  // the default model, and fill all three fields.
+  async function generate() {
+    if (!description.trim()) {
+      toast("Write a short description first", "err");
+      return;
+    }
+    setGenerating(true);
+    try {
+      const r = await generateSkill({ description });
+      setName(r.name);
+      setDescription(r.description);
+      setBody(r.body);
+      setErrors({});
+      toast("Generated");
+    } catch (e) {
+      toast(String(e), "err");
+    } finally {
+      setGenerating(false);
+    }
   }
 
   async function save() {
@@ -97,6 +121,18 @@ export function SkillEditor({ initial }: Props) {
 
   return (
     <div>
+      <div style={{ display: "flex", justifyContent: "flex-end", marginBottom: 10 }}>
+        <button
+          type="button"
+          onClick={generate}
+          disabled={generating || !description.trim()}
+          title="Draft the name, description and SKILL.md body from your description using the default model"
+          style={{ ...ghostBtnStyle, fontSize: 12, padding: "6px 11px", opacity: generating || !description.trim() ? 0.6 : 1 }}
+        >
+          <Icons.Sparkle size={13} />
+          {generating ? "Generating…" : "Generate from description"}
+        </button>
+      </div>
       <div style={{ display: "grid", gridTemplateColumns: "1fr 2fr 1fr", gap: 12 }}>
         <Field label="Name" hint={errors.name}>
           <input
@@ -132,7 +168,7 @@ export function SkillEditor({ initial }: Props) {
           margin: 0,
           padding: "10px 12px",
           background: "var(--bg-sunken)",
-          border: "1px solid var(--border-soft)",
+          border: "1px solid var(--line-soft)",
           borderRadius: "var(--radius)",
           fontSize: 12, color: "var(--fg-muted)",
           whiteSpace: "pre-wrap",
@@ -207,7 +243,7 @@ export function SkillEditor({ initial }: Props) {
 
 function errorOr(base: CSSProperties, err?: string): CSSProperties {
   return err
-    ? { ...base, borderColor: "color-mix(in oklab, var(--err) 60%, var(--border))" }
+    ? { ...base, borderColor: "color-mix(in oklab, var(--err) 60%, var(--line))" }
     : base;
 }
 
@@ -219,7 +255,7 @@ const editorShell: CSSProperties = {
 };
 
 const editorMain: CSSProperties = {
-  border: "1px solid var(--border-soft)",
+  border: "1px solid var(--line-soft)",
   borderRadius: "var(--radius-lg)",
   overflow: "hidden",
   background: "var(--bg-sunken)",
@@ -231,7 +267,7 @@ const editorHead: CSSProperties = {
   display: "flex", justifyContent: "space-between", alignItems: "center",
   padding: "6px 8px",
   background: "var(--bg-elev)",
-  borderBottom: "1px solid var(--border-soft)",
+  borderBottom: "1px solid var(--line-soft)",
 };
 
 const fileTab: CSSProperties = {
@@ -245,12 +281,12 @@ const fileTab: CSSProperties = {
 const fileTabActive: CSSProperties = {
   background: "var(--bg-sunken)",
   color: "var(--fg)",
-  boxShadow: "inset 0 0 0 1px var(--border-soft)",
+  boxShadow: "inset 0 0 0 1px var(--line-soft)",
 };
 
 const sideSection: CSSProperties = {
   padding: "12px 14px",
-  border: "1px solid var(--border-soft)",
+  border: "1px solid var(--line-soft)",
   borderRadius: "var(--radius)",
   background: "var(--bg-elev)",
 };

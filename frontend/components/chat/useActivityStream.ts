@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useMemo, useRef, useState } from "react";
 import {
   IN_FLIGHT,
   reduceActivity,
@@ -20,9 +20,9 @@ import {
  *     buffer is implicitly closed by `final_emitted`; nothing extra to do.
  *
  * Anti-jitter:
- *   - Live `subagent_chunk` deltas are coalesced via rAF, not per-event
+ *   - Live custom events are coalesced via a short setTimeout, not per-event
  *     `setState`. The hook exposes a stable `pushCustomEvent(ev)` the caller
- *     wires straight into `onCustomEvent` — the rAF batching is internal.
+ *     wires straight into `onCustomEvent` — the batching is internal.
  *   - The map identity stays stable across re-renders unless events
  *     actually changed: shallow-comparing the previous output map is too
  *     much work, so we use the reducer's input arrays as memo keys.
@@ -53,7 +53,7 @@ export interface UseActivityStreamResult {
   pushCustomEvent: (data: unknown) => void;
 }
 
-const FLUSH_INTERVAL_MS = 50; // ~20fps for chunk batching — enough to feel live, cheap enough that React isn't doing per-token reconciliation
+const FLUSH_INTERVAL_MS = 50; // ~20fps event batching — enough to feel live, cheap enough that React isn't doing per-event reconciliation
 
 export function useActivityStream(
   activityLog: ActivityLogEntry[] | undefined,
@@ -85,24 +85,12 @@ export function useActivityStream(
     };
   }, []);
 
-  // When the run finishes (isLoading flips false → true means a new run is
-  // starting; the events from the prior in-flight turn are now redundant
-  // because `subagent_finished.transcript` is the source of truth).
-  const prevLoadingRef = useRef(isLoading);
-  useEffect(() => {
-    const prev = prevLoadingRef.current;
-    prevLoadingRef.current = isLoading;
-    // On the trailing edge of isLoading (true → false) keep the events; the
-    // reducer's collapsed-turn branch ignores them anyway, but discarding
-    // here saves memory. Hold off one tick so any final events still in
-    // flight settle.
-    if (prev && !isLoading) {
-      setTimeout(() => {
-        eventsRef.current = [];
-        setEventsVersion((v) => v + 1);
-      }, FLUSH_INTERVAL_MS + 50);
-    }
-  }, [isLoading]);
+  // NOTE: we deliberately do NOT clear `eventsRef` on the trailing edge of
+  // `isLoading`. Doing so would lose tool-call chips whose `subagent_started`
+  // activity_log entry was still in transit at the moment the run completed —
+  // the reducer drops tool-call events whose row doesn't yet exist, and relies
+  // on later reduces (when the log catches up) to replay the buffered events.
+  // Memory cost is bounded for v1 session lengths.
 
   // Coerce log entries defensively — stream.values.activity_log is typed
   // as unknown[] in practice because the supervisor state schema isn't
@@ -137,22 +125,30 @@ export function useActivityStream(
 function coerceCustomEvent(data: unknown): ActivityCustomEvent | null {
   if (!data || typeof data !== "object") return null;
   const o = data as Record<string, unknown>;
-  if (o.kind === "subagent_chunk") {
+  if (o.kind === "subagent_started") {
     if (
       typeof o.call_id === "string" &&
       typeof o.agent_name === "string" &&
       typeof o.agent_id === "string" &&
-      typeof o.delta === "string"
+      typeof o.task === "string" &&
+      typeof o.stage === "number" &&
+      typeof o.ts === "string"
     ) {
       return {
-        kind: "subagent_chunk",
+        kind: "subagent_started",
         call_id: o.call_id,
         agent_name: o.agent_name,
         agent_id: o.agent_id,
-        delta: o.delta,
-        node: typeof o.node === "string" ? o.node : null,
+        task: o.task,
+        stage: o.stage,
+        ts: o.ts,
       };
     }
+    return null;
+  }
+  if (o.kind === "subagent_chunk") {
+    // ADR-0001: subagent text deltas are no longer emitted by the backend and
+    // intentionally not surfaced if a stale stream replays them.
     return null;
   }
   if (o.kind === "subagent_tool_call") {

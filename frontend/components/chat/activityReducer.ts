@@ -2,13 +2,17 @@
  * Pure reducer from supervisor `activity_log` + StreamWriter custom events
  * into per-turn `ActivityTimeline` objects the panel can render.
  *
+ * Per ADR-0001 the panel narrates *how* (which agents ran, which tools they
+ * called, how long they took), never *what* (the agent's answer text). Answer
+ * text lives in exactly one place: the supervisor's final AIMessage bubble.
+ *
  * Two inputs, two roles:
  *   - `activity_log`: durable supervisor state. Source of truth across reload,
  *     time-travel, branch switch.
- *   - custom events (`subagent_chunk`, `subagent_tool_call`): transient live
+ *   - custom events (`subagent_started`, `subagent_tool_call`): transient live
  *     overlay keyed by `call_id`. Enriches `subagent_started` rows during the
- *     run; their content is also persisted in `subagent_finished.transcript`
- *     so cold-loads degrade gracefully.
+ *     run; tool calls also live in `subagent_finished.transcript` so cold-loads
+ *     project the same tool chips.
  *
  * A "turn" is one user message + the supervisor work that produces one
  * assistant message. It begins on the first `router_decided` and ends on the
@@ -87,13 +91,25 @@ export type ActivityLogEntry =
   | ChitchatRepliedEntry
   | FinalEmittedEntry;
 
-export type SubagentChunkEvent = {
-  kind: "subagent_chunk";
+/**
+ * Live mirror of the `subagent_started` activity_log entry, emitted via the
+ * custom-event channel so the frontend sees it the moment the subagent is
+ * dispatched — not when `run_subagent_node` returns (which is after the
+ * subagent has already finished). Without this, tool-call chips arriving
+ * before the row exists would be dropped.
+ *
+ * The durable activity_log still carries the canonical `subagent_started`
+ * entry for cold-load / time-travel. The reducer treats whichever signal
+ * arrives first as the row creator; the other is a no-op.
+ */
+export type SubagentStartedEvent = {
+  kind: "subagent_started";
   call_id: string;
   agent_name: string;
   agent_id: string;
-  delta: string;
-  node: string | null;
+  task: string;
+  stage: number;
+  ts: string;
 };
 
 export type SubagentToolCallEvent = {
@@ -106,7 +122,7 @@ export type SubagentToolCallEvent = {
   args: unknown;
 };
 
-export type CustomEvent = SubagentChunkEvent | SubagentToolCallEvent;
+export type CustomEvent = SubagentStartedEvent | SubagentToolCallEvent;
 
 // ---------------------------------------------------------------------------
 // Output shapes (consumed by <ActivityPanel/>).
@@ -128,14 +144,7 @@ export interface SubagentRow {
   startedAt: number; // ms epoch
   finishedAt: number | null;
   durationMs: number | null;
-  /**
-   * Full accumulated thinking text from `subagent_chunk` deltas (run-time)
-   * or `subagent_finished.content` (cold load). Rendered inside a
-   * fixed-height, internally-scrolling box in the panel.
-   */
-  livePreview: string;
   tools: ToolChip[];
-  finalContent: string | null;
 }
 
 export interface ActivityTimeline {
@@ -167,8 +176,6 @@ interface DraftTurn {
   finishedAt: number | null;
   subagentsByCallId: Map<string, SubagentRow>;
   subagentOrder: string[]; // preserves dispatch order
-  /** Buffered live-preview text per call_id (full string, not truncated). */
-  liveBuffers: Map<string, string>;
 }
 
 /**
@@ -206,7 +213,6 @@ export function reduceActivity(
         finishedAt: null,
         subagentsByCallId: new Map(),
         subagentOrder: [],
-        liveBuffers: new Map(),
       };
       turns.push(current);
       continue;
@@ -229,9 +235,7 @@ export function reduceActivity(
           startedAt: parseTs(entry.ts),
           finishedAt: null,
           durationMs: null,
-          livePreview: "",
           tools: [],
-          finalContent: null,
         };
         if (!current.subagentsByCallId.has(entry.call_id)) {
           current.subagentOrder.push(entry.call_id);
@@ -245,14 +249,9 @@ export function reduceActivity(
           existing.status = "complete";
           existing.finishedAt = parseTs(entry.ts);
           existing.durationMs = entry.duration_ms;
-          existing.finalContent = entry.content;
-          // On cold load, hydrate live preview from persisted content so
-          // re-renders match the run-time experience.
-          if (!existing.livePreview && entry.content) {
-            existing.livePreview = entry.content;
-          }
-          // Persisted transcript carries tool calls too — project them in if
-          // the live overlay didn't catch them (cold load case).
+          // Persisted transcript carries tool calls — project them in if the
+          // live overlay didn't catch them (cold-load case). Symmetric with
+          // the live experience by design (ADR-0001).
           if (existing.tools.length === 0) {
             existing.tools = extractToolsFromTranscript(entry.transcript);
           }
@@ -285,22 +284,47 @@ export function reduceActivity(
   // Apply live custom events to the in-flight turn (if any). Custom events
   // only matter while the turn is active; after collapse they're already
   // mirrored into subagent_finished.transcript.
+  //
+  // The events buffer is never cleared by `useActivityStream` (deliberate —
+  // see comment there about losing in-flight tool chips). That means events
+  // from a PRIOR turn — whose call_ids are already partitioned into a
+  // collapsed turn's draft above — are still in `events` when a new turn
+  // becomes live. Without a global check, we'd create ghost subagent rows
+  // in the new turn for those stale events. Build a set of call_ids known
+  // to ANY draft so we can skip them.
+  const knownCallIds = new Set<string>();
+  for (const t of turns) {
+    for (const id of t.subagentOrder) knownCallIds.add(id);
+  }
   const liveTurn = turns.find((t) => t.status === "active");
   if (liveTurn) {
     for (const ev of events) {
-      if (ev.kind === "subagent_chunk") {
-        if (!liveTurn.subagentsByCallId.has(ev.call_id)) continue;
-        const prev = liveTurn.liveBuffers.get(ev.call_id) ?? "";
-        const next = prev + ev.delta;
-        liveTurn.liveBuffers.set(ev.call_id, next);
-        const row = liveTurn.subagentsByCallId.get(ev.call_id)!;
-        // Only refresh live preview while the row is still running. Once the
-        // subagent_finished entry has set finalContent, we prefer the
-        // canonical content.
-        if (row.status === "running") {
-          row.livePreview = next;
-        }
-      } else if (ev.kind === "subagent_tool_call") {
+      if (ev.kind === "subagent_started") {
+        // Skip if this call_id is already a row in any turn — the durable
+        // log has caught up (cold-load or late reduce) or the event is a
+        // stale residue from a prior turn. Either way the live overlay has
+        // nothing to add. Without this guard, prior-turn `subagent_started`
+        // events would create a ghost row in the new live turn that
+        // disappears on the next reduce.
+        if (knownCallIds.has(ev.call_id)) continue;
+        const row: SubagentRow = {
+          callId: ev.call_id,
+          stage: ev.stage,
+          agentName: ev.agent_name,
+          agentId: ev.agent_id,
+          task: ev.task,
+          status: "running",
+          startedAt: parseTs(ev.ts),
+          finishedAt: null,
+          durationMs: null,
+          tools: [],
+        };
+        liveTurn.subagentOrder.push(ev.call_id);
+        liveTurn.subagentsByCallId.set(ev.call_id, row);
+        knownCallIds.add(ev.call_id);
+        continue;
+      }
+      if (ev.kind === "subagent_tool_call") {
         const row = liveTurn.subagentsByCallId.get(ev.call_id);
         if (!row) continue;
         // Dedupe by tool_call_id (when present) — backend already dedupes,

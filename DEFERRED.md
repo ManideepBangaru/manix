@@ -17,6 +17,10 @@ We are past v1.0. Treat the items below as deferred *from this baseline*, not fr
 - **v1.0** — initial scaffold (supervisor + deepagent subagents + HITL + PostgresSaver + control plane + chat UI).
 - **v1.1 (shipped)** — Router-Plan-Dispatch supervisor: structured `PlanLLM { stages: list[list[TaskSpec]] }`, parallel fan-out via `Send` edges, direct `invoke_subagent` dispatch with isolated `checkpoint_ns=sub:<name>:<call_id>`. Entries below that reference "v1.1 supports sequential multi-stage delegation" mean *this is already shipped*.
 - **v1.2 (shipped)** — Activity Timeline: `activity_log` channel + persisted subagent transcripts (capped 120 msgs / 4 KB each) + frontend `ActivityTimeline.tsx` / `SubagentCard.tsx`. Entries below referencing "v1.2 ships persisted subagent transcripts" mean *this is already shipped*.
+- **v1.5 (shipped)** — Sharper Orchestration: (a) `POST /agents/test` + inline Test panel, (b) user-configurable sub-sub-agents (`agent_sub_subagents` table + per-agent UI tab), (c) typed inter-stage data channel (`stage_outputs` reducer + `depends_on_stages` on `TaskSpecLLM` + server-side splicing in `fan_out`).
+- **v1.6 (shipped)** — Ask-User HITL: builtin `ask_user(question, options[], allow_other, multi_select, rationale)` tool injected into every subagent (`agent_configs.ask_user_enabled DEFAULT TRUE`), `interrupt(...)`-based chip-card UI in chat (`AskUserCard.tsx`), Skip + Other support, hard cap of 3 distinct asks per dispatch, Test-panel preview via `GraphInterrupt` capture. See [ADR-0007](docs/adr/0007-ask-user-hitl-via-builtin-tool.md).
+- **v1.7 (shipped)** — Batched Ask-User: `ask_user(questions[1-3], rationale)` replaces the single-question schema; one `interrupt(...)` renders one card with stacked question groups, one Submit, position-matched `{answers: [...]}` resume. `ASK_USER_BATCH_CAP = 1` distinct batch per dispatch (total question budget ≤3 unchanged). Movie-recommender cold-start migrated to prose-titles-ask + one 3-question batch. See [ADR-0008](docs/adr/0008-ask-user-batched-asks.md).
+- **v1.8 (shipped)** — DB-first configuration: the `models` table + encrypted API keys are the source of truth (Fernet, `HARNESS_ENCRYPTION_KEY`); `app_settings` holds general app config; `.env` is gone (boot-only secrets live in a setup.sh-generated `docker-compose.override.yml`); skills move DB-only (`skills.body` + `skill_assets`); `setup.sh` provisions the DB first then writes config via `python -m harness.setup_cli apply`. See [ADR-0009](docs/adr/0009-models-and-secrets-in-postgres.md), [ADR-0010](docs/adr/0010-zero-dotenv-db-first-setup.md), [ADR-0011](docs/adr/0011-skills-storage-db-only.md).
 - **Lock-config-per-thread (partially shipped)** — version snapshot + drift warning is live; full historical replay is still in this file (see v1.5 section below).
 
 Anything below that does *not* contradict the above is still deferred.
@@ -25,25 +29,23 @@ Anything below that does *not* contradict the above is still deferred.
 
 ## v1.5 — Routing & Discovery
 
-### Typed inter-stage data channel
+### ~~Typed inter-stage data channel~~ — shipped 2026-05-21
 
-**Why deferred.** Supervisor v1.1 supports sequential multi-stage delegation, but stage B receives its dependency on stage A's output only via the router LLM **inlining** what A is expected to produce into B's `task` string. This works for small 2-stage chains and avoids a typed handoff format and a synthesis LLM call, but is brittle for long chains and loses the actual output (B gets the *expected* shape, not A's real reply).
+**Status.** Shipped. `_SupervisorState` gains `stage_outputs: Annotated[dict[int, list[dict]], _merge_stage_outputs]`. `TaskSpecLLM` gains `depends_on_stages: list[int]`. `fan_out` splices upstream outputs into a dependent task at dispatch (`_splice_dependencies`, 8 KB per-stage cap, `[truncated]` marker on overflow). Stage outputs are filtered to the current plan's call_ids so prior-turn results don't leak into new-turn dispatches.
 
-**Trigger.** Any of: chains regularly reach 3+ stages; routing eval shows B-side answers diverge from what A actually produced; users explicitly request "use *that* output, verbatim".
+### ~~Live token streaming inside running subagent cards~~ — withdrawn
 
-**Plan.** Add a `stage_outputs: dict[int, list[SubResult]]` state slot. `stage_runner` for stage N reads `stage_outputs[0..N-1]` and either (a) renders A's actual content into B's task before dispatch, or (b) introduces typed placeholders in the task spec (`{{stage_0.movie_agent}}`) resolved server-side. Option (a) is simpler and stays in the router's mental model.
+**Status.** Withdrawn by [ADR-0001](docs/adr/0001-subagent-panel-narrates-how-not-what.md). The direction was reversed: instead of plumbing live answer-tokens into the panel, subagent chat models are now tagged `nostream` so their tokens are explicitly omitted from `stream_mode="messages"`. The panel narrates the *how* (agents, stages, tool calls, timing), not the *what* (the answer). Reasoning-block streaming is the v1.5 replacement — see "Reasoning Stream" below.
 
-**Schema hooks.** None required — `Plan` / `SubResult` shapes already round-trip via state.
+### Reasoning Stream — per-agent opt-in extended thinking
 
-### Live token streaming inside running subagent cards
+**Why deferred.** ADR-0001 makes the Activity Panel status-only by default. For subagents whose work is mostly model-internal (not many tool calls), the panel can feel quiet during long runs. Surfacing the model's *reasoning* (Anthropic extended-thinking blocks, OpenAI reasoning summaries — both exposed by LangChain as `content_blocks` of type `"reasoning"`) is the principled way to add liveness without re-introducing answer-text duplication. Deferred because (a) it requires per-agent opt-in (real schema + UI), (b) most subagent models don't support it, (c) it adds latency and token cost, and (d) the v1.0 fix doesn't need it.
 
-**Why deferred.** Supervisor v1.2 ships persisted subagent transcripts that appear when each subagent finishes — already a big jump over v1.1's opaque "thinking…" state. Adding *live token-by-token* streaming inside a running card requires the frontend to subscribe to `messages-tuple` stream mode with `subgraphs: true` and filter by `metadata.checkpoint_ns === "sub:<agent>:<call_id>"`. Possible but a meaningful piece of plumbing — defer until users say the post-finish appearance feels too late.
+**Trigger.** Any of: dogfooding shows the panel feels too quiet for non-tool-heavy subagents; users explicitly ask to see why an agent took 30s before answering; an agent's poor decisions can only be debugged by seeing its reasoning.
 
-**Trigger.** Subagent runs regularly take >10s and users want intermediate visibility; or HITL approval flows feel disorienting because the card hasn't shown progress before pausing.
+**Plan.** Add `reasoning_enabled bool` and `reasoning_budget int?` columns to `agent_configs`. In `subagent_factory.py`, when `reasoning_enabled`, configure the model with provider-appropriate flags (e.g. `thinking={"type": "enabled", "budget_tokens": reasoning_budget}` for Anthropic) **before** applying the `nostream` tag. Extend `_emit_message_chunk` in `subagent_dispatch.py` to detect `content_blocks` of type `"reasoning"` on streamed chunks and emit a new `subagent_reasoning_chunk` event (call_id, delta, node) via the custom-event channel. Frontend reducer adds a `reasoningPreview: string` field to `SubagentRow`; `ActivityPanel` renders it inside the existing per-row container under the tool chips, with natural-growth cap matching the previously-defined ~360px rule (re-introduce the rule in CONTEXT.md when this ships). Agent-form UI gets a toggle + budget slider gated by provider capability detection.
 
-**Plan.** Enable `streamMode: ["values", "messages-tuple"]` with `subgraphs: true` in `useStream`. In `ActivityTimeline`, parse the namespaced message tuples and feed them to the matching open `SubagentCard` via a `liveMessages` prop keyed by `call_id`. Render token deltas inside a "live" section above the (eventually-persisted) transcript. On finish, the persisted transcript replaces the live buffer.
-
-**Schema hooks.** None required — purely a frontend addition.
+**Schema hooks.** None — additive columns on `agent_configs` only. ADR-0001 enforces that this is the *only* sanctioned path back to streaming text in the panel.
 
 ### Semantic-search-then-delegate routing
 
@@ -73,25 +75,13 @@ Supervisor prompt is updated to "always call `find_agent` first if you're unsure
 
 ## v1.5 — Subagent Configuration
 
-### User-configurable sub-sub-agents
+### ~~User-configurable sub-sub-agents~~ — shipped 2026-05-21
 
-**Why deferred.** The deepagent `subagents` parameter takes a list of `{name, description, prompt, tools}` — exposing this in the agent-config form means a nested form-within-a-form, plus tool-picker scoped to sub-sub-agent context. It's a UX rabbit hole for v1. The fixed defaults (`research-agent`, `summarizer`) cover the common cases.
+**Status.** Shipped. New `agent_sub_subagents` table (PK `(agent_id, name)`, tools stored as JSONB list of builtin REGISTRY names, ON DELETE CASCADE to parent). CRUD endpoints under `/agents/{id}/sub-subagents` (POST/PATCH/DELETE bump parent's `agent_configs.version` and call `invalidate_subagent`, consistent with how `agent_skills`/`agent_mcp_servers` mutations behave). Frontend gets a `"sub-agents"` tab and a `SubSubagents.tsx` editor. Tool picker is scoped to builtin tools only for v1.5; MCP/skill scoping deferred until a real use case lands.
 
-**Trigger.** User wants a domain-specific helper for one of their agents (e.g., a "letterboxd-scraper" sub-sub-agent inside the movie-recommender). Or fixed defaults stop being enough.
+### ~~Inline "Test" panel in agent-config form~~ — shipped 2026-05-21
 
-**Plan.** Add a `sub_subagents` table: `(parent_agent_id, name, description, prompt, tools_json)`. Frontend gets a "Sub-agents" tab in the agent-config form. The deepagent factory passes the sub-sub-agents list through to `create_deep_agent(subagents=[...])`.
-
-**Schema hooks.** None — clean additive table when the time comes.
-
-### Inline "Test" panel in agent-config form
-
-**Why deferred.** The save-switch-test-switch-back loop is annoying but not blocking for v1.
-
-**Trigger.** Iteration on system prompts feels slow.
-
-**Plan.** Add a side panel to `/agents/[id]` that runs a one-shot conversation against an in-memory build of the current (unsaved) form state. Backend exposes `POST /agents/test` accepting a full agent config payload, building the deepagent transiently, running one user message, returning the response. No persistence.
-
-**Schema hooks.** None.
+**Status.** Shipped. `POST /agents/test` accepts a full unsaved config (+ optional `agent_id` to layer in saved skills/MCPs/builtins/sub-sub-agents) and one `message`, builds the deepagent transiently via `subagent_factory.build_transient` (no cache, no DB write, `require_tool_approval=False`), returns `{content, elapsed_ms}`. UI: collapsible panel at the bottom of `AgentForm` reading current form state. 60-second wall-clock timeout; `init_chat_model` ValueErrors mapped to 400.
 
 ---
 
@@ -108,6 +98,40 @@ Supervisor prompt is updated to "always call `find_agent` first if you're unsure
 4. Cache key becomes `(agent_id, version)` — already is. Just plumb the snapshot version through `make_transfer_tool` (the helper exists, it's just ignored on the load side).
 
 **Schema hooks (already present).** `agent_configs.version` column is bumped on every PATCH; `subagent_as_tool._ensure_version_snapshot` already writes the snapshot to thread metadata; `make_transfer_tool` already passes a `snapshot_version` variable through.
+
+---
+
+## v1.7 — Ask-User follow-ups
+
+### Question history in `SubagentCard`
+
+**Why deferred.** v1.6 ships the Ask-User card live and surfaces `ask_user` invocations as tool chips in the Activity Panel (via the existing `extractToolsFromTranscript` projection). That's enough for "you can see this ran"; it's not enough for "what did the agent ask, what did the user pick" rendered as a Q&A block on cold load.
+
+**Trigger.** Dogfooding shows users wanting to scroll up and read the chip Q&A history of past turns without expanding the raw transcript JSON. Or: time-travel forking gets confusing because the user can't tell which checkpoint sits before vs. after an ask.
+
+**Plan.** Extract `ask_user` tool calls + their `ToolMessage` results from `subagent_finished.transcript` in `extractToolsFromTranscript` (or a sibling helper), expose them on `SubagentRow.asks: AskRecord[]`, render an inline Q&A pair under the row in `SubagentCard.tsx`. Backend already persists everything needed (the tool call args carry the question + options; the tool result carries the rendered selection string).
+
+**Schema hooks.** None — purely a frontend projection over data already in `activity_log[*].subagent_finished.transcript`.
+
+### LangSmith eval for ask cadence
+
+**Why deferred.** The hard cap (`ASK_USER_HARD_CAP = 3`) is the floor; the instruction block is the soft preference. We don't yet measure how often the cap fires, or how often agents ask when they shouldn't have. v1.6 ships without instrumentation beyond `log.warning("ask_user.hard_cap_reached", ...)`.
+
+**Trigger.** Any of: cap-reached warnings show up in logs more than occasionally; users complain that an agent asks instead of answering; we want to A/B the instruction block wording.
+
+**Plan.** Dataset of `(user_message, expected_action)` pairs labelled "should_ask" / "should_answer". Run agents over the dataset via the test harness; emit `ask_user` invocations as trace events; LangSmith trajectory eval scores whether the agent did the right thing.
+
+**Schema hooks.** None — leverages existing LangSmith per-agent project tagging.
+
+### Multi-turn Ask flow in Test panel
+
+**Why deferred.** v1.6's `POST /agents/test` is one-shot — it captures the first `GraphInterrupt` and returns the payload as a preview. There's no resume; users can't iterate a multi-question flow inside the test panel.
+
+**Trigger.** Users want to validate that their system prompt produces the *right* second question after a particular first answer.
+
+**Plan.** Promote `POST /agents/test` to a stateful endpoint (or add `POST /agents/test/resume`) that carries a `thread_id` across the interrupt boundary. Test panel UI gains an inline `AskUserCard` (not in `preview` mode) that resumes the run.
+
+**Schema hooks.** None — would reuse the LangGraph SDK's thread/run surface.
 
 ---
 
@@ -142,15 +166,49 @@ Supervisor prompt is updated to "always call `find_agent` first if you're unsure
 
 ## Future — Persistence & Memory
 
-### Real persistence / semantic memory layer
+### ~~Real persistence / semantic memory layer~~ — superseded 2026-05-21
 
-**Why deferred.** The owner explicitly said "we are going to build this persistence layer later" — it's a separate design exercise. v1 covers the conversation-transcript persistence via `PostgresSaver`, which is what's actually needed for time travel and resuming threads.
+**Status.** Rebuilt as a standalone MCP server (`apps/memory-server/`), not an embedded LangGraph `Store`. See [ADR-0001](docs/adr/0001-memory-as-standalone-mcp-server.md) and [docs/plans/memory-architecture-plan.md](docs/plans/memory-architecture-plan.md). Steps 1–4 shipped; Step 6 in progress; Step 5 (document feedback UI) deferred — see entry below.
 
-**Trigger.** Owner is ready to design the semantic / episodic memory subsystem.
+### `forget` / preference-reset tool on memory-server
 
-**Plan.** Use LangGraph's `Store` primitive (Postgres-backed), namespaced by `(user_id, agent_id)` for per-agent memories and `(user_id, "shared")` for cross-agent user facts ("user is vegetarian", "user lives in Bangalore"). Each subagent gets a `remember(fact: str)` tool and a `recall(query: str)` tool. Subagent factory wires the store into each deepagent. Supervisor optionally also reads cross-agent facts to improve routing.
+**Why deferred.** "Reset my preferences" surfaced as a real user request
+(2026-07-02 dogfooding), but the memory-server tool surface has no deletion
+primitive — only `recall_*`, `record_document_interaction`,
+`update_document_feedback`, `extract_now`. The existing
+**supersede-on-conflict** machinery already gives recalibration workable
+semantics for free: fresh answers recorded via post-turn extraction outrank
+contradicting old facts, and default reads filter superseded rows. The
+movie skill now leans on that (calibration fires on explicit recalibration
+requests and tells the user new preferences take precedence). True deletion
+adds design weight — bulk vs. per-fact scope, Tier-3 document interactions
+vs. Tier-2 facts, tombstones vs. hard delete, and how embeddings of
+"forgotten" recommendations should affect `recall_similar_documents`.
 
-**Schema hooks.** LangGraph `Store` will create its own tables when initialized. No conflict with v1 tables.
+**Trigger.** Supersede proves insufficient in practice: a user wants facts
+*gone* rather than outranked (privacy-shaped requests, "forget my old
+profile entirely"), or stale superseded facts measurably pollute
+similarity recall, or recalibration flows leave contradictory fact pairs
+that confuse extraction confidence.
+
+**Plan.** Add `forget_facts(scope, agent_id?, fact_ids? | all: bool)` to
+memory-server: soft-delete via a `deleted_at` column (tombstone — keeps
+audit trail, excluded from every read path including similarity search).
+Optionally `forget_documents(agent_id, before?)` for Tier-3. The movie
+skill's recalibration path then calls it when the user says "reset", before
+running the calibration batch. Owner-scoped via bearer token like every
+other tool; never callable cross-tenant.
+
+**Schema hooks.** None yet — `deleted_at` columns are additive when this
+lands.
+
+### Step 5 — Document feedback UI in the harness
+
+**Why deferred.** Bundles four sub-deliverables (file upload, chat-side document summarisation, like/dislike/neutral chip wiring with a control-plane route per ADR-0002, and next-turn retrieval) that are all frontend-shaped. None of them block Step 6 (background extractor), and the memory-server tool surface that this step would have driven (`record_document_interaction`, `update_document_feedback`, `recall_recent_documents`, `recall_similar_documents`) is already reachable from Claude Desktop / Inspector / any MCP client. See [ADR-0006](docs/adr/0006-defer-step-5-and-trigger-extractor-per-turn.md).
+
+**Trigger.** A documented need for in-chat document analysis surfaces, OR the owner wants to share a document with an agent and have its feedback shape future recommendations.
+
+**Plan.** [docs/plans/memory-architecture-plan.md §5 Step 5](docs/plans/memory-architecture-plan.md) — the sub-task list is intact; the deferral only suspends *the harness UI work*, not the server-side surface.
 
 ---
 
@@ -184,13 +242,23 @@ Supervisor prompt is updated to "always call `find_agent` first if you're unsure
 
 ### Pluggable secret backend
 
-**Why deferred.** Env-var refs are sufficient for solo mode. Adding Vault / Doppler / SOPS in v1 would slow the initial build with no current threat.
+**Why deferred.** As of v1.8 ([ADR-0009](docs/adr/0009-models-and-secrets-in-postgres.md)) secrets are Fernet-encrypted in Postgres (`models.api_key_encrypted`, `agent_mcp_servers.auth_token_encrypted`), keyed by `HARNESS_ENCRYPTION_KEY`. That's sufficient for solo mode. A managed backend (Vault / Doppler / SOPS) would slow the build with no current threat.
 
-**Trigger.** MCP server count grows past ~5 per agent (env-var sprawl); shared agents introduce auth-secret leakage risk; first non-owner subscriber.
+**Trigger.** Shared agents introduce auth-secret leakage risk; first non-owner subscriber; compliance requires a managed KMS.
 
-**Plan.** Replace `auth_secret_ref` resolution from `os.environ[ref]` to a pluggable `SecretBackend.resolve(ref)` interface. Default impl reads env. Alt impls: Doppler SDK, SOPS-decrypted file, Vault transit. Configured via env var `SECRET_BACKEND={env|doppler|vault|sops}`.
+**Plan.** Introduce a `SecretBackend.resolve(ref)` seam in `harness.crypto` / `harness.model_registry`. Default impl decrypts the DB column with the local Fernet key. Alt impls: AWS KMS / Vault transit (the DB stores a ciphertext blob the backend decrypts) or a manager ref (Doppler/SOPS) the DB stores instead of a token.
 
-**Schema hooks.** `auth_secret_ref` column already abstract enough — the format becomes backend-specific (e.g., `vault:secret/data/openai#api_key` instead of `OPENAI_API_KEY`).
+**Schema hooks.** `api_key_encrypted` / `auth_token_encrypted` are opaque strings — a backend can reinterpret them (e.g. `vault:transit/keys/openai#<ciphertext>`) with no migration.
+
+### Encryption-key rotation & envelope encryption
+
+**Why deferred.** v1.8 uses a single symmetric Fernet key (`HARNESS_ENCRYPTION_KEY`) for all secrets, generated once by `setup.sh`. Rotating it means re-encrypting every `models.api_key_encrypted` / `agent_mcp_servers.auth_token_encrypted` / encrypted `app_settings` row under the new key — there is no rotation path today. Fine for solo local use.
+
+**Trigger.** The key is suspected leaked; a shared/hosted deployment needs periodic rotation; compliance mandates envelope encryption (per-secret data keys wrapped by a KMS master key).
+
+**Plan.** Add `python -m harness.setup_cli rotate-key` that takes old+new keys, decrypts-then-re-encrypts every secret column in one transaction, then swaps `HARNESS_ENCRYPTION_KEY` in the override. For envelope encryption, store a wrapped data key per row and unwrap via KMS — pairs with the pluggable-secret-backend entry above.
+
+**Schema hooks.** None — the encrypted columns already hold opaque tokens.
 
 ### Cross-tenant secret isolation
 
@@ -198,9 +266,81 @@ Supervisor prompt is updated to "always call `find_agent` first if you're unsure
 
 **Trigger.** First subscriber pays for access to an owner's agent that uses MCP servers with private auth.
 
-**Plan.** Two paths: (a) shared agents are forbidden from using non-public MCP servers (simplest); (b) per-subscriber MCP credential overrides where the subscriber supplies their own auth at subscription time. (a) for the initial sharing rollout; (b) when needed.
+**Plan.** Two paths: (a) shared agents are forbidden from using non-public MCP servers (simplest); (b) per-subscriber MCP credential overrides where the subscriber supplies their own auth at subscription time. (a) for the initial sharing rollout; (b) when needed. Note: MCP tokens are now encrypted per-agent (`agent_mcp_servers.auth_token_encrypted`, ADR-0009), so a shared agent would expose the owner's token to subscribers at runtime — (a) or (b) is required before any sharing.
 
 ---
+
+## v1.8 — DB-first configuration follow-ups
+
+### Binary skill assets
+
+**Why deferred.** `skill_assets.content` is `TEXT` (ADR-0011), matching the deepagent virtual filesystem, which is text-only. Binary assets (images, PDFs, zipped scaffolds) would need `BYTEA` + base64 in the API and a VFS that can carry bytes — scope creep with no current consumer.
+
+**Trigger.** A skill needs to ship a real binary asset, or deepagents gains binary VFS support.
+
+**Plan.** Add a `skill_assets.content_bytes BYTEA` column (or a `is_binary` flag + base64 in `content`), teach `build_skill_bundle` / the Monaco editor to round-trip base64, and gate on VFS binary support.
+
+**Schema hooks.** `skill_assets` is additive — a `BYTEA` column drops in cleanly.
+
+### Remove the transitional legacy-skills mount
+
+**Why deferred.** Migration 005 keeps a **read-only** `./backend/data/skills` volume mount (+ `HARNESS_SKILLS_ROOT` env) on the backend service for exactly one boot, so the in-container backfill (`harness.skill_import`) can see pre-005 folders. `backend/.dockerignore` keeps those folders out of the image, so the mount is the only in-container access. Leaving it one release is the safe path.
+
+**Trigger.** The first successful boot on migration 005 has run everywhere (all installs backfilled).
+
+**Plan.** Delete the `volumes:` block and `HARNESS_SKILLS_ROOT` from the backend service in `docker-compose.yml`, delete `harness.skill_import` + its lifespan call, and remove `backend/data/` from the repo. One small PR.
+
+**Schema hooks.** None.
+
+### Randomized Postgres credentials
+
+**Why deferred.** The base `docker-compose.yml` uses static `harness/harness` Postgres creds (local-only v1). Fine behind localhost; a hosted deploy should not ship default creds.
+
+**Trigger.** Any non-localhost Postgres exposure.
+
+**Plan.** Have `setup.sh` generate a random `POSTGRES_PASSWORD` into the override and thread it through `DATABASE_URI` / `DATABASE_URL` / `MEMORY_DATABASE_URL`. One-line-per-service override change.
+
+**Schema hooks.** None — all connection strings are already env-driven.
+
+---
+
+## Future — Horizontal Scale (multi-replica backend)
+
+Two entries surfaced by the 2026-07-02 architecture scalability review. Both
+are invisible in solo single-container mode and become real the moment a
+second backend replica (or an ephemeral cloud filesystem) exists.
+
+### ~~Skills storage → object storage / shared volume~~ — superseded 2026-07-16
+
+**Status.** Superseded by [ADR-0011](docs/adr/0011-skills-storage-db-only.md).
+Skills now live in Postgres (`skills.body` + `skill_assets`), not the local
+filesystem — so the multi-replica / ephemeral-filesystem problem this entry
+described is solved by the DB (shared, transactional, backed up). The
+`folder_path` column and the volume mount are gone. Object storage is no
+longer needed; if skills ever grow large binary assets, see "Binary skill
+assets" below.
+
+### Cross-replica cache invalidation (supervisor + subagent memoization)
+
+**Why deferred.** `build_supervisor` (per-user, 60s TTL) and `build_subagent`
+(per `(agent_id, version)`, 300s TTL) memoize in process memory, and agent
+CRUD calls `invalidate_supervisor` / `invalidate_subagent` in-process. With
+one replica, invalidation is exact. With N replicas, an agent edit only
+invalidates the replica that served the PATCH; the others serve the stale
+build until TTL expiry. The subagent cache mostly self-heals (it's keyed by
+version, and dispatch reads the current version from the DB), but the
+supervisor's registry of agents can lag up to its TTL.
+
+**Trigger.** Second backend replica. Until then this is a non-issue.
+
+**Plan.** Either (a) accept TTL-bounded staleness and shorten the supervisor
+TTL, documented as an SLO ("agent edits propagate within 60s"), or (b) add a
+Postgres LISTEN/NOTIFY (already in the stack — no Redis needed per ADR-0004)
+channel `cache_bust` that every replica subscribes to; agent/skill mutations
+NOTIFY with `{kind, user_id, agent_id}` and each replica evicts locally.
+(b) is ~50 lines and keeps exactness; pick it if (a)'s SLO ever bites.
+
+**Schema hooks.** None.
 
 ## Future — Cloud Deploy
 

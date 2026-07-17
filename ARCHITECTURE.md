@@ -60,12 +60,11 @@ graph TB
     end
 
     subgraph "Backend (single Docker container)"
-      LGS["LangGraph Server<br/>• supervisor + subagent runtime<br/>• custom HTTP routes for /agents, /skills, /mcps, /threads"]
-      FS["data/skills/me/...<br/>(SKILL.md folders + assets)"]
+      LGS["LangGraph Server<br/>• supervisor + subagent runtime<br/>• custom HTTP routes for /agents, /skills, /models, /mcps, /threads"]
     end
 
     subgraph "Data"
-      PG[("PostgreSQL 16<br/>• checkpoints (PostgresSaver-managed)<br/>• agent_configs, skills, agent_skills, agent_mcp_servers, agent_builtin_tools<br/>• users (1 row), subscriptions (empty in v1)<br/>• user_supervisor_settings")]
+      PG[("PostgreSQL 16<br/>• checkpoints (PostgresSaver-managed)<br/>• agent_configs, skills, skill_assets, agent_skills, agent_mcp_servers, agent_builtin_tools<br/>• models (encrypted keys), app_settings<br/>• users (1 row), subscriptions (empty in v1)<br/>• user_supervisor_settings")]
     end
 
     subgraph External
@@ -198,7 +197,7 @@ Blue = comes free with `deepagents`. White = user-defined config.
 | Auth | None for v1; NextAuth-ready schema | Solo mode = simplest possible v1 | NextAuth from v1 | Premature, slows weekend ship |
 | Observability | LangSmith | LLM-specific tracing + eval harness | OpenTelemetry-only | Loses LLM eval surface |
 | DB | PostgreSQL 16 | Checkpoints + control plane in one engine | Splitting stores | Ops complexity for no gain |
-| Default supervisor model | `claude-haiku-4-5-20251001` | Mini-class — handles dependency reasoning for parallel/sequential delegation | Nano-class (gpt-5-nano etc.) | Flakes on dependency reasoning |
+| Default supervisor model | `claude-haiku-4-5-20251001` (seeded fallback; effective model follows the install provider choice — see changelog 2026-07-16) | Mini-class — handles dependency reasoning for parallel/sequential delegation | Nano-class (gpt-5-nano etc.) | Flakes on dependency reasoning |
 | | | | Frontier (Opus, gpt-4o) | Wasted intelligence + cost on a routing job |
 
 ---
@@ -218,7 +217,7 @@ class SupervisorState(TypedDict):
 
 class SupervisorConfig(TypedDict):
     user_id: str             # = 'me' in v1
-    supervisor_model: str    # default 'claude-haiku-4-5-20251001', overridable per-user
+    supervisor_model: str    # /settings > HARNESS_SUPERVISOR_MODEL env > seeded 'claude-haiku-4-5-20251001' (changelog 2026-07-16)
 
 
 class SubagentConfig(TypedDict):
@@ -239,10 +238,13 @@ class SubagentConfig(TypedDict):
 | `users` | `id`, `email`, `created_at` | Single row in v1 (`id='me'`); future NextAuth-managed |
 | `user_supervisor_settings` | `user_id`, `supervisor_model`, `routing_prompt`, `created_at`, `updated_at` | Per-user supervisor config |
 | `agent_configs` | `id`, `owner_id`, `name`, `description`, `agent_kind` (`subagent`), `provider`, `model`, `model_params jsonb`, `system_prompt`, `visibility` (`private` v1), `require_tool_approval`, `subagent_enabled`, `version`, `created_at`, `updated_at` | The agent definition. `version` increments on edit. |
-| `skills` | `id`, `owner_id`, `name`, `description`, `version`, `folder_path`, `created_at`, `updated_at` | Filesystem path is source of truth; row is index/metadata only |
+| `skills` | `id`, `owner_id`, `name`, `description`, `version`, `body`, `created_at`, `updated_at` | DB is source of truth (ADR-0011). `body` = SKILL.md markdown. |
+| `skill_assets` | `skill_id`, `path`, `content`, `created_at`, `updated_at` | Skill asset files (text-only), PK `(skill_id, path)` |
 | `agent_skills` | `agent_id`, `skill_id`, `load_mode` (`always` \| `discoverable`) | Many-to-many |
-| `agent_mcp_servers` | `agent_id`, `name`, `url`, `auth_secret_ref`, `enabled` | `auth_secret_ref` points to env var name, never raw secret |
+| `agent_mcp_servers` | `agent_id`, `name`, `url`, `auth_token_encrypted`, `enabled` | Token Fernet-encrypted at rest (ADR-0009); never returned by the API |
 | `agent_builtin_tools` | `agent_id`, `tool_name`, `config jsonb` | `tool_name` resolves to a registered LangChain tool |
+| `models` | `id`, `owner_id`, `provider`, `model`, `api_key_encrypted`, `enabled`, `is_default`, `deployment`, `base_url` | Provider catalog + encrypted API keys (ADR-0009); source of truth. `deployment` (`local`\|`cloud`) + `base_url` are Ollama's local/cloud endpoint (migration 006). |
+| `app_settings` | `key`, `value`, `is_encrypted`, `updated_at` | General app config (owner id, ollama/memory urls, autoseed flags) — ADR-0010 |
 | `subscriptions` | `user_id`, `agent_id`, `tier`, `started_at`, `ended_at` | **Exists but empty in v1.** Forward-compat for sharing model. |
 | LangGraph-managed | `checkpoints`, `checkpoint_writes`, `checkpoint_blobs`, `threads`, `runs` | Created by `PostgresSaver.setup()` |
 
@@ -326,9 +328,9 @@ A `require_tool_approval` flag lives on each agent config. When a subagent is bu
 
 ## Skills — how they work
 
-A skill is an Anthropic-style markdown pack: a folder containing `SKILL.md` (YAML frontmatter with `name`, `description`, `version`; markdown body) plus optional asset files (`references/`, `scripts/`, etc.).
+A skill is an Anthropic-style markdown pack: a `SKILL.md` (YAML frontmatter with `name`, `description`, `version`; markdown body) plus optional asset files (`references/`, `scripts/`, etc.).
 
-**Storage.** Filesystem at `backend/data/skills/<owner_id>/<skill_id>/`. The DB holds metadata only (id, name, description, version, folder_path) — the body is read from disk at runtime. This is intentional: skills are version-controllable, editable in any IDE, and survive DB resets.
+**Storage (DB-only — ADR-0011).** The body lives in `skills.body` and asset files in the `skill_assets` table (text-only). No filesystem, no `folder_path`, no volume mount. `skill_loader.fetch_skills_for_agent` reads a skill + its assets in the subagent factory's open connection; `build_skill_bundle` is a **pure** function over the loaded skills. Existing pre-DB installs are backfilled once at boot by `harness.skill_import` (idempotent, never blocks boot).
 
 **Per-agent assignment.** A row in `agent_skills(agent_id, skill_id, load_mode)`. Two load modes:
 
@@ -337,20 +339,51 @@ A skill is an Anthropic-style markdown pack: a folder containing `SKILL.md` (YAM
 
 The discoverable mode is what scales — an agent with 50 attached skills doesn't pay the prompt-bloat cost upfront. The always mode is for foundational identity-shaping skills ("you are a fitness coach with this philosophy").
 
-**Skill CRUD.** The `/skills` control-plane routes accept POST with frontmatter + body, validate the YAML, write the folder to disk, insert the metadata row. PUT updates folder + row atomically. DELETE removes folder + row + agent_skills entries.
+**Skill CRUD.** The `/skills` control-plane routes accept POST with name/description/version/body + optional assets, insert the row + asset rows in one transaction. PATCH updates the row; omitting `assets` leaves existing assets untouched (body-only editor saves), `{}` clears them, a map replaces them — and it bumps the version of every agent that attaches the skill (lock-config-per-thread). DELETE removes the row (assets cascade).
+
+---
+
+## Configuration & secrets (ADR-0009, ADR-0010)
+
+The app is DB-first: there is **no `.env` file** and no `load_dotenv()`.
+
+- **Provider catalog + API keys** live in the `models` table. Keys are
+  Fernet-encrypted at rest (`harness.crypto`, keyed by `HARNESS_ENCRYPTION_KEY`).
+  `harness.model_registry` is the single place a model's provider is resolved (a
+  DB lookup, never a name prefix) and the single place a key is decrypted and
+  passed **explicitly** to `init_chat_model(api_key=…)` — never via `os.environ`.
+- **General app config** (owner id, ollama base url, memory server url + bearer
+  token, autoseed flags) lives in `app_settings`, read through
+  `harness.app_config` (`load_app_config()` async+cached; `current_app_config()`
+  sync for hot paths; primed once in the lifespan).
+- **Boot-only env** — the handful of values that physically can't come from the
+  DB: `DATABASE_URL`/`DATABASE_URI` (reaching the DB), `LANGSMITH_*` (read by the
+  LangGraph runtime at boot), `HARNESS_ENCRYPTION_KEY` (decrypts the DB), and the
+  memory-server boot values. In docker these come from a setup.sh-generated,
+  gitignored `docker-compose.override.yml`; for native `langgraph dev`, export
+  them in your shell.
+- **Setup** — `scripts/setup.sh` only provisions the DB (start Postgres, ensure
+  the `memory` DB, run migrations to create every table) and collects the two
+  boot-only secrets that can't come from the DB: the LangSmith key (the runtime
+  won't boot without it) and an optional memory-embeddings key. **Provider keys +
+  models are added in the app** — Settings → Models & keys (enter model id + key,
+  **Test** via `POST /providers/{provider}/test`, Save into `models`). Ollama
+  models pick a **local** (host daemon) or **cloud** (remote `base_url` + optional
+  key) deployment. Agent/supervisor model choices are hard-enforced against the
+  enabled catalog. Re-runs of setup.sh reuse the encryption key and are idempotent.
 
 ---
 
 ## MCP integration
 
-Per agent, a list in `agent_mcp_servers`: each row has `name`, `url`, `auth_secret_ref`, `enabled`. At subagent build time, we construct a `MultiServerMCPClient` from the list:
+Per agent, a list in `agent_mcp_servers`: each row has `name`, `url`, `auth_token_encrypted`, `enabled`. At subagent build time, we construct a `MultiServerMCPClient` from the list:
 
 ```python
 client = MultiServerMCPClient({
     row.name: {
         "url": row.url,
         "transport": "sse" or "streamable_http",  # detected
-        "headers": {"Authorization": f"Bearer {os.environ[row.auth_secret_ref]}"} if row.auth_secret_ref else {},
+        "headers": {"Authorization": f"Bearer {decrypt(row.auth_token_encrypted)}"} if row.auth_token_encrypted else {},
     }
     for row in mcp_rows if row.enabled
 })
@@ -359,7 +392,7 @@ tools = await client.get_tools()
 
 The tools returned go into the deepagent alongside builtin tools.
 
-**Secrets.** `auth_secret_ref` is the **name of an environment variable**, not a secret value. The backend container has env vars set; the DB only stores the reference. v1.5 may swap env-vars for a pluggable backend (Doppler / SOPS / Vault) — see `DEFERRED.md`.
+**Secrets (ADR-0009).** `auth_token_encrypted` holds the bearer token **Fernet-encrypted at rest** (`harness.crypto`, keyed by `HARNESS_ENCRYPTION_KEY`), decrypted only at build time. The API is write-only — it accepts `auth_token` on create and returns `has_auth_token`, never the value. A managed secret backend (Doppler / SOPS / Vault) is a future swap — see `DEFERRED.md`.
 
 ---
 
@@ -493,7 +526,7 @@ GET    /providers                   # list of supported providers + their models
 
 **Ollama Docker reachability.** On Mac/Windows, backend container reaches Ollama via `host.docker.internal:11434`. On Linux, needs `--add-host=host.docker.internal:host-gateway` or `network_mode: host`. Documented in README. Test-connection button in the agent form is the fastest debug path.
 
-**MCP secret leakage if shared.** When multi-user flips on, an agent owner's `auth_secret_ref` doesn't leak (it's an env var on the backend), but if an MCP server itself returns sensitive data and the agent is shared, the subscriber sees that data. Out of scope to solve in v1, but flagged as a future security concern in `DEFERRED.md`.
+**MCP secret leakage if shared.** MCP tokens are Fernet-encrypted per-agent (`agent_mcp_servers.auth_token_encrypted`). When multi-user flips on, a shared agent would decrypt and use the owner's token at runtime on the subscriber's behalf — so a shared agent must not carry a private MCP token (see `DEFERRED.md` "Cross-tenant secret isolation"). The DB dump itself is safe without `HARNESS_ENCRYPTION_KEY`.
 
 ---
 
@@ -501,10 +534,10 @@ GET    /providers                   # list of supported providers + their models
 
 **Order:**
 
-1. Postgres + migrations (`001_init.sql`)
-2. `db.py` + `models.py` (Pydantic schemas)
+1. Postgres + migrations (`001_init.sql` … `005_skills_in_db.sql`)
+2. `db.py` + `models.py` (Pydantic schemas) + `crypto.py` / `app_config.py` / `model_registry.py`
 3. `checkpoint.py` (PostgresSaver setup)
-4. `skill_loader.py` (filesystem reader, frontmatter parser, load-mode dispatcher)
+4. `skill_loader.py` (DB reader + frontmatter parser + pure load-mode dispatcher)
 5. `subagent_factory.py` (`build_subagent(config) -> CompiledGraph`)
 6. `subagent_as_tool.py` (wrap subagent as `transfer_to_*` tool)
 7. `supervisor.py` (`build_supervisor(user_id) -> CompiledGraph`)
@@ -529,6 +562,88 @@ GET    /providers                   # list of supported providers + their models
 ---
 
 ## Design changelog (post-lock)
+
+### 2026-07-16 — v1.9: Memory extraction uses the user's default model
+
+**Change.** The memory extractor's LLM call moved from the memory server
+(OpenAI-only, gated on `OPENAI_API_KEY`) into the harness
+(`harness.memory_extract`, via `model_registry`) so it runs on the user's
+**default catalog model** — any provider. The memory server now exposes
+`prepare_extraction` (guards + cursor slice + current facts) and
+`apply_extraction` (insert + supersede; still the confidence authority); the
+harness runs the LLM between them via `memory_client.trigger_extract`. No
+provider key crosses the MCP wire.
+
+**Why.** After the DB-first refactor `OPENAI_API_KEY` became optional, so the
+OpenAI-only extractor silently no-op'd — memories stopped being extracted. The
+user wanted extraction to use their configured default model. Amends ADR-0006.
+
+**Impact.** Embeddings (similarity recall) still use OpenAI — extraction is now
+model-agnostic, recall is not. The legacy in-process `extract_now` stays for the
+deferred document path / non-harness MCP clients.
+
+**Classification.** Refactor — cross-service seam change (prepare/apply split);
+no schema change.
+
+### 2026-07-16 — v1.9: Frontend-driven model config (setup.sh minimal; catalog enforced)
+
+**Change.** `scripts/setup.sh` no longer prompts for provider/model/API-key or
+calls `setup_cli apply` — it only provisions the DB (create all tables via
+migrations) + prompts once for the LangSmith key (the sole boot secret the
+langgraph-api runtime demands) + an optional memory-embeddings key. All model
+configuration moved to the frontend **Settings → Models & keys** modal: pick a
+provider, enter model id + API key, **Test** (live ping via new
+`POST /providers/{provider}/test`), then **Save** into the `models` table. New
+`harness.provider_probe` (async validators + Ollama tag lister), new
+`POST /providers/{provider}/available-models` route, and `ModelCreate`/`ModelUpdate`
+gain `deployment` + `base_url`. Ollama models carry a **local/cloud** deployment
+(migration 006): local uses the host Ollama, cloud a remote base_url + optional
+key; `model_registry.build_chat_model` resolves the exact `(provider, model)`
+row for the right endpoint. Agent creation, the test panel, and the supervisor
+model are **hard-enforced** against the enabled catalog
+(`model_registry.is_enabled`).
+
+**Why.** The owner wanted setup to only create the backend and everything about
+models/keys managed in the app, with a Test button and per-model Ollama
+local/cloud. LangSmith stays a one-time prompt because the runtime reads it from
+env at boot, before the frontend exists.
+
+**Impact.** First boot has an empty catalog; the user adds a model in Settings
+before agents/supervisor work (`seed_default_agent` skips until then). Extends
+v1.8; builds on ADR-0009 / ADR-0010.
+
+**Classification.** Refactor — additive migration 006 + endpoints + enforcement;
+no topology change.
+
+### 2026-07-16 — v1.8: DB-first configuration (zero-dotenv, encrypted keys, skills in DB)
+
+**Change.** Configuration moved out of `.env` and into Postgres. New `models`
+table (provider catalog + Fernet-encrypted API keys) and `app_settings` table;
+new `harness.crypto`, `harness.app_config`, `harness.model_registry`,
+`harness.setup_cli`, `harness.skill_import` modules; new `/models` +
+`/providers/{p}/key` control-plane routes. `agent_mcp_servers.auth_secret_ref`
+(env-var name) → `auth_token_encrypted`. Skills moved DB-only: `skills.body` +
+`skill_assets` table, `folder_path` dropped, `skill_loader` rewritten as a DB
+reader with a pure `build_skill_bundle`. `.env` / `.env.example` /
+`load_dotenv()` removed; boot-only secrets now live in a setup.sh-generated
+`docker-compose.override.yml`. `scripts/setup.sh` inverted to provision the DB
+first, then write config via `python -m harness.setup_cli apply`.
+
+**Why.** Config was triangulated across `.env`, provider-prefix heuristics, and
+a static catalog that drifted. The owner asked for a fully DB-driven,
+model-agnostic app where keys are entered once and stored (encrypted) in the DB,
+with no `.env` dependency. See [ADR-0009](docs/adr/0009-models-and-secrets-in-postgres.md),
+[ADR-0010](docs/adr/0010-zero-dotenv-db-first-setup.md),
+[ADR-0011](docs/adr/0011-skills-storage-db-only.md).
+
+**Impact.** Overturns two v1.0 locked decisions (secrets-as-env-refs;
+skills-filesystem-source-of-truth) — explicitly authorized. Provider resolution
+is now a DB lookup via `model_registry`, not a name prefix. The supervisor fails
+with "run scripts/setup.sh" if its model isn't in the catalog. Existing installs
+upgrade by re-running `./scripts/setup.sh`.
+
+**Classification.** Refactor — additive schema (migrations 004–005) + one-time
+skill backfill; caller sites rewired; topology unchanged.
 
 ### 2026-05-09 — LangChain v1 alignment
 
@@ -586,3 +701,142 @@ No DB migration. No new dependency. HITL, time travel, lock-config-per-thread, L
 **Classification.** Tweak — additive state channel + frontend components; existing flows unchanged.
 
 **Deferred.** Live token-by-token streaming inside running subagent cards (would require subgraph-namespaced `messages-tuple` filtering on the frontend). Current behavior: subagent transcript appears the moment the subagent finishes; before that, the card shows a "thinking…" shimmer.
+
+### 2026-05-21 — v1.5 Sharper Orchestration (three PRs)
+
+**Change.** Three additive features shipped together as the v1.5 phase ("Path A — Sharper Orchestration"):
+
+**PR 1: Inline Test panel (`POST /agents/test`).** New route in `backend/src/harness/control_plane/agents.py` accepts a full agent config payload (`provider`, `model`, `model_params`, `system_prompt`, `message`, optional `agent_id` to layer in saved attachments). Builds the deepagent transiently via `subagent_factory.build_transient` (wraps `_compile`, no cache, no DB write, `require_tool_approval=False`). 60-second wall-clock timeout via `asyncio.wait_for`; `init_chat_model` `ValueError`s mapped to 400. Frontend mounts a collapsible `TestPanel.tsx` at the bottom of `AgentForm.tsx` reading current form state — iterate without leaving the page.
+
+**PR 2: User-configurable sub-sub-agents.** New `agent_sub_subagents` table (migration `002_sub_subagents.sql`), PK `(agent_id, name)`, tools stored as JSONB list of builtin `REGISTRY` names, ON DELETE CASCADE to parent. CRUD endpoints under `/agents/{id}/sub-subagents` — every mutation bumps `agent_configs.version` and calls `invalidate_subagent` (matches how `agent_skills`/`agent_mcp_servers` already behave, so lock-config-per-thread treats sub-sub-agent edits as behaviour-affecting). `subagent_factory._compile` injection point now merges `default_subagents()` + DB-loaded user entries via `_merge_sub_subagents`; user names override defaults on collision (warning emitted). Frontend adds a `"sub-agents"` tab and `SubSubagents.tsx` editor with a builtin-tool multi-picker. Tool scope = builtins only for v1.5; MCP/skill scoping deferred.
+
+**PR 3: Typed inter-stage data channel.** `_SupervisorState` gains `stage_outputs: Annotated[dict[int, list[dict]], _merge_stage_outputs]`. `TaskSpecLLM` gains `depends_on_stages: list[int]`. Router prompt rewritten: rule 4 and the recipe→fitness example now tell the LLM to declare `depends_on_stages` instead of inlining the expected output. `fan_out` in `supervisor.py` reads `state["stage_outputs"]`, filters entries to the current plan's `call_id` set (so prior-turn outputs don't leak into a new-turn dispatch), then splices upstream content into the dispatched `task` body via `_splice_dependencies` (8 KB per-stage cap, `[truncated]` marker, `### <agent>` section headers, "no output" placeholder for empty stages). `run_subagent_node` writes `{stage: [{agent_name, call_id, content}]}` into `stage_outputs` alongside its existing `stage_results` write. `depends_on_stages` indices are clamped to `0 ≤ d < current_stage`; invalid ones logged and dropped (no regression vs v1.1 behaviour). Supervisor tags + metadata bumped from `supervisor:v1.1` → `supervisor:v1.5`.
+
+**Why.** Closing the three usability gaps left by v1.3:
+
+1. *Stage B was reading the router's expectation of stage A's output, not A's actual reply.* Documented limitation in `router_prompt.py:11` and the original `DEFERRED.md` entry. Brittle past 2 stages, drifts as A's behaviour diverges from the router's mental model. PR 3 fixes this with server-side splicing of real upstream content.
+2. *Every deepagent got the same two fixed helpers* (`research-agent`, `summarizer`). Single biggest ceiling on subagent depth. PR 2 makes sub-sub-agents user-configurable per parent.
+3. *Iterating on a system prompt required save → switch tab → test → switch back.* PR 1 collapses that loop to a panel below the form.
+
+**Impact.**
+
+- `backend/src/harness/models.py` — adds `TestAgentRequest`, `SubSubagentCreate`, `SubSubagentPatch`, `SubSubagent`. `SupervisorState` doc updated to mention `stage_outputs`.
+- `backend/src/harness/subagent_factory.py` — `hydrate_for_test`, `build_transient`, `_merge_sub_subagents` added. `_load_agent_full` SELECTs `agent_sub_subagents` rows. `_compile` passes merged subagents to `create_deep_agent`.
+- `backend/src/harness/control_plane/agents.py` — `test_agent` handler, four sub-sub-agent handlers, helper `_bump_agent_version_if_exists`. Routes registered (note: `/agents/test` placed before `/agents/{id}` so the literal route wins).
+- `backend/src/harness/router_prompt.py` — `TaskSpecLLM.depends_on_stages` field added; prompt rule 4 + dependent-stages example rewritten; "intentionally deferred" comment removed.
+- `backend/src/harness/supervisor.py` — `_merge_stage_outputs`, `_splice_dependencies`, `_DEP_SPLICE_CAP`. `_SupervisorState` gains `stage_outputs`. `fan_out` and `run_subagent_node` updated. Tags/metadata bumped to v1.5.
+- `backend/migrations/002_sub_subagents.sql` — new.
+- `backend/tests/test_routes.py` — `test_test_agent_validates_payload`, `test_test_agent_returns_final_message` (monkeypatches `build_transient` for happy-path without an API key), `test_sub_subagent_crud_bumps_version`.
+- `backend/tests/test_supervisor_query.py` — 5 new tests covering `_splice_dependencies` (happy path, empty stage, parallel agents, truncation) and `_merge_stage_outputs`.
+- `frontend/components/agent-form/TestPanel.tsx` — new.
+- `frontend/components/agent-form/SubSubagents.tsx` — new.
+- `frontend/components/agent-form/AgentForm.tsx` — mounts `<TestPanel />` below the form.
+- `frontend/app/agents/[id]/page.tsx` — adds `"sub-agents"` tab between `"tools"` and `"history"`.
+- `frontend/lib/control-plane.ts` — `testAgent`, `listSubSubagents`, `createSubSubagent`, `updateSubSubagent`, `deleteSubSubagent`.
+
+HITL, PostgresSaver-backed checkpointing, lock-config-per-thread snapshot, LangSmith per-agent tagging — untouched.
+
+**Classification.** Tweak — three independent additive features, no topology change, no migrations on existing tables, no breaking API change.
+
+**Deferred (still).** Strict lock-config history table (`agent_config_versions`), HITL via `HumanInTheLoopMiddleware`, semantic-search-then-delegate routing, `@agent-name` direct addressing, reasoning-stream surfacing. See `DEFERRED.md`.
+
+### 2026-05-23 — Supervisor v1.6: Ask-User HITL via builtin tool
+
+**Change.** Every subagent now gets a builtin `ask_user(question, options, allow_other, multi_select, rationale)` tool by default (`agent_configs.ask_user_enabled BOOLEAN NOT NULL DEFAULT TRUE` — migration `003_ask_user.sql`). The tool calls `langgraph.types.interrupt(...)` with `{type: "ask_user", request_id, agent, agent_id, question, options[], allow_other, multi_select, rationale}`; the frontend renders this as chip-style UI; the resume payload (`{selected[], other?}` or `{selected: ["__skip__"]}`) is rendered to a natural-language ToolMessage before the LLM sees it.
+
+Three commitments enforce "ask sparingly":
+1. Tool description teaches restraint ("use only when missing info would meaningfully change your answer", "never bundle multiple questions").
+2. An instruction block (`INSTRUCTION_BLOCK` in `backend/src/harness/tools/ask_user.py`) is appended to the subagent's system prompt when the tool is enabled — teaches *when* and *when not* to ask.
+3. Hard cap of `ASK_USER_HARD_CAP = 3` distinct asks per dispatch. Distinctness is hashed from the args so LangGraph's checkpoint replay (which re-runs the function after `interrupt(...)` returns) doesn't double-count. Past the cap, the tool short-circuits with a directive to answer.
+
+**Why.** Subagents that needed user context were dumping it as a wall of free-text questions in the final answer (e.g. movie-recommender's "tell me 3 movies you've loved, also genres you avoid, also languages, also...") — high friction, bad signal. The chat surface already has HITL machinery for `tool_approval`; reusing it with a different payload variant gives structured elicitation with no new runtime primitive. The instruction block makes future agents inherit the strategy by default — users don't have to teach every new agent to ask intelligently.
+
+**Impact.**
+
+- `backend/migrations/003_ask_user.sql` — additive column on `agent_configs`.
+- `backend/src/harness/tools/ask_user.py` — new module: tool factory, validation, normalisation, decision rendering, replay-safe counter, contextvars binding (per-dispatch identifiers), live custom events.
+- `backend/src/harness/subagent_factory.py` — injects the tool when `ask_user_enabled`; appends `INSTRUCTION_BLOCK` to system prompt; `_load_agent_full` SELECT includes the new column.
+- `backend/src/harness/subagent_dispatch.py` — wraps the astream loop in `ask_user_context(call_id, agent_name, agent_id)` so the tool reads consistent dispatch identifiers across the interrupt/resume boundary.
+- `backend/src/harness/control_plane/agents.py` — pass-through in `create_agent` INSERT + `test_agent` catches `GraphInterrupt` and returns `{kind: "ask_user", payload, elapsed_ms}` so the Test panel can preview the chips. Response shape changed from `{content, elapsed_ms}` to a discriminated union `{kind: "content" | "ask_user" | "interrupt", …}`.
+- `backend/src/harness/models.py` — `AgentConfig` / `AgentConfigCreate` / `AgentConfigUpdate` gain `ask_user_enabled`; new `ActivityEventAskedUser` TypedDict.
+- `backend/tests/test_ask_user.py` — 17 tests covering validation, normalisation, decision rendering, replay-safe hard cap, contextvars cleanup.
+- `frontend/components/chat/AskUserCard.tsx` — new: chips (single + multi-select), "Other"-inline-expands-to-input, "Skip" ghost button, read-only `preview` mode for the Test panel.
+- `frontend/components/chat/Chat.tsx` — discriminated dispatch on `payload.type`: `tool_approval` → `HitlApprovalCard`, `ask_user` → `AskUserCard`. `interruptPending` gates composer + bubble edit + empty/initial states for either variant.
+- `frontend/components/agent-form/AgentForm.tsx` — new "Allow clarifying questions" toggle (default on).
+- `frontend/components/agent-form/TestPanel.tsx` — renders `AskUserCard preview` for `kind:"ask_user"` responses.
+- `frontend/lib/control-plane.ts` — `Agent.ask_user_enabled` field; `TestAgentResponse` becomes a discriminated union; new `AskUserPayload` / `AskUserOption` types.
+- `docs/adr/0007-ask-user-hitl-via-builtin-tool.md` — full ADR.
+- `CONTEXT.md` — "Ask-User card" terminology + design rule.
+
+Locked invariants preserved: shared `PostgresSaver`, supervisor `messages` channel narrating only Human/AI(final), lock-config-per-thread snapshot, ADR-0001 panel-narrates-how-not-what, ADR-0005 per-turn supervisor state. HITL for `tool_approval` is untouched.
+
+**Classification.** Tweak — one additive column, one additive builtin tool, one additive frontend card, one toggle. No topology change, no migrations on existing tables, no breaking API change except the Test panel response shape (consumed only by `TestPanel.tsx` and `test_routes.py`, both updated).
+
+**Deferred (still relevant).** Test-panel cannot exercise multi-turn ask flows (it's one-shot — preview only). Question-history rendering inside `SubagentCard` (the ask shows up as a tool chip via the existing transcript projection, but a richer "Q: ... A: ..." block on cold load is not implemented). LangSmith-driven cadence eval (track how often the hard cap fires) is not yet a dashboard. See `DEFERRED.md`.
+
+### 2026-07-02 — Supervisor v1.7: Batched Ask-User (1–3 questions per call)
+
+**Change.** `ask_user` takes a **batch of 1–3 chip-shaped questions** in one call — `ask_user(questions[1-3], rationale)` — emitted as a single `interrupt(...)` and rendered as one card with N stacked question groups and one global Submit. Resume returns position-matched answers in one payload (`{answers: [{selected[], other?}, ...]}`). A length-1 batch is the old card. `ASK_USER_BATCH_CAP = 1` distinct batch per dispatch replaces the per-question counter; the total question budget per dispatch (≤3) is unchanged. Full contracts in [ADR-0008](docs/adr/0008-ask-user-batched-asks.md).
+
+**Why.** The v1.6 single-question rule ("never bundle") collided with real elicitation flows: the movie-recommender cold-start needs three chip-shaped answers, and three sequential interrupts feel interrogative — so the skill documented the prose workaround ("ask them as a single message"), which directly contradicted the tool's instruction block. Faced with the conflict, the model chose prose and never called the tool. Batching removes the conflict without re-opening the wall-of-questions hole (schema cap at 3, one batch per dispatch, open-ended questions still prose-only).
+
+**Impact.**
+
+- `backend/src/harness/tools/ask_user.py` — batched `_AskUserArgs` (`QuestionSpec`/`OptionSpec`), whole-batch validation with position-prefixed errors (runs before hash/counter so rejects don't consume budget), emit-order batch hashing for the replay-safe `request_id`, `_render_decision` over `answers[]` (multi-line "User answers:" tool result), `INSTRUCTION_BLOCK` rewritten to the batch-only-when-correct rules, LangSmith observability fields (`batch_size`, `had_other_enabled`, `had_multi_select`).
+- `backend/src/harness/models.py` — `ActivityEventAskedUser` carries `questions[]`/`answers[]` (new `AskedQuestion`/`AnswerEntry` TypedDicts); top-level `question`/`options`/`allow_other`/`multi_select`/`selected`/`other_text` removed. One event per batch.
+- `backend/tests/test_ask_user.py` — rewritten to batch shape (24 tests). `backend/tests/test_routes.py` — new integration test: `POST /agents/test` catches `GraphInterrupt` and surfaces the batched payload.
+- `frontend/components/chat/AskUserCard.tsx` — multi-question renderer: per-question state machine (`untouched | selected | other | skip`), per-question Skip ghost, global Submit disabled until every question is answered or skipped (label flips to "Answer all questions (N of M)"). Length-1 batches render identically to the v1.6 card (single-select chip pick auto-submits).
+- `frontend/components/chat/Chat.tsx` — type guard split into batched (`questions[]`) vs legacy (`question`) shapes; a legacy-shaped payload (backend older than the bundle) renders an inline restart-required card in the AskUser slot with the composer gated, instead of silently not mounting.
+- `frontend/lib/control-plane.ts` — `AskUserPayload` becomes the batched shape (+ `AskUserQuestion`); Test-panel preview flows through the same card component unchanged.
+- `backend/data/skills/me/<movie>/SKILL.md` — cold-start rewritten: one 3-question `ask_user` batch (avoid-genres, languages, stretch tolerance) + a prose line for loved-titles. The "ask as a single message" workaround is gone; skill version bumped to 1.1.0.
+- `DEFERRED.md` — v1.7 shipped row; new "Horizontal Scale" section (skills → object storage, cross-replica cache invalidation) from the 2026-07-02 scalability review.
+
+Locked invariants preserved: shared `PostgresSaver`, interrupt/resume as the only HITL primitive, lock-config-per-thread (tool-shape change — no agent column, no version cascade), sub-sub-agents still excluded from `ask_user`, supervisor `messages` channel narrating only Human/AI(final).
+
+**Classification.** Tweak — tool-schema + payload-contract change behind the same tool name and interrupt type. No DB migration, no topology change. Wire-protocol break between chat UI and harness backend is absorbed by shipping both sides together + the legacy-shape fallback card.
+
+**Deferred (still relevant).** Question-history Q&A block in `SubagentCard`, multi-turn ask flow in the Test panel, LangSmith ask-cadence eval — see `DEFERRED.md` v1.7 section.
+
+### 2026-07-16 — Provider-choice setup: verified keys + supervisor model bootstrap
+
+**Change.** `scripts/setup.sh` no longer hard-requires an Anthropic key. It asks which model provider powers the harness (Anthropic / OpenAI / Ollama), collects only that provider's key, **verifies it with a live API ping before anything slow runs** (Anthropic `GET /v1/models`, OpenAI `GET /v1/models`, LangSmith `GET /api/v1/sessions?limit=1`; Ollama is checked via `GET /api/tags` with an offer to `ollama pull` the chosen model), and writes `HARNESS_SUPERVISOR_MODEL` into `.env` (Haiku 4.5 / `gpt-4o-mini` / the chosen Ollama model). Backend-side, supervisor model resolution becomes: **UI choice (`user_supervisor_settings`) > `HARNESS_SUPERVISOR_MODEL` env > seeded default** — the env var applies only while the DB row still holds the migration-seeded `claude-haiku-4-5-20251001`, so a `/settings` PATCH permanently wins. Ollama-backed supervisors (and the thread-title model) now pass `base_url = OLLAMA_BASE_URL`, fixing a latent bug where the supervisor would have dialed `localhost:11434` inside the container.
+
+**Why.** Self-setup evaluation (docs/reviews/2026-07-16) — the two highest-friction install failures were (a) forcing an Anthropic account on users who wanted OpenAI or local Ollama, and (b) key validity discovered only after the ~10-minute first build as a cryptic runtime crash. Validating up front with a green tick turns both into instant, actionable prompts.
+
+**Impact.**
+
+- `scripts/setup.sh` — provider menu, `check_http_auth` validator (0 = 200, 1 = 401/403 → re-prompt, 2 = inconclusive → warn and continue), `require_verified_key` / `optional_verified_key`, Ollama reachability + pull flow, `HARNESS_SUPERVISOR_MODEL` write, re-run re-verifies existing keys.
+- `backend/src/harness/config.py` — `BOOTSTRAP_SUPERVISOR_MODEL` constant + `resolve_supervisor_model(stored)` helper encoding the precedence rule.
+- `backend/src/harness/supervisor.py` — `_load_supervisor_settings` applies the resolver; `init_chat_model` passes `base_url` for Ollama-provider supervisors (parity with `subagent_factory._build_model`).
+- `backend/src/harness/control_plane/settings.py` — `GET /settings/supervisor` reports the *effective* model so the UI shows what actually runs.
+- `backend/src/harness/control_plane/threads.py` — `_title_model` honours `HARNESS_SUPERVISOR_MODEL` first (an OpenAI/Ollama-only install titles threads with the provider it has), then the existing key-based fallbacks.
+- `backend/tests/test_config.py` — 4 tests for the precedence rule.
+- `README.md` — quick start, provider-keys, and supervisor-model sections rewritten around the choice flow.
+
+Locked invariants preserved: `claude-haiku-4-5-20251001` remains the seeded default and the recommended path; `user_supervisor_settings.supervisor_model` remains the per-user override surface (env is bootstrap-only sugar in front of it); no schema change; env-var-only secrets unchanged.
+
+**Classification.** Tweak — no migration, no topology change; one setup-script rewrite plus a resolution helper threaded through three call sites.
+
+**Deferred (still relevant).** Non-interactive installs still default to Anthropic when `HARNESS_SUPERVISOR_MODEL` is unset. If the user PATCHes the supervisor model back to exactly the seeded default, the env override re-engages (accepted edge). Routing-quality guardrail for small Ollama supervisor models (structured-output `PlanLLM` reliability) is untested — candidate for the LangSmith routing eval.
+
+### 2026-07-16 — Default agent + agent-form defaults follow the provider choice
+
+**Change.** The install-time provider preference now flows into agent creation, in two places. (1) **First-boot seed:** on lifespan startup (after migrations), `harness/seed.py::seed_default_agent()` inserts a `general-assistant` agent iff the owner has zero agents — provider + model from `default_provider_and_model()` (i.e. `HARNESS_SUPERVISOR_MODEL`, falling back to the seeded Haiku default), routing-friendly description, `subagent_enabled=TRUE`. Gated by `HARNESS_AUTOSEED_AGENT` (default `true`; set `false` once you've curated agents — same semantics as the memory-server's `MEMORY_AUTOSEED_IF_EMPTY`). Seeding never fails the boot (logged warning on error). (2) **Agent form:** `GET /providers` marks the chosen provider `is_default: true` with `default_model` (also moved to `models[0]`, covering custom Ollama models absent from the static catalog); the new-agent form pre-selects that provider/model instead of hardcoded `anthropic`/Haiku, without clobbering touched fields.
+
+**Why.** Follow-through on the provider-choice setup (previous entry): an OpenAI- or Ollama-only install previously booted into an empty roster and a form defaulting to a provider with no key. Now first boot lands on a working agent on the provider the user actually configured — the "empty-state cliff" fix from the 2026-07-16 self-setup evaluation.
+
+**Impact.**
+
+- `backend/src/harness/config.py` — `default_provider_and_model()` (maps model name → `Provider`-enum value).
+- `backend/src/harness/seed.py` — new module: idempotent default-agent seed (`ON CONFLICT (owner_id, name) DO NOTHING`).
+- `backend/src/harness/control_plane/app.py` — lifespan calls `seed_default_agent()` after migrations.
+- `backend/src/harness/control_plane/settings.py` — `/providers` entries gain `is_default` / `default_model`; default model reordered to `models[0]`.
+- `frontend/lib/control-plane.ts` — `ProviderInfo.is_default?` / `.default_model?`.
+- `frontend/components/agent-form/AgentForm.tsx` — new-agent defaults from the `is_default` provider, applied only while the provider/model fields are untouched.
+- `backend/tests/test_config.py` — 4 tests for the provider/model pair; `backend/tests/test_routes.py` — `/providers` default-flag test.
+
+Locked invariants preserved: agents remain plain `agent_configs` rows (the seed is deletable/editable like any user-created agent, versioned per lock-config-per-thread); `/providers` change is additive (existing consumers unaffected); no schema change.
+
+**Classification.** Tweak — one additive module, one additive endpoint field, one form default. No migration, no topology change.
+
+**Deferred (still relevant).** The seed re-appears if the user deletes every agent while `HARNESS_AUTOSEED_AGENT` stays `true` (documented, memory-server parity). A richer first-run wizard (guided key status → create-agent flow in the UI) remains the fuller fix per the self-setup evaluation.

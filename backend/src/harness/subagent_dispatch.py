@@ -34,6 +34,7 @@ from langsmith import tracing_context
 
 from harness.logging_setup import get_logger
 from harness.subagent_factory import SubagentBuild
+from harness.tools.ask_user import ask_user_context
 
 try:  # writer is only available inside a LangGraph node context
     from langgraph.config import get_stream_writer as _get_stream_writer
@@ -207,7 +208,12 @@ async def invoke_subagent(
     seen_tool_call_ids: set[str] = set()
     final_state: dict[str, Any] = {}
 
-    with tracing_context(project_name=project, tags=tags, metadata=metadata):
+    with (
+        tracing_context(project_name=project, tags=tags, metadata=metadata),
+        # Bind contextvars the ask_user tool reads. Re-bound on resume because
+        # invoke_subagent re-enters from the top after Command(resume=...).
+        ask_user_context(call_id=call_id, agent_name=build.name, agent_id=build.id),
+    ):
         astream_iter: Any = build.graph.astream(
             {"messages": [HumanMessage(content=task)]},
             config=child_cfg,
@@ -251,23 +257,6 @@ async def invoke_subagent(
 # ---------------------------------------------------------------------------
 
 
-def _chunk_text(content: Any) -> str:
-    if isinstance(content, str):
-        return content
-    if isinstance(content, list):
-        parts: list[str] = []
-        for p_any in content:  # type: ignore[reportUnknownVariableType]
-            p: Any = p_any
-            if isinstance(p, str):
-                parts.append(p)
-            elif isinstance(p, dict):
-                t: Any = p.get("text")
-                if isinstance(t, str):
-                    parts.append(t)
-        return "".join(parts)
-    return ""
-
-
 def _emit_message_chunk(
     writer: Any,
     payload: Any,
@@ -275,34 +264,15 @@ def _emit_message_chunk(
     call_id: str,
     seen_tool_call_ids: set[str],
 ) -> None:
-    """Translate a (chunk, metadata) tuple from astream into custom events.
+    """Translate a (chunk, metadata) tuple from astream into tool-call events.
 
-    Only emits while a writer is available (i.e. we're inside a parent node
-    whose stream the user is listening to). When invoked outside that context
-    we still iterate the stream — we just don't broadcast deltas.
+    Per ADR-0001 the panel narrates *how*, not *what*: subagent text deltas
+    are deliberately dropped. We still iterate the stream so tool calls get
+    surfaced as ``subagent_tool_call`` custom events.
     """
     if writer is None or not isinstance(payload, tuple) or len(payload) < 1:
         return
     chunk: Any = payload[0]
-    md_raw: Any = payload[1] if len(payload) > 1 else None
-    metadata: dict[str, Any] = md_raw if isinstance(md_raw, dict) else {}
-
-    delta: str = _chunk_text(getattr(chunk, "content", ""))
-    if delta:
-        try:
-            writer(
-                {
-                    "kind": "subagent_chunk",
-                    "call_id": call_id,
-                    "agent_name": build.name,
-                    "agent_id": build.id,
-                    "delta": delta,
-                    "node": metadata.get("langgraph_node"),
-                }
-            )
-        except Exception:  # pragma: no cover - writer must never break the run
-            pass
-
     raw_calls: Any = getattr(chunk, "tool_calls", None) or []
     if not isinstance(raw_calls, list):
         return

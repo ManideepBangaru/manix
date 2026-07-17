@@ -55,6 +55,7 @@ class AgentConfig(BaseModel):
     system_prompt: str = ""
     visibility: Visibility = Visibility.private
     require_tool_approval: bool = False
+    ask_user_enabled: bool = True
     subagent_enabled: bool = True
     version: int = 1
     created_at: datetime
@@ -70,6 +71,7 @@ class AgentConfigCreate(BaseModel):
     system_prompt: str = ""
     visibility: Visibility = Visibility.private
     require_tool_approval: bool = False
+    ask_user_enabled: bool = True
     subagent_enabled: bool = True
 
 
@@ -82,6 +84,7 @@ class AgentConfigUpdate(BaseModel):
     system_prompt: str | None = None
     visibility: Visibility | None = None
     require_tool_approval: bool | None = None
+    ask_user_enabled: bool | None = None
     subagent_enabled: bool | None = None
 
 
@@ -91,7 +94,7 @@ class Skill(BaseModel):
     name: str
     description: str
     version: str
-    folder_path: str
+    body: str = ""  # markdown body of SKILL.md (sans frontmatter); omitted from list
     created_at: datetime
     updated_at: datetime
 
@@ -102,6 +105,16 @@ class SkillCreate(BaseModel):
     version: str = "1.0.0"
     body: str  # raw markdown body of SKILL.md (sans frontmatter)
     assets: dict[str, str] = Field(default_factory=dict)  # relative_path -> text content
+
+
+class SkillUpdate(BaseModel):
+    name: str
+    description: str
+    version: str = "1.0.0"
+    body: str
+    # None = leave assets untouched (e.g. a body-only save from the editor);
+    # {} = clear all assets; a dict = full replace. See ADR-0011 / skills.py.
+    assets: dict[str, str] | None = None
 
 
 class AgentSkillAssignment(BaseModel):
@@ -115,21 +128,121 @@ class AgentMcpServer(BaseModel):
     agent_id: UUID
     name: str
     url: str
-    auth_secret_ref: str | None = None
+    has_auth_token: bool = False
     enabled: bool = True
 
 
 class AgentMcpServerCreate(BaseModel):
     name: str
     url: str
-    auth_secret_ref: str | None = None
+    auth_token: str | None = None  # write-only; encrypted at rest (ADR-0009)
     enabled: bool = True
+
+
+# ---------------------------------------------------------------------------
+# Model catalog (the `models` table) — API payloads
+# ---------------------------------------------------------------------------
+
+
+class ModelCreate(BaseModel):
+    provider: Provider
+    model: str
+    api_key: str | None = None  # write-only; encrypted at rest
+    enabled: bool = True
+    deployment: str | None = None  # 'local' | 'cloud' (Ollama)
+    base_url: str | None = None  # cloud / custom endpoint (not a secret)
+
+
+class ModelUpdate(BaseModel):
+    enabled: bool | None = None
+    api_key: str | None = None  # write-only
+    is_default: bool | None = None
+    deployment: str | None = None
+    base_url: str | None = None
+
+
+class ProviderKeyUpdate(BaseModel):
+    api_key: str  # write-only; fans out to all of the provider's models
+
+
+class ProviderTestRequest(BaseModel):
+    api_key: str | None = None
+    model: str | None = None
+    deployment: str | None = None  # 'local' | 'cloud' (Ollama)
+    base_url: str | None = None
+
+
+class ProviderModelsRequest(BaseModel):
+    deployment: str | None = None
+    base_url: str | None = None
+    api_key: str | None = None
 
 
 class AgentBuiltinTool(BaseModel):
     agent_id: UUID
     tool_name: str
     config: dict[str, Any] = Field(default_factory=dict)
+
+
+class SubSubagentCreate(BaseModel):
+    """User-defined deepagent helper attached to a parent agent.
+
+    Tool names must resolve through ``harness.tools.builtin.REGISTRY`` (web_search,
+    python_exec, http_get for v1.5). Unknown names are silently skipped at
+    compile time — see ``resolve_builtin_tools``.
+    """
+
+    name: str
+    description: str
+    system_prompt: str
+    tools: list[str] = Field(default_factory=list)
+
+
+class SubSubagentPatch(BaseModel):
+    description: str | None = None
+    system_prompt: str | None = None
+    tools: list[str] | None = None
+
+
+class SubSubagent(BaseModel):
+    agent_id: UUID
+    name: str
+    description: str
+    system_prompt: str
+    tools: list[str] = Field(default_factory=list)
+
+
+class TestAgentRequest(BaseModel):
+    """Payload for POST /agents/test — runs an unsaved config in isolation.
+
+    If ``agent_id`` is set, the saved skills/MCPs/builtins for that agent are
+    layered in; the four core fields below override whatever's persisted. If
+    ``agent_id`` is null the run uses no attachments.
+    """
+
+    agent_id: UUID | None = None
+    provider: Provider
+    model: str
+    model_params: dict[str, Any] = Field(default_factory=dict)
+    system_prompt: str
+    message: str
+
+
+class GenerateAgentPromptRequest(BaseModel):
+    """Payload for POST /generate/agent-prompt.
+
+    Takes the rough description the user typed and asks the owner's DEFAULT
+    catalog model to draft a routing description + a full system prompt.
+    """
+
+    name: str = ""
+    description: str
+
+
+class GenerateSkillRequest(BaseModel):
+    """Payload for POST /generate/skill — draft a whole SKILL.md from a hint."""
+
+    description: str
 
 
 class SupervisorSettings(BaseModel):
@@ -145,19 +258,24 @@ class SupervisorSettings(BaseModel):
 
 
 class SupervisorState(TypedDict, total=False):
-    """Supervisor v1.2 (Router-Plan-Dispatch + Activity Timeline) graph state.
+    """Supervisor v1.5 (Router-Plan-Dispatch + Activity Timeline + Typed inter-stage) graph state.
 
     - ``messages``: the only channel rendered as chat bubbles by the UI. Only
       ``chitchat`` and ``emit_final`` append here. Subagent internals never
       land here (they live under ``checkpoint_ns = sub:<agent>:<call_id>``).
     - ``plan``: serialized router decision. ``stages`` is a list of stages
-      (sequential); each stage is a list of ``{agent_name, task, call_id}``
-      tasks (parallel within the stage). ``call_id`` is sealed at router
-      time so HITL resume reuses the same subagent checkpoint namespace.
+      (sequential); each stage is a list of ``{agent_name, task, call_id,
+      depends_on_stages}`` tasks (parallel within the stage). ``call_id`` is
+      sealed at router time so HITL resume reuses the same subagent
+      checkpoint namespace.
     - ``stage_index``: which stage is currently dispatching.
     - ``stage_results``: accumulates ``{agent_name, agent_id, content,
       call_id, stage, transcript}`` across all stages. Reducer = list
       concat. Read by ``emit_final`` to build the verbatim passthrough.
+    - ``stage_outputs``: per-stage map ``{stage_index: [{agent_name, call_id,
+      content}]}``. Populated by each ``run_subagent`` Send. Read by
+      ``fan_out`` to splice upstream outputs into a downstream task at
+      dispatch when its ``depends_on_stages`` is non-empty.
     - ``activity_log``: append-only structured timeline of how the team
       answered each turn. Rendered as a collapsible card under each
       assistant message. See ``ActivityEvent`` below.
@@ -167,6 +285,7 @@ class SupervisorState(TypedDict, total=False):
     plan: dict[str, Any] | None
     stage_index: int
     stage_results: list[dict[str, Any]]
+    stage_outputs: dict[int, list[dict[str, Any]]]
     activity_log: list[dict[str, Any]]
 
 
@@ -246,6 +365,48 @@ class ActivityEventChitchatReplied(TypedDict):
     ts: str
     message_id: str
     mode: Literal["chitchat"]
+
+
+class AskedQuestion(TypedDict):
+    """One question inside an ask_user batch (ADR-0008)."""
+
+    question: str
+    options: list[dict[str, Any]]
+    allow_other: bool
+    multi_select: bool
+
+
+class AnswerEntry(TypedDict, total=False):
+    """One position-matched answer inside an ask_user resume payload."""
+
+    selected: list[str]
+    other: str | None
+
+
+class ActivityEventAskedUser(TypedDict, total=False):
+    """A subagent paused to ask a batch of chip-style clarifying questions.
+
+    Emitted as a live custom event by the ``ask_user`` builtin tool (see
+    ``harness.tools.ask_user``). One event per batch — a batch is one HITL
+    pause-resume cycle (one ``interrupt(...)``, one ``Command(resume=...)``).
+    The ask itself is also captured in the subagent's ``transcript`` (carried
+    back inside ``subagent_finished``) so cold loads + time-travel render the
+    Q&A the same as a live turn.
+
+    Populated fields differ by lifecycle stage:
+      - On interrupt: kind/ts/call_id/agent_*/request_id/questions/rationale
+      - On resume (separate event): kind/ts/call_id/agent_*/request_id/answers
+    """
+
+    kind: Literal["subagent_asked_user", "subagent_user_responded"]
+    ts: str
+    call_id: str
+    agent_name: str
+    agent_id: str
+    request_id: str
+    questions: list[AskedQuestion]
+    rationale: str
+    answers: list[AnswerEntry]
 
 
 class SupervisorConfigurable(TypedDict, total=False):

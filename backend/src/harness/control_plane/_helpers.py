@@ -12,12 +12,12 @@ from pydantic import BaseModel, ValidationError
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 
-from harness.config import get_settings
+from harness.app_config import current_app_config
 
 
 def current_user_id(request: Request) -> str:
-    """v1: solo mode — owner from env. v2: replace with NextAuth session lookup."""
-    return request.headers.get("X-Harness-User") or get_settings().owner_id
+    """v1: solo mode — owner from app_settings. v2: NextAuth session lookup."""
+    return request.headers.get("X-Harness-User") or current_app_config().owner_id
 
 
 class _Encoder(json.JSONEncoder):

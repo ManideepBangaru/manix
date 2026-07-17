@@ -1,25 +1,29 @@
-"""Skill folder reader + load-mode dispatch.
+"""Skill reader (DB-backed) + load-mode dispatch.
 
-A skill is a folder under ``data/skills/<owner_id>/<skill_id>/`` containing:
-  - SKILL.md  : YAML frontmatter (name, description, version) + markdown body
-  - optional asset files / sub-folders (references/, scripts/, …)
+Skills live entirely in Postgres now (ADR-0011): the markdown body in
+``skills.body`` and any asset files as ``skill_assets`` rows. This module
+reads them and turns an agent's attached skills into what the deepagent
+factory needs.
 
 Two load modes (per ``agent_skills.load_mode``):
   - ``always``       : body appended to deepagent instructions; assets preloaded into VFS
   - ``discoverable`` : registered as ``load_skill_<name>`` tool; body+assets fetched on call
+
+``build_skill_bundle`` is a pure function over already-loaded skills — no I/O —
+so the subagent factory fetches once (in its open connection) and composes
+without further round-trips.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from pathlib import Path
 from typing import Any
 
 import yaml
 from langchain_core.tools import StructuredTool
 from pydantic import BaseModel
-
-from harness.config import get_settings
+from sqlalchemy import text
+from sqlalchemy.ext.asyncio import AsyncConnection
 
 
 @dataclass
@@ -31,76 +35,89 @@ class LoadedSkill:
     assets: dict[str, str] = field(default_factory=dict)  # relative path -> text contents
 
 
-def _skill_dir(owner_id: str, skill_id: str) -> Path:
-    return get_settings().skills_root / owner_id / skill_id
+# ---------------------------------------------------------------------------
+# DB readers
+# ---------------------------------------------------------------------------
 
 
-def write_skill_folder(
-    owner_id: str,
-    skill_id: str,
-    *,
-    name: str,
-    description: str,
-    version: str,
-    body: str,
-    assets: dict[str, str] | None = None,
-) -> Path:
-    """Persist a skill to disk. Filesystem is the source of truth."""
-    folder = _skill_dir(owner_id, skill_id)
-    folder.mkdir(parents=True, exist_ok=True)
-    frontmatter = yaml.safe_dump(
-        {"name": name, "description": description, "version": version},
-        sort_keys=False,
-    )
-    skill_md = f"---\n{frontmatter}---\n\n{body.lstrip()}\n"
-    (folder / "SKILL.md").write_text(skill_md, encoding="utf-8")
-
-    for rel, content in (assets or {}).items():
-        target = folder / rel
-        if not target.resolve().is_relative_to(folder.resolve()):
-            raise ValueError(f"asset path escapes skill folder: {rel}")
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(content, encoding="utf-8")
-    return folder
-
-
-def delete_skill_folder(owner_id: str, skill_id: str) -> None:
-    folder = _skill_dir(owner_id, skill_id)
-    if not folder.exists():
-        return
-    for child in sorted(folder.rglob("*"), reverse=True):
-        if child.is_file():
-            child.unlink()
-        elif child.is_dir():
-            child.rmdir()
-    folder.rmdir()
-
-
-def load_skill(owner_id: str, skill_id: str) -> LoadedSkill:
-    folder = _skill_dir(owner_id, skill_id)
-    skill_md = folder / "SKILL.md"
-    if not skill_md.exists():
-        raise FileNotFoundError(f"SKILL.md missing at {skill_md}")
-    raw = skill_md.read_text(encoding="utf-8")
-
-    name, description, version, body = _parse_frontmatter(raw)
-
-    assets: dict[str, str] = {}
-    for path in folder.rglob("*"):
-        if not path.is_file() or path.name == "SKILL.md":
-            continue
-        rel = str(path.relative_to(folder))
-        try:
-            assets[rel] = path.read_text(encoding="utf-8")
-        except UnicodeDecodeError:
-            # binary asset — skip; deepagent VFS is text-only
-            continue
+async def fetch_skill(conn: AsyncConnection, owner_id: str, skill_id: str) -> LoadedSkill:
+    """Load a single skill (body + assets). Raises LookupError if absent."""
+    row = (
+        await conn.execute(
+            text(
+                "SELECT name, description, version, body "
+                "FROM skills WHERE id = :id AND owner_id = :u"
+            ),
+            {"id": skill_id, "u": owner_id},
+        )
+    ).mappings().first()
+    if row is None:
+        raise LookupError(f"skill {skill_id} not found for owner {owner_id}")
+    assets = await _fetch_assets(conn, [skill_id])
     return LoadedSkill(
-        name=name, description=description, version=version, body=body, assets=assets
+        name=row["name"],
+        description=row["description"],
+        version=row["version"],
+        body=row["body"],
+        assets=assets.get(skill_id, {}),
     )
 
 
-def _parse_frontmatter(raw: str) -> tuple[str, str, str, str]:
+async def fetch_skills_for_agent(
+    conn: AsyncConnection, agent_id: str
+) -> list[tuple[LoadedSkill, str]]:
+    """Return ``[(skill, load_mode)]`` for every skill attached to an agent."""
+    rows = (
+        await conn.execute(
+            text(
+                "SELECT s.id::text AS id, s.name, s.description, s.version, "
+                "s.body, a.load_mode "
+                "FROM agent_skills a JOIN skills s ON s.id = a.skill_id "
+                "WHERE a.agent_id = :id ORDER BY s.name"
+            ),
+            {"id": agent_id},
+        )
+    ).mappings().all()
+    if not rows:
+        return []
+    assets = await _fetch_assets(conn, [r["id"] for r in rows])
+    result: list[tuple[LoadedSkill, str]] = []
+    for r in rows:
+        skill = LoadedSkill(
+            name=r["name"],
+            description=r["description"],
+            version=r["version"],
+            body=r["body"],
+            assets=assets.get(r["id"], {}),
+        )
+        result.append((skill, r["load_mode"]))
+    return result
+
+
+async def _fetch_assets(
+    conn: AsyncConnection, skill_ids: list[str]
+) -> dict[str, dict[str, str]]:
+    if not skill_ids:
+        return {}
+    rows = (
+        await conn.execute(
+            text(
+                "SELECT skill_id::text AS skill_id, path, content "
+                "FROM skill_assets WHERE skill_id::text = ANY(:ids)"
+            ).bindparams(ids=skill_ids),
+        )
+    ).mappings().all()
+    out: dict[str, dict[str, str]] = {}
+    for r in rows:
+        out.setdefault(r["skill_id"], {})[r["path"]] = r["content"]
+    return out
+
+
+def parse_frontmatter(raw: str) -> tuple[str, str, str, str]:
+    """Parse a SKILL.md string → (name, description, version, body).
+
+    Retained for the one-time legacy folder backfill (harness.skill_import).
+    """
     if not raw.startswith("---"):
         raise ValueError("SKILL.md must start with YAML frontmatter (---)")
     parts = raw.split("---", 2)
@@ -139,16 +156,13 @@ class _LoadSkillArgs(BaseModel):
     pass  # discoverable load takes no args — invoking the tool is the trigger
 
 
-def build_skill_bundle(
-    owner_id: str,
-    assignments: list[tuple[str, str]],  # (skill_id, load_mode)
-) -> SkillBundle:
+def build_skill_bundle(assignments: list[tuple[LoadedSkill, str]]) -> SkillBundle:
+    """Pure: compose already-loaded skills into a bundle (no DB access)."""
     appendix_parts: list[str] = []
     initial_files: dict[str, str] = {}
     tools: list[StructuredTool] = []
 
-    for skill_id, load_mode in assignments:
-        skill = load_skill(owner_id, skill_id)
+    for skill, load_mode in assignments:
         if load_mode == "always":
             appendix_parts.append(_render_always(skill))
             for rel, content in skill.assets.items():

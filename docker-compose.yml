@@ -11,6 +11,9 @@
 #              frontend env (NEXT_PUBLIC_API_URL=http://localhost:2024) works
 #              unchanged.
 #   frontend   Next.js 15 chat + admin
+#   memory-server  Standalone MCP memory server (apps/memory-server). Owns
+#                  Tiers 2–4 of the memory architecture. See
+#                  docs/adr/0001-memory-as-standalone-mcp-server.md.
 #
 # Why Redis?
 #   `langgraph dev` is in-mem only and does not need it. The production
@@ -20,11 +23,28 @@
 #
 # Ollama lives on the host; the backend reaches it via host.docker.internal.
 # On Linux see the `extra_hosts` block below.
+#
+# `name: manix` pins the compose project so worktrees (different folder
+# names) share the same containers, networks, and named volumes as the main
+# checkout. Without it, each worktree would spin up parallel postgres/redis
+# instances and fight for port 5432.
 # =============================================================================
+
+name: manix
 
 services:
   postgres:
-    image: postgres:16-alpine
+    # Step 2 swaps to pgvector/pgvector:pg16 — same Postgres 16 line, ships
+    # the `vector` extension out of the box (plan D8). The previous
+    # postgres:16-alpine image was musl-based; this one is glibc-based, so
+    # an *existing* pgdata volume initialised under alpine MUST be reset:
+    #     docker compose down -v
+    # On a fresh volume, ops/postgres/postgres-init.sh creates the `memory`
+    # database AND enables the vector extension in it.
+    # Migration 002_document_interactions.sql also CREATEs the extension
+    # defensively for pre-existing memory DBs that were created before the
+    # init-script hook landed.
+    image: pgvector/pgvector:pg16
     environment:
       POSTGRES_USER: harness
       POSTGRES_PASSWORD: harness
@@ -33,6 +53,11 @@ services:
       - "5432:5432"
     volumes:
       - pgdata:/var/lib/postgresql/data
+      # Initdb scripts run only on a fresh volume. Creates the `memory`
+      # database alongside `harness` so a clean `docker compose up` is
+      # self-bootstrapping. For existing volumes, create the DB manually:
+      #   docker exec manix-postgres-1 psql -U harness -d harness -c "CREATE DATABASE memory"
+      - ./ops/postgres/postgres-init.sh:/docker-entrypoint-initdb.d/10-init-memory.sh:ro
     healthcheck:
       test: ["CMD", "pg_isready", "-U", "harness"]
       interval: 5s
@@ -56,8 +81,10 @@ services:
         condition: service_healthy
       redis:
         condition: service_healthy
-    env_file:
-      - ./.env
+    # No env_file — application config lives in Postgres (ADR-0010). The
+    # boot-only secrets (HARNESS_ENCRYPTION_KEY, LANGSMITH_*) are injected by
+    # the setup.sh-generated docker-compose.override.yml. A missing override
+    # means the app isn't set up: run ./scripts/setup.sh.
     environment:
       # LangGraph production runtime canonical env names. DATABASE_URI is
       # used by the LangGraph server itself for thread/run/checkpoint
@@ -66,18 +93,19 @@ services:
       DATABASE_URI: postgres://harness:harness@postgres:5432/harness?sslmode=disable
       DATABASE_URL: postgresql://harness:harness@postgres:5432/harness
       REDIS_URI: redis://redis:6379
-      OLLAMA_BASE_URL: http://host.docker.internal:11434
-      HARNESS_OWNER_ID: ${HARNESS_OWNER_ID:-me}
-      LANGSMITH_API_KEY: ${LANGSMITH_API_KEY:-}
-      LANGSMITH_TRACING: ${LANGSMITH_TRACING:-true}
-      LANGSMITH_PROJECT: ${LANGSMITH_PROJECT:-harness-me}
+      # LEGACY (migration 005): lets the one-time skill backfill find pre-005
+      # skill folders via the read-only mount below. Remove with the mount
+      # after the first successful boot on 005 (see DEFERRED.md).
+      HARNESS_SKILLS_ROOT: /deps/harness/data/skills
     ports:
       # Map host :2024 → container :8000 so the frontend's existing
       # NEXT_PUBLIC_API_URL keeps working.
       - "2024:8000"
     volumes:
-      # Persist user-authored skill folders across container restarts.
-      - ./backend/data/skills:/deps/harness/data/skills
+      # LEGACY one-boot skill import (migration 005): read-only so the
+      # in-container backfill can see pre-005 skill folders. Delete this block
+      # (and HARNESS_SKILLS_ROOT above) after the first boot on 005.
+      - ./backend/data/skills:/deps/harness/data/skills:ro
     extra_hosts:
       # Required on Linux to reach the host's Ollama. No-op on Mac/Windows.
       - "host.docker.internal:host-gateway"
@@ -87,6 +115,46 @@ services:
       timeout: 3s
       retries: 30
       start_period: 30s
+
+  memory-server:
+    # ADR-0001: standalone MCP server, separate process from the harness. Runs
+    # on :8765 (FastMCP streamable HTTP at /mcp). Bearer-auth from env; the
+    # owner_user_id is derived from the token, never from tool args.
+    build:
+      context: ./apps/memory-server
+      dockerfile: Dockerfile
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      MEMORY_DATABASE_URL: postgresql://harness:harness@postgres:5432/memory
+      MEMORY_SERVER_HOST: 0.0.0.0
+      MEMORY_SERVER_PORT: "8765"
+      # Bearer token + OpenAI key are supplied by docker-compose.override.yml
+      # (generated by setup.sh). No insecure default — an unset token fails
+      # loudly, which is the signal to run ./scripts/setup.sh.
+      MEMORY_SERVER_BEARER_TOKEN: ${MEMORY_SERVER_BEARER_TOKEN:-}
+      MEMORY_SERVER_OWNER_ID: ${HARNESS_OWNER_ID:-me}
+      # On startup the server ensures the `memory` DB exists, applies pending
+      # migrations, and seeds the example facts iff the owner has none yet.
+      # Set to `false` once you've curated your own facts via direct SQL or
+      # the (Step 6) extractor.
+      MEMORY_AUTOSEED_IF_EMPTY: ${MEMORY_AUTOSEED_IF_EMPTY:-true}
+      # Embeddings ONLY (similarity recall). Fact extraction moved to the
+      # harness and uses the user's default catalog model (ADR-0006 v1.9
+      # amendment), so this key is no longer needed for extraction — just for
+      # embedding doc summaries + query text. Optional; recall degrades without
+      # it. Supplied by docker-compose.override.yml (setup.sh).
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      MEMORY_EMBEDDING_MODEL: ${MEMORY_EMBEDDING_MODEL:-text-embedding-3-small}
+    ports:
+      - "8765:8765"
+    healthcheck:
+      test: ["CMD-SHELL", "python -c \"import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://localhost:8765/healthz', timeout=2).status==200 else 1)\""]
+      interval: 5s
+      timeout: 3s
+      retries: 30
+      start_period: 15s
 
   frontend:
     build:

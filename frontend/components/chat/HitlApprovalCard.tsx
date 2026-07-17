@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, type CSSProperties } from "react";
+import { useState } from "react";
 import { Icons } from "@/components/icons";
 
 export interface ToolApprovalPayload {
@@ -37,32 +37,57 @@ export function HitlApprovalCard({ payload, onResume }: Props) {
     }
   }
 
-  return (
-    <div style={S.wrap}>
-      <div style={S.card}>
-        <div style={S.head}>
-          <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
-            <div style={S.icon}><Icons.Shield size={14} /></div>
-            <div style={{ display: "flex", flexDirection: "column", lineHeight: 1.2 }}>
-              <strong style={{ fontSize: 13.5 }}>Approval requested</strong>
-              <span style={{ fontSize: 12, color: "var(--fg-muted)" }}>
-                <span className="mono">{payload.tool}</span> · {payload.agent}
-              </span>
-            </div>
-          </div>
-          <span className="mono" style={S.pip}>HITL</span>
-        </div>
+  // Try to extract a single primary "command" arg for the highlighted row;
+  // fall back to full JSON below regardless.
+  const cmd = typeof payload.args.cmd === "string" ? (payload.args.cmd as string) : undefined;
+  const timeout = typeof payload.args.timeout_s === "number" ? (payload.args.timeout_s as number) : undefined;
 
+  return (
+    <div className="rf-hitl slide-up">
+      <div className="rf-hitl-head">
+        <span className="rf-hitl-glyph"><Icons.Shield size={15} /></span>
+        <div>
+          <div className="rf-hitl-title">
+            Approve tool call · <span className="mono" style={{ color: "var(--fg)" }}>{payload.tool}</span>
+          </div>
+          <div className="rf-hitl-sub">
+            {payload.agent} wants to run this. Decision is logged and reusable for this thread.
+          </div>
+        </div>
+        <span style={{ flex: 1 }} />
+        <span className="rf-risk-pill"><Icons.AlertTri size={11} /> review</span>
+      </div>
+
+      <div className="rf-hitl-body">
         {payload.rationale ? (
-          <div style={S.summary}>{payload.rationale}</div>
+          <div className="rf-hitl-grid">
+            <div className="k">Purpose</div>
+            <div className="v">{payload.rationale}</div>
+          </div>
         ) : null}
 
-        <div style={S.details}>
-          <div style={S.sumLabel}>arguments</div>
+        {cmd && !editing ? (
+          <div className="rf-hitl-grid">
+            <div className="k">Command</div>
+            <div className="v mono">{cmd}</div>
+            {timeout !== undefined ? (
+              <>
+                <div className="k">Timeout</div>
+                <div className="v mono">{timeout}s</div>
+              </>
+            ) : null}
+          </div>
+        ) : null}
+
+        <div>
+          <div style={{ fontSize: 10.5, color: "var(--fg-faint)", textTransform: "uppercase", letterSpacing: 0.05, fontWeight: 600, marginBottom: 6 }}>
+            {editing ? "Edit arguments" : "Arguments"}
+          </div>
           {editing ? (
             <>
               <textarea
-                style={{ ...S.pre, width: "100%", minHeight: 160, border: 0, outline: 0, resize: "vertical", background: "transparent" }}
+                className="rf-textarea"
+                style={{ width: "100%", minHeight: 160 }}
                 value={argsText}
                 onChange={(e) => setArgsText(e.target.value)}
               />
@@ -71,96 +96,48 @@ export function HitlApprovalCard({ payload, onResume }: Props) {
               ) : null}
             </>
           ) : (
-            <pre style={S.pre}>{JSON.stringify(payload.args, null, 2)}</pre>
+            <pre className="rf-hitl-grid" style={{
+              display: "block",
+              background: "var(--bg-sunken)",
+              border: "1px solid var(--line-soft)",
+              borderRadius: 7,
+              padding: "10px 12px",
+              fontFamily: "var(--font-mono)",
+              fontSize: 12,
+              lineHeight: 1.55,
+              color: "var(--fg)",
+              margin: 0,
+              whiteSpace: "pre-wrap",
+              wordBreak: "break-word",
+              maxHeight: 240,
+              overflow: "auto",
+            }}>{JSON.stringify(payload.args, null, 2)}</pre>
           )}
         </div>
+      </div>
 
-        <div style={S.actions}>
-          {!editing ? (
-            <>
-              <button onClick={() => setEditing(true)} disabled={busy} style={S.ghostBtn}>Edit args</button>
-              <button onClick={() => decide("reject")} disabled={busy} style={S.dangerBtn}>Reject</button>
-              <button onClick={() => decide("approve")} disabled={busy} style={S.primaryBtn}>
-                <Icons.Check size={14} /> Approve &amp; run
-              </button>
-            </>
-          ) : (
-            <>
-              <button onClick={() => setEditing(false)} disabled={busy} style={S.ghostBtn}>Cancel edit</button>
-              <button onClick={submitEdit} disabled={busy} style={S.primaryBtn}>
-                <Icons.Check size={14} /> Run with edits
-              </button>
-            </>
-          )}
-        </div>
+      <div className="rf-hitl-actions">
+        {!editing ? (
+          <>
+            <button className="rf-ghost-btn" onClick={() => setEditing(true)} disabled={busy}>Edit args</button>
+            <span style={{ flex: 1 }} />
+            <button className="rf-ghost-btn" onClick={() => decide("reject")} disabled={busy} style={{ color: "var(--err)" }}>
+              Deny
+            </button>
+            <button className="rf-primary-btn" onClick={() => decide("approve")} disabled={busy}>
+              <Icons.Check size={13} /> Approve &amp; run
+            </button>
+          </>
+        ) : (
+          <>
+            <button className="rf-ghost-btn" onClick={() => setEditing(false)} disabled={busy}>Cancel edit</button>
+            <span style={{ flex: 1 }} />
+            <button className="rf-primary-btn" onClick={submitEdit} disabled={busy}>
+              <Icons.Check size={13} /> Run with edits
+            </button>
+          </>
+        )}
       </div>
     </div>
   );
 }
-
-const S: Record<string, CSSProperties> = {
-  wrap: { padding: "10px 0" },
-  card: {
-    border: "1px solid color-mix(in oklab, var(--accent) 45%, var(--border))",
-    background: "linear-gradient(180deg, var(--accent-soft), transparent 40%), var(--bg-elev)",
-    borderRadius: "var(--radius-lg)",
-    overflow: "hidden",
-  },
-  head: {
-    display: "flex", alignItems: "center", justifyContent: "space-between",
-    padding: "12px 14px 10px",
-  },
-  icon: {
-    width: 28, height: 28, borderRadius: 8,
-    background: "var(--accent)", color: "var(--accent-fg)",
-    display: "grid", placeItems: "center",
-  },
-  pip: {
-    fontSize: 11, color: "var(--fg-subtle)",
-    padding: "2px 8px", border: "1px solid var(--border-soft)", borderRadius: 999,
-  },
-  summary: { padding: "0 14px 10px", fontSize: 13.5, color: "var(--fg)" },
-  details: {
-    margin: "0 14px 12px",
-    background: "var(--bg-sunken)",
-    border: "1px solid var(--border-soft)",
-    borderRadius: "var(--radius)",
-    padding: "8px 10px",
-  },
-  sumLabel: {
-    fontSize: 10.5, color: "var(--fg-subtle)",
-    textTransform: "uppercase", letterSpacing: 0.6, fontWeight: 600, marginBottom: 6,
-  },
-  pre: { margin: 0, fontSize: 12, color: "var(--fg-muted)", whiteSpace: "pre-wrap", wordBreak: "break-word", lineHeight: 1.55, fontFamily: "var(--font-mono)" },
-  actions: {
-    display: "flex", gap: 6, justifyContent: "flex-end",
-    padding: "10px 14px",
-    borderTop: "1px solid var(--border-soft)",
-    background: "color-mix(in oklab, var(--bg-sunken) 70%, transparent)",
-  },
-  ghostBtn: {
-    display: "inline-flex", alignItems: "center", gap: 6,
-    padding: "6px 10px",
-    border: "1px solid var(--border)",
-    borderRadius: "var(--radius)",
-    background: "var(--bg-elev)",
-    color: "var(--fg-muted)",
-    fontSize: 12.5, fontWeight: 500,
-  },
-  primaryBtn: {
-    display: "inline-flex", alignItems: "center", gap: 6,
-    padding: "7px 14px",
-    background: "var(--accent)", color: "var(--accent-fg)",
-    borderRadius: "var(--radius)",
-    fontSize: 13, fontWeight: 600,
-  },
-  dangerBtn: {
-    display: "inline-flex", alignItems: "center", gap: 6,
-    padding: "6px 10px",
-    border: "1px solid color-mix(in oklab, var(--err) 40%, var(--border))",
-    color: "var(--err)",
-    borderRadius: "var(--radius)",
-    fontSize: 12.5, fontWeight: 500,
-    background: "transparent",
-  },
-};

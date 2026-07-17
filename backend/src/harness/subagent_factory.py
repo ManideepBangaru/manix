@@ -9,14 +9,12 @@ their first message (the lock-config-per-thread rule from CLAUDE.md).
 from __future__ import annotations
 
 import asyncio
-import os
 import time
 from dataclasses import dataclass
 from typing import Any
 from uuid import UUID
 
 from deepagents import create_deep_agent
-from langchain.chat_models import init_chat_model
 from langchain_core.language_models import BaseChatModel
 from langchain_core.tools import BaseTool, StructuredTool
 from langchain_mcp_adapters.client import MultiServerMCPClient
@@ -24,10 +22,13 @@ from langgraph.types import interrupt
 from pydantic import BaseModel
 from sqlalchemy import text
 
-from harness.config import get_settings
+from harness import model_registry
+from harness.crypto import DecryptionError, decrypt
 from harness.db import connection
 from harness.logging_setup import get_logger
-from harness.skill_loader import build_skill_bundle
+from harness.skill_loader import build_skill_bundle, fetch_skills_for_agent
+from harness.tools.ask_user import INSTRUCTION_BLOCK as ASK_USER_INSTRUCTIONS
+from harness.tools.ask_user import build_ask_user_tool
 from harness.tools.builtin import resolve_builtin_tools
 from harness.tools.defaults import default_subagents
 
@@ -96,6 +97,28 @@ def invalidate_subagent(agent_id: UUID | str) -> None:
     _cache.pop(str(agent_id), None)
 
 
+async def hydrate_for_test(agent_id: UUID | str) -> dict[str, Any] | None:
+    """Load a saved agent's full config without compiling (POST /agents/test).
+
+    Wraps :func:`_load_agent_full` for cross-module use. The caller overrides
+    core fields (provider, model, system_prompt, model_params) on the returned
+    dict before passing it to :func:`build_transient`.
+    """
+    return await _load_agent_full(str(agent_id))
+
+
+async def build_transient(cfg: dict[str, Any]) -> Any:
+    """Compile a deepagent from an in-memory config dict — no DB, no caching.
+
+    Used by ``POST /agents/test`` to iterate on prompts without saving. Forces
+    ``require_tool_approval=False`` so the run never interrupts (HITL is
+    deliberately bypassed in test mode; the test panel UX is one-shot).
+    Caller must supply every key :func:`_load_agent_full` returns.
+    """
+    cfg = {**cfg, "require_tool_approval": False}
+    return await _compile(cfg)
+
+
 # ---------------------------------------------------------------------------
 # Loading config rows
 # ---------------------------------------------------------------------------
@@ -107,7 +130,8 @@ async def _load_agent_full(agent_id: str) -> dict[str, Any] | None:
             await conn.execute(
                 text(
                     "SELECT id::text, owner_id, name, description, provider, model, "
-                    "model_params, system_prompt, require_tool_approval, version "
+                    "model_params, system_prompt, require_tool_approval, "
+                    "ask_user_enabled, version "
                     "FROM agent_configs WHERE id = :id"
                 ),
                 {"id": agent_id},
@@ -116,20 +140,12 @@ async def _load_agent_full(agent_id: str) -> dict[str, Any] | None:
         if row is None:
             return None
 
-        skills = (
-            await conn.execute(
-                text(
-                    "SELECT skill_id::text AS skill_id, load_mode "
-                    "FROM agent_skills WHERE agent_id = :id"
-                ),
-                {"id": agent_id},
-            )
-        ).mappings().all()
+        skills = await fetch_skills_for_agent(conn, agent_id)
 
         mcps = (
             await conn.execute(
                 text(
-                    "SELECT name, url, auth_secret_ref "
+                    "SELECT name, url, auth_token_encrypted "
                     "FROM agent_mcp_servers WHERE agent_id = :id AND enabled = TRUE"
                 ),
                 {"id": agent_id},
@@ -143,11 +159,30 @@ async def _load_agent_full(agent_id: str) -> dict[str, Any] | None:
             )
         ).mappings().all()
 
+        sub_subagents = (
+            await conn.execute(
+                text(
+                    "SELECT name, description, system_prompt, tools "
+                    "FROM agent_sub_subagents WHERE agent_id = :id ORDER BY name"
+                ),
+                {"id": agent_id},
+            )
+        ).mappings().all()
+
         return {
             **dict(row),
-            "skills": [(r["skill_id"], r["load_mode"]) for r in skills],
+            "skills": skills,
             "mcps": [dict(r) for r in mcps],
             "builtins": [(r["tool_name"], dict(r["config"] or {})) for r in builtins],
+            "sub_subagents": [
+                {
+                    "name": r["name"],
+                    "description": r["description"],
+                    "system_prompt": r["system_prompt"],
+                    "tools": list(r["tools"] or []),
+                }
+                for r in sub_subagents
+            ],
         }
 
 
@@ -156,12 +191,11 @@ async def _load_agent_full(agent_id: str) -> dict[str, Any] | None:
 # ---------------------------------------------------------------------------
 
 
-def _build_model(provider: str, model: str, params: dict[str, Any]) -> BaseChatModel:
-    """Provider-aware LLM construction via ``init_chat_model``."""
-    kwargs: dict[str, Any] = dict(params or {})
-    if provider == "ollama":
-        kwargs.setdefault("base_url", get_settings().ollama_base_url)
-    return init_chat_model(model=model, model_provider=provider, **kwargs)
+async def _build_model(
+    owner_id: str, provider: str, model: str, params: dict[str, Any]
+) -> BaseChatModel:
+    """Provider-aware LLM construction with a DB-sourced, decrypted API key."""
+    return await model_registry.build_chat_model(owner_id, provider, model, params)
 
 
 async def _build_mcp_tools(mcps: list[dict[str, Any]]) -> list[BaseTool]:
@@ -170,13 +204,13 @@ async def _build_mcp_tools(mcps: list[dict[str, Any]]) -> list[BaseTool]:
     server_map: dict[str, dict[str, Any]] = {}
     for row in mcps:
         entry: dict[str, Any] = {"url": row["url"], "transport": _detect_transport(row["url"])}
-        ref = row.get("auth_secret_ref")
-        if ref:
-            token = os.environ.get(ref)
-            if token:
+        enc = row.get("auth_token_encrypted")
+        if enc:
+            try:
+                token = decrypt(enc)
                 entry["headers"] = {"Authorization": f"Bearer {token}"}
-            else:
-                log.warning("mcp.missing_secret", server=row["name"], ref=ref)
+            except DecryptionError:
+                log.warning("mcp.token_decrypt_failed", server=row["name"])
         server_map[row["name"]] = entry
 
     try:
@@ -248,7 +282,7 @@ def _wrap_tool(tool: BaseTool, agent_name: str) -> BaseTool:
 
 async def _compile(cfg: dict[str, Any]) -> Any:
     # 1. Skills → instruction appendix + VFS files + discoverable tools
-    bundle = build_skill_bundle(cfg["owner_id"], cfg["skills"])
+    bundle = build_skill_bundle(cfg["skills"])
 
     # 2. Tools: builtin + MCP + discoverable skill loaders
     builtin_tools = resolve_builtin_tools(cfg["builtins"])
@@ -259,13 +293,46 @@ async def _compile(cfg: dict[str, Any]) -> Any:
     if cfg["require_tool_approval"]:
         tools = _wrap_for_hitl(tools, cfg["name"])
 
+    # 3b. ask_user — structured clarifying questions via chip-card HITL.
+    # Added AFTER require_tool_approval wrapping on purpose: pausing for a
+    # clarification is itself the human-in-the-loop step; double-wrapping
+    # would require the user to approve the act of being asked.
+    # See docs/adr/0007-ask-user-hitl-via-builtin-tool.md.
+    ask_user_on = bool(cfg.get("ask_user_enabled", True))
+    if ask_user_on:
+        tools = [build_ask_user_tool(), *tools]
+
     # 4. Compose final instructions
     instructions = cfg["system_prompt"].strip()
     if bundle.instruction_appendix:
         instructions = f"{instructions}\n\n{bundle.instruction_appendix}".strip()
+    if ask_user_on:
+        # Strategy block teaches the model *when* (and when not) to ask.
+        # Lives in tools.ask_user.INSTRUCTION_BLOCK so the rule and the
+        # tool stay co-located — change one, you'll see the other.
+        instructions = f"{instructions}\n\n{ASK_USER_INSTRUCTIONS}".strip()
 
     # 5. Build the deepagent
-    model = _build_model(cfg["provider"], cfg["model"], cfg["model_params"] or {})
+    # `nostream` tag keeps subagent answer tokens out of the outer messages
+    # stream so they don't double up with the supervisor's emit_final bubble.
+    # See docs/adr/0001-subagent-panel-narrates-how-not-what.md.
+    #
+    # We set ``tags`` on the BaseChatModel directly rather than wrapping with
+    # ``.with_config(tags=...)``: deepagents' ``resolve_model`` only treats
+    # bare BaseChatModel instances as already-resolved, and would otherwise
+    # try to re-init the RunnableBinding wrapper as a string spec.
+    #
+    # The "streaming reveal" UX is delivered by the frontend typewriter
+    # effect in MessageBubble (see useTypewriter) — it fires once emit_final
+    # lands and the panel collapses, giving the post-completion stream-in
+    # the user expects without any actual chunk-streaming through the bubble.
+    model = await _build_model(
+        cfg["owner_id"], cfg["provider"], cfg["model"], cfg["model_params"] or {}
+    )
+    existing_tags: list[str] = list(getattr(model, "tags", None) or [])
+    if "nostream" not in existing_tags:
+        existing_tags.append("nostream")
+    model.tags = existing_tags  # type: ignore[assignment]
 
     # Per-invocation persistence (LangChain default for tool-wrapped subagents):
     # omit the checkpointer so the subagent inherits the supervisor's at runtime.
@@ -279,7 +346,7 @@ async def _compile(cfg: dict[str, Any]) -> Any:
         tools=tools,
         system_prompt=instructions,
         model=model,
-        subagents=default_subagents(),
+        subagents=_merge_sub_subagents(default_subagents(), cfg.get("sub_subagents") or []),
     )
 
     # Preload virtual filesystem files via the deepagent's "files" state slot.
@@ -287,6 +354,40 @@ async def _compile(cfg: dict[str, Any]) -> Any:
         graph = _attach_initial_files(graph, bundle.initial_files)
 
     return graph
+
+
+def _merge_sub_subagents(
+    defaults: list[dict[str, Any]],
+    user: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Combine built-in defaults with user-configured sub-sub-agents.
+
+    User entries override defaults on name collision (e.g. user redefines
+    "research-agent"). Tool names are resolved via the builtin REGISTRY at
+    this point — unknown names are silently dropped to avoid crashing the
+    parent agent on a stale config.
+    """
+    user_compiled: list[dict[str, Any]] = []
+    user_names: set[str] = set()
+    for entry in user:
+        name = entry.get("name", "")
+        if not name:
+            continue
+        user_names.add(name)
+        tool_names: list[str] = list(entry.get("tools") or [])
+        resolved = resolve_builtin_tools([(t, {}) for t in tool_names])
+        if name in {d.get("name") for d in defaults}:
+            log.warning("sub_subagent.override_default", name=name)
+        user_compiled.append(
+            {
+                "name": name,
+                "description": entry.get("description", ""),
+                "system_prompt": entry.get("system_prompt", ""),
+                "tools": resolved,
+            }
+        )
+    surviving_defaults = [d for d in defaults if d.get("name") not in user_names]
+    return [*surviving_defaults, *user_compiled]
 
 
 def _attach_initial_files(graph: Any, files: dict[str, str]) -> Any:

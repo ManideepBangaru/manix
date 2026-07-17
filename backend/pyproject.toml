@@ -33,7 +33,11 @@ dependencies = [
     # Utilities
     "structlog>=24.4.0",
     "pyyaml>=6.0.2",
-    "python-dotenv>=1.0.1",
+    # Fernet (harness.crypto). Upper bound left open: the langgraph-api base
+    # image's /api/constraints.txt pins cryptography (>=48 today) and drives the
+    # actually-installed version at build time — a narrow cap here just collides
+    # with that pin (ADR-0009).
+    "cryptography>=43",
     "httpx>=0.27.2",
 ]
 

@@ -17,18 +17,22 @@ from __future__ import annotations
 
 import os
 from functools import lru_cache
-from typing import Any
+from typing import Any, cast
 from uuid import UUID
 
-from langchain.chat_models import init_chat_model
 from langgraph_sdk import get_client
 from langgraph_sdk.client import LangGraphClient
+from sqlalchemy import bindparam, text
 from starlette.requests import Request
 from starlette.responses import Response
 from starlette.routing import Route
 
+from harness import model_registry
+from harness.app_config import current_app_config
 from harness.control_plane._helpers import current_user_id, err, ok
+from harness.db import connection
 from harness.logging_setup import get_logger
+from harness.model_registry import UnknownModelError
 
 log = get_logger(__name__)
 
@@ -52,20 +56,31 @@ def _client() -> LangGraphClient:
     return get_client(url=url, api_key=api_key)
 
 
-def _title_model():
-    """Pick a small/cheap model based on which provider key is available.
+async def _title_model():
+    """Build the model used to title threads, from the DB catalog (ADR-0009).
 
-    Prefers Anthropic Haiku (per CLAUDE.md), falls back to OpenAI mini, then
-    Google. Caller wraps in try/except so an unavailable provider triggers
-    the heuristic fallback.
+    Prefers the owner's supervisor model (the one already known to work), then
+    falls back to the catalog default. Raises UnknownModelError if nothing is
+    configured; the caller wraps in try/except and falls back to a snippet.
     """
-    if os.environ.get("ANTHROPIC_API_KEY"):
-        return init_chat_model(model="claude-haiku-4-5-20251001", model_provider="anthropic")
-    if os.environ.get("OPENAI_API_KEY"):
-        return init_chat_model(model="gpt-4.1-mini", model_provider="openai")
-    if os.environ.get("GOOGLE_API_KEY"):
-        return init_chat_model(model="gemini-2.0-flash", model_provider="google_genai")
-    raise RuntimeError("no LLM provider key configured for title generation")
+    owner = current_app_config().owner_id
+    async with connection() as conn:
+        sm = (
+            await conn.execute(
+                text(
+                    "SELECT supervisor_model FROM user_supervisor_settings "
+                    "WHERE user_id = :u"
+                ),
+                {"u": owner},
+            )
+        ).scalar_one_or_none()
+    if sm:
+        try:
+            return await model_registry.build_model_for(owner, sm)
+        except UnknownModelError:
+            pass
+    provider, model = await model_registry.default_provider_and_model(owner)
+    return await model_registry.build_chat_model(owner, provider, model)
 
 
 def _serialize_thread(t: dict) -> dict:
@@ -219,7 +234,7 @@ async def title_thread(request: Request) -> Response:
 
     snippet = message[:600]
     try:
-        model = _title_model()
+        model = await _title_model()
         result = await model.ainvoke(
             [
                 {"role": "system", "content": _TITLE_SYSTEM},
@@ -251,9 +266,73 @@ async def title_thread(request: Request) -> Response:
     return ok({"thread_id": thread_id, "title": title})
 
 
+async def thread_agent_versions(request: Request) -> Response:
+    """Compare each agent's snapshotted version on this thread against the
+    current ``agent_configs.version``.
+
+    Drives the "this agent has been updated since this chat started" banner:
+    skill/MCP/config edits bump the agent version, but lock-config-per-thread
+    keeps in-flight threads pinned to their snapshot. The UI uses the drift
+    to nudge the user to start a fresh chat.
+    """
+    thread_id = request.path_params["thread_id"]
+    user_id = current_user_id(request)
+    try:
+        UUID(thread_id)
+    except ValueError:
+        return err("invalid thread_id", 400)
+
+    t = await _get_thread_or_none(thread_id)
+    if t is None:
+        return err("not found", 404)
+    meta: dict[str, Any] = t.get("metadata") or {}
+    owner = meta.get("owner_id")
+    if owner not in (None, user_id):
+        return err("forbidden", 403)
+
+    raw_snapshotted = meta.get("agent_versions") or {}
+    if not isinstance(raw_snapshotted, dict) or not raw_snapshotted:
+        return ok({"stale": False, "stale_agents": []})
+    snapshotted = cast(dict[str, Any], raw_snapshotted)
+
+    agent_ids = [str(k) for k in snapshotted.keys()]
+    stmt = text(
+        "SELECT id::text AS id, name, version "
+        "FROM agent_configs WHERE id::text IN :ids"
+    ).bindparams(bindparam("ids", expanding=True))
+    async with connection() as conn:
+        rows = (await conn.execute(stmt, {"ids": agent_ids})).mappings().all()
+    by_id = {r["id"]: r for r in rows}
+
+    stale: list[dict[str, Any]] = []
+    for aid, snap in snapshotted.items():
+        row = by_id.get(str(aid))
+        if row is None:
+            continue
+        try:
+            snap_int = int(snap)
+        except (TypeError, ValueError):
+            continue
+        if int(row["version"]) > snap_int:
+            stale.append(
+                {
+                    "agent_id": str(aid),
+                    "name": row["name"],
+                    "snapshotted_version": snap_int,
+                    "current_version": int(row["version"]),
+                }
+            )
+    return ok({"stale": bool(stale), "stale_agents": stale})
+
+
 routes: list[Route] = [
     Route("/harness/threads", list_threads, methods=["GET"]),
     Route("/harness/threads/{thread_id}", delete_thread, methods=["DELETE"]),
     Route("/harness/threads/{thread_id}/history", thread_history, methods=["GET"]),
     Route("/harness/threads/{thread_id}/title", title_thread, methods=["POST"]),
+    Route(
+        "/harness/threads/{thread_id}/agent_versions",
+        thread_agent_versions,
+        methods=["GET"],
+    ),
 ]
