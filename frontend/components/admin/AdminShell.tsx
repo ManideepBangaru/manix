@@ -22,7 +22,9 @@ import {
 } from "@/lib/control-plane";
 import { toast } from "@/components/ui/Toast";
 import { CommandPalette } from "@/components/admin/CommandPalette";
+import { BottomNav } from "@/components/admin/BottomNav";
 import { useTweaks } from "@/components/admin/TweaksProvider";
+import { useIsMobile } from "@/lib/useMediaQuery";
 
 type PanelKey = "chats" | "agents" | "skills" | null;
 
@@ -70,6 +72,7 @@ export function AdminShell({ children }: { children: ReactNode }) {
   const router = useRouter();
   const path = usePathname();
   const route = useMemo(() => routeFromPath(path), [path]);
+  const isMobile = useIsMobile();
 
   const [panel, setPanel] = useState<PanelKey>(() => {
     if (typeof window === "undefined") return null;
@@ -88,6 +91,13 @@ export function AdminShell({ children }: { children: ReactNode }) {
   useEffect(() => {
     if (route.name === "settings") setPanel(null);
   }, [route.name]);
+
+  // On mobile the side panel is an overlay drawer. Close it whenever the route
+  // changes (a navigation happened) or when the viewport crosses into mobile,
+  // so the drawer never lingers over freshly-loaded content.
+  useEffect(() => {
+    if (isMobile) setPanel(null);
+  }, [path, isMobile]);
 
   const [paletteOpen, setPaletteOpen] = useState(false);
 
@@ -125,55 +135,96 @@ export function AdminShell({ children }: { children: ReactNode }) {
     setPanel((p) => (p === key ? null : key));
   }
 
+  function openDrawer() {
+    setPanel(defaultPanelForRoute(route.name) ?? "chats");
+  }
+
+  const activeSection: "chat" | "agents" | "skills" | "settings" | null =
+    route.name.startsWith("chat") ? "chat"
+    : route.name.startsWith("agent") ? "agents"
+    : route.name.startsWith("skill") ? "skills"
+    : route.name === "settings" ? "settings"
+    : null;
+
+  // Hide the tab bar on an active thread — the composer docks to the bottom
+  // there, and stacking two bottom bars wastes space and safe-area zones.
+  const showBottomNav = isMobile && route.name !== "chat-thread";
+
   return (
-    <div className="rf-shell">
-      <nav className="rf-rail">
-        <Link href="/chat" className="rf-logo" title="Manix">M</Link>
-        <RailButton
-          icon={<Icons.Chat size={17} />}
-          label="Chat"
-          active={route.name.startsWith("chat")}
-          panelOpen={panel === "chats"}
-          onClick={() => railClick("chats")}
-        />
-        <RailButton
-          icon={<Icons.Agent size={17} />}
-          label="Agents"
-          active={route.name.startsWith("agent")}
-          panelOpen={panel === "agents"}
-          onClick={() => railClick("agents")}
-        />
-        <RailButton
-          icon={<Icons.Skill size={17} />}
-          label="Skills"
-          active={route.name.startsWith("skill")}
-          panelOpen={panel === "skills"}
-          onClick={() => railClick("skills")}
-        />
-        <div className="rf-rail-spacer" />
-        <button
-          className="rf-rail-btn"
-          title="Command palette (⌘K)"
-          onClick={() => setPaletteOpen(true)}
-          style={{ height: 36 }}
-        >
-          <Icons.Cmd size={15} />
-        </button>
-        <RailButton
-          icon={<Icons.Settings size={17} />}
-          label="Settings"
-          active={route.name === "settings"}
-          panelOpen={false}
-          onClick={toggleSettings}
-        />
-      </nav>
+    <div
+      className="rf-shell"
+      data-mobile={isMobile || undefined}
+      data-bottomnav={showBottomNav || undefined}
+    >
+      {!isMobile ? (
+        <nav className="rf-rail">
+          <Link href="/chat" className="rf-logo" title="Manix">M</Link>
+          <RailButton
+            icon={<Icons.Chat size={17} />}
+            label="Chat"
+            active={route.name.startsWith("chat")}
+            panelOpen={panel === "chats"}
+            onClick={() => railClick("chats")}
+          />
+          <RailButton
+            icon={<Icons.Agent size={17} />}
+            label="Agents"
+            active={route.name.startsWith("agent")}
+            panelOpen={panel === "agents"}
+            onClick={() => railClick("agents")}
+          />
+          <RailButton
+            icon={<Icons.Skill size={17} />}
+            label="Skills"
+            active={route.name.startsWith("skill")}
+            panelOpen={panel === "skills"}
+            onClick={() => railClick("skills")}
+          />
+          <div className="rf-rail-spacer" />
+          <button
+            className="rf-rail-btn"
+            title="Command palette (⌘K)"
+            onClick={() => setPaletteOpen(true)}
+            style={{ height: 36 }}
+          >
+            <Icons.Cmd size={15} />
+          </button>
+          <RailButton
+            icon={<Icons.Settings size={17} />}
+            label="Settings"
+            active={route.name === "settings"}
+            panelOpen={false}
+            onClick={toggleSettings}
+          />
+        </nav>
+      ) : null}
+
+      {isMobile && panel ? (
+        <div className="rf-drawer-scrim" onClick={() => setPanel(null)} aria-hidden="true" />
+      ) : null}
 
       <div
         className="rf-side"
-        style={{
-          width: panel ? 280 : 0,
-          borderRight: panel ? "1px solid var(--line-soft)" : "1px solid transparent",
-        }}
+        data-drawer={isMobile || undefined}
+        data-open={isMobile && panel ? true : undefined}
+        style={
+          isMobile
+            ? undefined
+            : {
+                width: panel ? 280 : 0,
+                borderRight: panel ? "1px solid var(--line-soft)" : "1px solid transparent",
+              }
+        }
+        // On mobile the drawer overlays content; close it when a list item
+        // (any real link) is tapped. Row action buttons stopPropagation, so
+        // this bubble-phase handler won't fire for delete/cancel.
+        onClick={
+          isMobile
+            ? (e) => {
+                if ((e.target as HTMLElement).closest("a[href]")) setPanel(null);
+              }
+            : undefined
+        }
       >
         {panel === "chats" ? (
           <ChatsPanel activeId={route.name === "chat-thread" ? route.id : undefined} />
@@ -187,11 +238,20 @@ export function AdminShell({ children }: { children: ReactNode }) {
       </div>
 
       <main className="rf-main" key={mainKeyForRoute(route.name, path)}>
-        <TopBar route={route} onOpenPalette={() => setPaletteOpen(true)} onToggleSettings={toggleSettings} />
+        <TopBar
+          route={route}
+          isMobile={isMobile}
+          onOpenPalette={() => setPaletteOpen(true)}
+          onToggleSettings={toggleSettings}
+          onOpenDrawer={openDrawer}
+          onBack={() => router.push("/chat")}
+        />
         <div className="fade-in" style={{ flex: 1, minHeight: 0, display: "flex", flexDirection: "column" }}>
           {children}
         </div>
       </main>
+
+      {showBottomNav ? <BottomNav activeSection={activeSection} /> : null}
 
       <CommandPalette open={paletteOpen} onClose={() => setPaletteOpen(false)} />
     </div>
@@ -244,10 +304,59 @@ function useCrumbs(route: RouteInfo): Crumb[] {
   return out;
 }
 
-function TopBar({ route, onOpenPalette, onToggleSettings }: { route: RouteInfo; onOpenPalette: () => void; onToggleSettings: () => void }) {
+function TopBar({
+  route,
+  isMobile,
+  onOpenPalette,
+  onToggleSettings,
+  onOpenDrawer,
+  onBack,
+}: {
+  route: RouteInfo;
+  isMobile: boolean;
+  onOpenPalette: () => void;
+  onToggleSettings: () => void;
+  onOpenDrawer: () => void;
+  onBack: () => void;
+}) {
   const crumbs = useCrumbs(route);
   const { tweaks, setTweak } = useTweaks();
   const onSettings = route.name === "settings";
+
+  if (isMobile) {
+    const leaf = crumbs.length ? crumbs[crumbs.length - 1].label : "Manix";
+    const isThread = route.name === "chat-thread";
+    const canDrawer = defaultPanelForRoute(route.name) !== null;
+    return (
+      <div className="rf-topbar" data-mobile="true">
+        {isThread ? (
+          <button className="rf-topbar-icon-btn" onClick={onBack} title="Back" aria-label="Back">
+            <Icons.Chevron size={16} style={{ transform: "rotate(180deg)" }} />
+          </button>
+        ) : canDrawer ? (
+          <button className="rf-topbar-icon-btn" onClick={onOpenDrawer} title="Menu" aria-label="Open list">
+            <Icons.Sidebar size={16} />
+          </button>
+        ) : (
+          <span style={{ width: 4 }} />
+        )}
+        <span className="rf-topbar-title">{leaf}</span>
+        <span style={{ flex: 1 }} />
+        <button className="rf-topbar-icon-btn" onClick={onOpenPalette} title="Search" aria-label="Search">
+          <Icons.Search size={15} />
+        </button>
+        <button
+          className="rf-topbar-icon-btn"
+          title={tweaks.theme === "dark" ? "Switch to light" : "Switch to dark"}
+          onClick={() => setTweak("theme", tweaks.theme === "dark" ? "light" : "dark")}
+          aria-label="Toggle theme"
+        >
+          {tweaks.theme === "dark" ? <Icons.Sun size={14} /> : <Icons.Moon size={14} />}
+        </button>
+      </div>
+    );
+  }
+
   return (
     <div className="rf-topbar">
       <div className="rf-crumb">
