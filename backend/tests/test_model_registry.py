@@ -190,3 +190,28 @@ def test_build_chat_model_ollama_cloud_uses_row_base_url() -> None:
         assert getattr(built, "base_url", "") == "https://my-ollama.example.com"
 
     _sync(_body())
+
+
+def test_build_chat_model_ollama_sets_default_num_ctx() -> None:
+    async def _body() -> None:
+        from harness import model_registry
+
+        # Ollama defaults num_ctx to a small value (~4096), which starves the
+        # deepagent prompt; we raise it off the floor by default.
+        built = await model_registry.build_chat_model(OWNER, "ollama", "llama3.2")
+        assert getattr(built, "num_ctx", None) == model_registry._OLLAMA_DEFAULT_NUM_CTX
+
+    _sync(_body())
+
+
+def test_build_chat_model_ollama_num_ctx_override_wins() -> None:
+    async def _body() -> None:
+        from harness import model_registry
+
+        # A per-agent model_params num_ctx overrides the default (setdefault).
+        built = await model_registry.build_chat_model(
+            OWNER, "ollama", "llama3.2", {"num_ctx": 2048}
+        )
+        assert getattr(built, "num_ctx", None) == 2048
+
+    _sync(_body())
