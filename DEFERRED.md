@@ -18,12 +18,50 @@ We are past v1.0. Treat the items below as deferred *from this baseline*, not fr
 - **v1.1 (shipped)** — Router-Plan-Dispatch supervisor: structured `PlanLLM { stages: list[list[TaskSpec]] }`, parallel fan-out via `Send` edges, direct `invoke_subagent` dispatch with isolated `checkpoint_ns=sub:<name>:<call_id>`. Entries below that reference "v1.1 supports sequential multi-stage delegation" mean *this is already shipped*.
 - **v1.2 (shipped)** — Activity Timeline: `activity_log` channel + persisted subagent transcripts (capped 120 msgs / 4 KB each) + frontend `ActivityTimeline.tsx` / `SubagentCard.tsx`. Entries below referencing "v1.2 ships persisted subagent transcripts" mean *this is already shipped*.
 - **v1.5 (shipped)** — Sharper Orchestration: (a) `POST /agents/test` + inline Test panel, (b) user-configurable sub-sub-agents (`agent_sub_subagents` table + per-agent UI tab), (c) typed inter-stage data channel (`stage_outputs` reducer + `depends_on_stages` on `TaskSpecLLM` + server-side splicing in `fan_out`).
-- **v1.6 (shipped)** — Ask-User HITL: builtin `ask_user(question, options[], allow_other, multi_select, rationale)` tool injected into every subagent (`agent_configs.ask_user_enabled DEFAULT TRUE`), `interrupt(...)`-based chip-card UI in chat (`AskUserCard.tsx`), Skip + Other support, hard cap of 3 distinct asks per dispatch, Test-panel preview via `GraphInterrupt` capture. See [ADR-0007](docs/adr/0007-ask-user-hitl-via-builtin-tool.md).
-- **v1.7 (shipped)** — Batched Ask-User: `ask_user(questions[1-3], rationale)` replaces the single-question schema; one `interrupt(...)` renders one card with stacked question groups, one Submit, position-matched `{answers: [...]}` resume. `ASK_USER_BATCH_CAP = 1` distinct batch per dispatch (total question budget ≤3 unchanged). Movie-recommender cold-start migrated to prose-titles-ask + one 3-question batch. See [ADR-0008](docs/adr/0008-ask-user-batched-asks.md).
+- **v1.6 (shipped\*)** — Ask-User HITL: builtin `ask_user(question, options[], allow_other, multi_select, rationale)` tool injected into every subagent (`agent_configs.ask_user_enabled DEFAULT TRUE`), `interrupt(...)`-based chip-card UI in chat (`AskUserCard.tsx`), Skip + Other support, hard cap of 3 distinct asks per dispatch, Test-panel preview via `GraphInterrupt` capture. See [ADR-0007](docs/adr/0007-ask-user-hitl-via-builtin-tool.md). **\*Correction (2026-07-17):** only the emit side + Test-panel preview shipped. **Resume through the real supervisor dispatch was never implemented** — `invoke_subagent` drove the subagent with a fresh task message and never threaded `Command(resume=...)` back into the paused `interrupt()`. Fixed by the interrupt bridge, [ADR-0012](docs/adr/0012-hitl-resume-through-imperative-dispatch.md) (v1.10).
+- **v1.7 (shipped\*)** — Batched Ask-User: `ask_user(questions[1-3], rationale)` replaces the single-question schema; one `interrupt(...)` renders one card with stacked question groups, one Submit, position-matched `{answers: [...]}` resume. `ASK_USER_BATCH_CAP = 1` distinct batch per dispatch (total question budget ≤3 unchanged). Movie-recommender cold-start migrated to prose-titles-ask + one 3-question batch. See [ADR-0008](docs/adr/0008-ask-user-batched-asks.md). **\*Same correction as v1.6** — the batched schema shipped, but end-to-end resume only works as of [ADR-0012](docs/adr/0012-hitl-resume-through-imperative-dispatch.md).
+- **v1.10 (shipped)** — HITL interrupt bridge: `ask_user` + tool-approval now pause the supervisor thread and resume the exact paused subagent (`sub:<name>:<call_id>`) end-to-end, for **single-subagent stages**. See [ADR-0012](docs/adr/0012-hitl-resume-through-imperative-dispatch.md). Parallel-stage HITL deferred (below).
 - **v1.8 (shipped)** — DB-first configuration: the `models` table + encrypted API keys are the source of truth (Fernet, `HARNESS_ENCRYPTION_KEY`); `app_settings` holds general app config; `.env` is gone (boot-only secrets live in a setup.sh-generated `docker-compose.override.yml`); skills move DB-only (`skills.body` + `skill_assets`); `setup.sh` provisions the DB first then writes config via `python -m harness.setup_cli apply`. See [ADR-0009](docs/adr/0009-models-and-secrets-in-postgres.md), [ADR-0010](docs/adr/0010-zero-dotenv-db-first-setup.md), [ADR-0011](docs/adr/0011-skills-storage-db-only.md).
 - **Lock-config-per-thread (partially shipped)** — version snapshot + drift warning is live; full historical replay is still in this file (see v1.5 section below).
 
 Anything below that does *not* contradict the above is still deferred.
+
+---
+
+## HITL — Human-in-the-loop
+
+### Parallel-stage HITL (interrupt-id-keyed resume + frontend queue)
+
+**Status.** Deferred by [ADR-0012](docs/adr/0012-hitl-resume-through-imperative-dispatch.md).
+
+**Why deferred.** The v1.10 interrupt bridge makes `ask_user` / tool-approval
+work end-to-end for **single-subagent stages**. When a stage fans out to >1
+subagent and two of them `interrupt()` at once, the supervisor accumulates
+multiple pending interrupts, and correct resume requires mapping each
+`interrupt_id → decision` (LangGraph "handling multiple interrupts") plus a
+frontend that renders/queues more than one card. That is a meaningfully larger
+frontend + resume-routing change than the reported bug needed.
+
+**Interim behaviour (shipped).** An interrupt fired inside a parallel stage
+(`stage_size > 1`) makes the subagent stop with a graceful note
+(`_PARALLEL_HITL_NOTE`) rather than pause, so the stage never dangles. A
+`subagent.hitl_in_parallel_stage_skipped` warning is logged. (Auto-resuming the
+paused subagent with a safe default was tried first but dropped — a nested
+`Command(resume=...)` doesn't reliably resume a subagent mid-run, so it looped.)
+
+**Trigger.** A real workflow where two specialists in the same parallel stage
+both legitimately need to ask the user, or where auto-reject of a parallel
+tool-approval is too blunt.
+
+**Plan.** (1) Supervisor already surfaces `__interrupt__` as a tuple; keep each
+`run_subagent` node calling its own `interrupt(payload)` (the bridge already
+does this). (2) Tag each surfaced payload with its `call_id` so the frontend can
+key answers. (3) Frontend: render an interrupt queue and submit
+`command: { resume: { <interrupt_id>: decision, ... } }`. (4) Drop the
+`stage_size > 1` auto-resolve guard in `invoke_subagent`.
+
+**Schema hooks.** `checkpoint_ns = sub:<name>:<call_id>` already isolates each
+subagent; `call_id` is already sealed deterministically into the plan.
 
 ---
 

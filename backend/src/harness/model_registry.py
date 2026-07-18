@@ -43,6 +43,17 @@ _KEY_KWARG: dict[str, str] = {
 }
 _DEFAULT_KEY_KWARG = "api_key"
 
+# Default context window for Ollama models. Ollama ignores a model's trained
+# context and defaults ``num_ctx`` to a small value (commonly 4096) unless told
+# otherwise — and ``num_ctx`` is *input + output combined*. Our subagents are
+# deepagents with a large system prompt (planning, virtual filesystem,
+# sub-subagents, skills, ask_user instructions, plus the agent persona); at 4096
+# the prompt crowds out generation and a tool-result turn can even truncate the
+# system prompt off the front, so the model reverts to a generic reply. 16384
+# fits the prompt with room for a real answer while staying modest on VRAM. A
+# per-agent ``model_params`` value overrides this (``setdefault`` below).
+_OLLAMA_DEFAULT_NUM_CTX = 16384
+
 
 class ModelEntry(BaseModel):
     id: str
@@ -219,6 +230,10 @@ async def build_chat_model(
                 else (await load_app_config()).ollama_base_url
             )
         kwargs.setdefault("base_url", base_url)
+        # Raise the context window off Ollama's small default so the deepagent
+        # prompt + a tool exchange fit with room to generate. Per-agent
+        # model_params can override (already folded into kwargs above).
+        kwargs.setdefault("num_ctx", _OLLAMA_DEFAULT_NUM_CTX)
         # A cloud endpoint may require a bearer token — pass it as a header
         # (langchain-ollama forwards client_kwargs to the httpx client).
         enc = (row or {}).get("api_key_encrypted")

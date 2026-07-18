@@ -30,6 +30,8 @@ from uuid import UUID
 
 from langchain_core.messages import BaseMessage, HumanMessage
 from langchain_core.runnables import RunnableConfig
+from langgraph.errors import GraphInterrupt
+from langgraph.types import Command, Interrupt, interrupt
 from langsmith import tracing_context
 
 from harness.logging_setup import get_logger
@@ -119,6 +121,54 @@ async def _ensure_version_snapshot(
 
 
 # ---------------------------------------------------------------------------
+# HITL interrupt bridge (ADR-0012)
+# ---------------------------------------------------------------------------
+
+
+async def _get_state_safe(graph: Any, cfg: RunnableConfig) -> Any:
+    """Return the subagent's persisted StateSnapshot, or ``None`` if unreadable.
+
+    A brand-new ``checkpoint_ns`` has no state yet; treat any read failure as
+    "fresh" so the caller drives the subagent with the task.
+    """
+    try:
+        return await graph.aget_state(cfg)
+    except Exception as e:  # pragma: no cover - defensive (never-run ns, backend blip)
+        log.warning("subagent.get_state_failed", error=str(e))
+        return None
+
+
+def _pending_interrupt(snapshot: Any) -> Interrupt | None:
+    """First pending ``Interrupt`` for a subagent snapshot, or ``None``.
+
+    Prefers the aggregated ``snapshot.interrupts`` (langgraph surfaces interrupts
+    from the graph and its subgraphs there); falls back to per-task interrupts
+    for cross-version defensiveness.
+    """
+    if snapshot is None:
+        return None
+    interrupts = getattr(snapshot, "interrupts", None) or ()
+    if interrupts:
+        return interrupts[0]
+    for task in getattr(snapshot, "tasks", None) or ():
+        task_ints = getattr(task, "interrupts", None) or ()
+        if task_ints:
+            return task_ints[0]
+    return None
+
+
+# Returned as the subagent's answer when it tries to interrupt inside a parallel
+# stage. Parallel-stage HITL is deferred (DEFERRED.md): we can't pause (the
+# frontend resumes a single interrupt) and can't reliably resume a nested
+# subagent mid-run, so we stop the subagent gracefully rather than dangle/loop.
+_PARALLEL_HITL_NOTE = (
+    "(This specialist wanted to check something with you, but asking isn't "
+    "supported inside a parallel step yet, so it stopped here without an "
+    "answer. Re-run it on its own to get the interactive version.)"
+)
+
+
+# ---------------------------------------------------------------------------
 # Dispatch
 # ---------------------------------------------------------------------------
 
@@ -128,6 +178,7 @@ async def invoke_subagent(
     task: str,
     parent_cfg: RunnableConfig,
     call_id: str,
+    stage_size: int = 1,
 ) -> dict[str, Any]:
     """Invoke ``build.graph`` under an isolated ``checkpoint_ns``.
 
@@ -206,7 +257,37 @@ async def invoke_subagent(
             writer = None
 
     seen_tool_call_ids: set[str] = set()
-    final_state: dict[str, Any] = {}
+
+    async def _drive(drive_input: Any) -> tuple[dict[str, Any], Interrupt | None]:
+        """Stream one leg of the subagent; return (values, pending_interrupt).
+
+        ``drive_input`` is a fresh ``{"messages": [...]}`` on the first leg and a
+        ``Command(resume=...)`` on every resume leg. The pending interrupt is read
+        back authoritatively from the checkpoint so we don't depend on whether the
+        interrupt was yielded as an ``__interrupt__`` update or raised as a
+        ``GraphInterrupt`` by nested middleware.
+        """
+        final_state: dict[str, Any] = {}
+        try:
+            astream_iter: Any = build.graph.astream(
+                drive_input, config=child_cfg, stream_mode=["messages", "values"]
+            )
+            async for event in astream_iter:
+                mode: Any
+                payload: Any
+                mode, payload = event
+                if mode == "messages":
+                    _emit_message_chunk(writer, payload, build, call_id, seen_tool_call_ids)
+                elif mode == "values" and isinstance(payload, dict):
+                    final_state = payload
+        except GraphInterrupt:
+            # The subagent paused; authoritative payload + state come from
+            # aget_state below. Do NOT let this escape as a node error.
+            pass
+        snapshot = await _get_state_safe(build.graph, child_cfg)
+        pending = _pending_interrupt(snapshot)
+        values = final_state or (getattr(snapshot, "values", None) or {})
+        return values, pending
 
     with (
         tracing_context(project_name=project, tags=tags, metadata=metadata),
@@ -214,22 +295,49 @@ async def invoke_subagent(
         # invoke_subagent re-enters from the top after Command(resume=...).
         ask_user_context(call_id=call_id, agent_name=build.name, agent_id=build.id),
     ):
-        astream_iter: Any = build.graph.astream(
-            {"messages": [HumanMessage(content=task)]},
-            config=child_cfg,
-            stream_mode=["messages", "values"],
-        )
-        async for event in astream_iter:
-            mode: Any
-            payload: Any
-            mode, payload = event
-            if mode == "messages":
-                _emit_message_chunk(writer, payload, build, call_id, seen_tool_call_ids)
-            elif mode == "values" and isinstance(payload, dict):
-                # Last "values" payload wins — that's the terminal state.
-                final_state = payload
+        # LangGraph re-runs this node from the top on resume, so the checkpoint —
+        # not local state — is the source of truth for fresh-vs-resume.
+        snapshot = await _get_state_safe(build.graph, child_cfg)
+        pending = _pending_interrupt(snapshot)
+        values: dict[str, Any] = getattr(snapshot, "values", None) or {}
 
-    result: dict[str, Any] = final_state or {}
+        if pending is None and not values.get("messages"):
+            # Fresh dispatch — drive the subagent with the task.
+            values, pending = await _drive({"messages": [HumanMessage(content=task)]})
+
+        # Interrupt bridge (ADR-0012): surface each subagent interrupt to the
+        # supervisor thread — pausing the whole turn and rendering the card —
+        # then resume the subagent with the decision. Loops for multi-approval.
+        while pending is not None:
+            payload = pending.value
+            if stage_size > 1:
+                # Parallel-stage HITL is deferred (DEFERRED.md). We can't pause
+                # (the frontend resumes a single interrupt) and can't reliably
+                # resume a nested subagent mid-run, so stop here with a graceful
+                # note rather than dangle or loop.
+                log.warning(
+                    "subagent.hitl_in_parallel_stage_skipped",
+                    agent=build.name,
+                    call_id=call_id,
+                    stage_size=stage_size,
+                    interrupt_type=(
+                        payload.get("type") if isinstance(payload, dict) else None
+                    ),
+                )
+                return {
+                    "agent_name": build.name,
+                    "agent_id": build.id,
+                    "content": _PARALLEL_HITL_NOTE,
+                    "call_id": call_id,
+                    "transcript": [],
+                    "transcript_truncated": False,
+                }
+            # Supervisor-level pause: raises GraphInterrupt on the first hit
+            # (frontend renders the card); returns the decision on resume.
+            decision = interrupt(payload)
+            values, pending = await _drive(Command(resume=decision))
+
+    result: dict[str, Any] = values or {}
 
     msgs: list[BaseMessage] = result.get("messages", []) or []
     if not msgs:

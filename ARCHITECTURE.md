@@ -563,6 +563,56 @@ GET    /providers                   # list of supported providers + their models
 
 ## Design changelog (post-lock)
 
+### 2026-07-18 — Ollama context window default (`num_ctx` = 16384)
+
+**Change.** `model_registry.build_chat_model` now `setdefault`s `num_ctx=16384`
+for Ollama models (new `_OLLAMA_DEFAULT_NUM_CTX`). A per-agent `model_params`
+value still overrides it.
+
+**Why.** Ollama ignores a model's trained context and defaults `num_ctx` to a
+small value (commonly 4096), and `num_ctx` is *input + output combined*. Our
+subagents are deepagents with a large system prompt; at 4096 the prompt starves
+generation and a tool-result turn can truncate the system prompt off the front —
+the model then reverts to a generic reply (observed live with `gemma4:e4b`:
+called `ask_user` fine, then deflected instead of recommending). 16384 fits the
+prompt + a tool exchange with room to answer, at modest VRAM cost.
+
+**Impact.** All Ollama agents get the larger window unless they set their own
+`num_ctx`. Slightly higher VRAM per loaded model. No schema change.
+
+**Classification.** Tweak — one overridable default in the model registry.
+
+### 2026-07-17 — v1.10: HITL interrupt bridge (ask_user + tool-approval actually resume)
+
+**Change.** `harness.subagent_dispatch.invoke_subagent` gained an *interrupt
+bridge*. Previously it drove each subagent with a fresh
+`{"messages": [HumanMessage(task)]}` on every entry and never threaded a
+`Command(resume=...)` back down — so a subagent `interrupt()` (`ask_user` or
+tool-approval) escaped the imperative `astream` as a node error and could never
+be resumed. Now the node reads the subagent's persisted state
+(`build.graph.aget_state`) to tell fresh-vs-resume, surfaces a pending
+`Interrupt` to the frontend via a **supervisor-level `interrupt(pending.value)`**
+(same payload shape the cards already render — no frontend change), and
+resume-drives the subagent with `Command(resume=decision)` under its
+`sub:<name>:<call_id>` namespace, looping for multi-approval. The `Send` payload
+gains `_stage_size`.
+
+**Why.** `ask_user`/HITL was marked shipped (ADR-0007/0008) but only ever
+validated via the Test-panel preview path (`build_transient` + `GraphInterrupt`
+capture), which never resumes. A user forcing a small Ollama model onto a
+specialist made it call `ask_user`, exposing that resume through the real
+dispatch was never implemented. Not override-specific.
+
+**Impact.** Single-subagent-stage HITL works end-to-end. Parallel-stage HITL is
+deferred (DEFERRED.md): an interrupt inside a parallel stage makes the subagent
+stop with a graceful note (nested mid-run resume isn't reliable), so parallel
+stages don't dangle or loop. New integration test drives a supervisor thread to
+an `ask_user` interrupt and resumes it.
+
+**Classification.** Refactor — dispatch-seam change; no supervisor
+state-schema change, no topology change. See
+[ADR-0012](docs/adr/0012-hitl-resume-through-imperative-dispatch.md).
+
 ### 2026-07-16 — v1.9: Memory extraction uses the user's default model
 
 **Change.** The memory extractor's LLM call moved from the memory server
