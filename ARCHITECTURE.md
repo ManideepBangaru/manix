@@ -39,7 +39,7 @@ Designed so that flipping to a multi-tenant subscription model later is additive
 
 ## Why LangGraph + deepagents
 
-The four hardest requirements — multi-turn state, HITL interrupts, conversation forking, durable persistence — reduce to four LangGraph primitives: `StateGraph`, `interrupt()`, `aget_state_history` + checkpoint-id replay, and `PostgresSaver`. Building any one of these on top of raw provider SDKs is months of work and a permanent maintenance cost. `init_chat_model` covers all four target providers with one API, which means provider switching is a DB column rather than a switch statement.
+The four hardest requirements — multi-turn state, HITL interrupts, conversation forking, durable persistence — reduce to four LangGraph primitives: `StateGraph`, `interrupt()`, `aget_state_history` + checkpoint-id replay, and `PostgresSaver`. Building any one of these on top of raw provider SDKs is months of work and a permanent maintenance cost. `init_chat_model` covers all four target providers with one API — wrapped by `harness.model_registry`, which resolves provider, decrypted key, and transport from the `models` table (ADR-0009) — so provider switching really is a DB column rather than a switch statement.
 
 For each user-created agent we want **planning, scratch space, and sub-task delegation** — that's exactly what `deepagents` adds on top of LangChain's agent runtime: `write_todos` planning, virtual filesystem (`ls`/`read`/`write`/`edit`), and `task` for spawning sub-sub-agents. Building any of those independently is non-trivial.
 
@@ -93,12 +93,24 @@ graph TB
 
 ## Topology — supervisor over deep-agent subagents
 
+> **History.** v1.0 built the supervisor as a plain `create_agent` ReAct loop
+> with subagents wrapped as `transfer_to_<name>(task)` tools. **v1.1 replaced
+> this** with the explicit router-plan-dispatch graph below and direct
+> `invoke_subagent` dispatch — see the [Design changelog](#2026-05-12--supervisor-v11-router-plan-dispatch)
+> for why (the ReAct loop re-polished specialist answers, and the plan wasn't
+> inspectable). `subagent_as_tool.py` no longer exists.
+
 ```mermaid
 graph TB
     User([User])
 
-    subgraph "User's Supervisor (one per user; per-user in DB)"
-        SUP["create_agent<br/>model: claude-haiku-4-5 (default)<br/>system_prompt: routing instructions + parallel/sequential examples<br/>tools: dynamically generated transfer_to_*"]
+    subgraph SUPG["User's Supervisor — explicit StateGraph (one per user)"]
+        R["router<br/>structured PlanLLM<br/>stages: list[list[TaskSpec]]"]
+        CC["chitchat<br/>(no specialist needed)"]
+        SR["stage_runner<br/>fan out one stage via Send<br/>splice upstream stage_outputs"]
+        RS["run_subagent ×N<br/>invoke_subagent()<br/>checkpoint_ns = sub:name:call_id"]
+        CS["collect_stage"]
+        EF["emit_final<br/>NON-LLM — verbatim<br/>the only path to the user"]
     end
 
     subgraph "User-created subagents (deep-agents)"
@@ -107,44 +119,74 @@ graph TB
         DA3["..."]
     end
 
-    subgraph "Sub-sub-agents (FIXED defaults in v1)"
+    subgraph "Sub-sub-agents (defaults + user-configured since v1.5)"
         SSA1["research-agent"]
         SSA2["summarizer"]
+        SSA3["user-defined ..."]
     end
 
     subgraph "External"
-        LLMs["OpenAI / Anthropic /<br/>Google / Ollama"]
+        LLMs["OpenAI / Anthropic /<br/>Google / Ollama<br/>(resolved via model_registry)"]
         MCPs["MCP servers<br/>(per subagent)"]
+        MEM["memory-server<br/>(MCP, own DB)"]
     end
 
-    PG[("Postgres<br/>SHARED PostgresSaver<br/>+ control-plane tables")]
+    PG[("Postgres<br/>SHARED AsyncPostgresSaver<br/>+ control-plane tables")]
 
-    User -->|"chat message via agent-chat-ui"| SUP
-    SUP -->|"transfer_to_movie-recommender(task)"| DA1
-    SUP -->|"transfer_to_fitness-coach(task)"| DA2
-    SUP -->|"..."| DA3
+    User -->|"chat message"| R
+    R -->|"no specialist"| CC
+    R -->|"plan"| SR
+    SR -->|"Send ×N (parallel within stage)"| RS
+    RS --> CS
+    CS -->|"next stage"| SR
+    CS -->|"plan exhausted"| EF
+    CC --> User
+    EF -->|"answer"| User
+
+    RS --> DA1
+    RS --> DA2
+    RS --> DA3
 
     DA1 -->|"task('research X')"| SSA1
     DA1 -->|"task('summarize Y')"| SSA2
     DA2 -.-> SSA1
-    DA2 -.-> SSA2
+    DA2 -.-> SSA3
 
     DA1 --> LLMs
     DA2 --> LLMs
     DA1 --> MCPs
     DA2 --> MCPs
+    R -.->|"reads user facts"| MEM
 
-    SUP -.->|checkpoint| PG
-    DA1 -.->|checkpoint| PG
-    DA2 -.->|checkpoint| PG
+    R -.->|checkpoint| PG
+    RS -.->|checkpoint| PG
+    DA1 -.->|"checkpoint (sub: ns)"| PG
+    DA2 -.->|"checkpoint (sub: ns)"| PG
 
-    style SUP fill:#fef3c7,stroke:#d97706,color:#000
+    style R fill:#fef3c7,stroke:#d97706,color:#000
+    style CC fill:#fef3c7,stroke:#d97706,color:#000
+    style SR fill:#fef3c7,stroke:#d97706,color:#000
+    style RS fill:#fef3c7,stroke:#d97706,color:#000
+    style CS fill:#fef3c7,stroke:#d97706,color:#000
+    style EF fill:#fef3c7,stroke:#d97706,color:#000
     style DA1 fill:#dbeafe,stroke:#2563eb,color:#000
     style DA2 fill:#dbeafe,stroke:#2563eb,color:#000
     style DA3 fill:#dbeafe,stroke:#2563eb,color:#000
 ```
 
-Yellow = supervisor (plain react). Blue = user-created deep-agents. **Crucially, supervisor and all subagents share one `PostgresSaver` instance** — that's what makes HITL interrupts unwind cleanly across the boundary.
+Yellow = supervisor graph nodes. Blue = user-created deep-agents.
+
+Three properties carry most of the design weight:
+
+- **Supervisor and all subagents share one `AsyncPostgresSaver`** — that's what
+  lets HITL interrupts unwind cleanly across the boundary, and what the
+  interrupt bridge (ADR-0012) relies on to find a paused subagent again.
+- **Each subagent run is isolated under `checkpoint_ns = sub:<name>:<call_id>`**,
+  where `call_id` is sealed deterministically into the plan. Two parallel runs of
+  the same agent never collide.
+- **`emit_final` is non-LLM and the sole path to the user.** Single subagent →
+  passthrough; multiple → `## <name>` sections, no paraphrasing. The supervisor
+  never rewrites a specialist's answer.
 
 ---
 
@@ -156,23 +198,28 @@ graph TB
         DA["deepagent core<br/>(react loop wrapping create_agent)"]
         Plan["write_todos<br/>(planning tool — built in)"]
         FS["virtual filesystem<br/>ls / read_file / write_file / edit_file<br/>(state-backed — survives across turns within thread)"]
-        SubAg["task tool<br/>(spawn sub-sub-agents from the FIXED v1 defaults)"]
-        UserCfg["per-agent user config:<br/>system prompt<br/>skills (always-loaded + discoverable)<br/>MCP servers<br/>builtin tools<br/>provider + model"]
-        Model["LLM via init_chat_model<br/>(Anthropic / OpenAI / Google / Ollama)"]
+        SubAg["task tool<br/>(spawn sub-sub-agents:<br/>defaults + user-configured)"]
+        Ask["ask_user tool<br/>(1–3 chip questions, interrupt-backed)"]
+        UserCfg["per-agent user config:<br/>system prompt<br/>skills (always-loaded + discoverable)<br/>MCP servers<br/>builtin tools<br/>sub-sub-agents<br/>provider + model"]
+        Model["LLM via model_registry<br/>(models table → provider + decrypted key)"]
     end
 
     DA --- Plan
     DA --- FS
     DA --- SubAg
+    DA --- Ask
     DA --- UserCfg
     DA --- Model
 
     style Plan fill:#dbeafe,stroke:#2563eb,color:#000
     style FS fill:#dbeafe,stroke:#2563eb,color:#000
     style SubAg fill:#dbeafe,stroke:#2563eb,color:#000
+    style Ask fill:#dcfce7,stroke:#16a34a,color:#000
 ```
 
-Blue = comes free with `deepagents`. White = user-defined config.
+Blue = comes free with `deepagents`. Green = injected by the harness. White =
+user-defined config. If `require_tool_approval` is set, every tool above is
+additionally wrapped so it `interrupt()`s before executing.
 
 ---
 
@@ -180,16 +227,21 @@ Blue = comes free with `deepagents`. White = user-defined config.
 
 | Subsystem | Choice | Why this | Rejected | Why not |
 |---|---|---|---|---|
-| Top-level orchestration | Supervisor (`langchain.agents.create_agent`) over N subagents | Multi-agent routing with native parallel/sequential tool calls | Single configurable graph | Doesn't compose; each agent isolated and weaker |
+| Top-level orchestration | Explicit `StateGraph` router-plan-dispatch (6 nodes) over N subagents | Plan is structured + inspectable; no extra LLM turn re-polishing specialist answers | Supervisor as `create_agent` ReAct loop (v1.0) | Rewrote specialist answers, plan not inspectable — replaced in v1.1 |
 | User-agent runtime | `create_deep_agent` | Planning + VFS + sub-agent delegation built-in | bare `create_agent` | No planning, no scratch space — too weak for project-shaped tasks |
-| LLM abstraction | `init_chat_model` | Unified API for all four providers | Direct SDKs | 4× the code, 4× the divergent APIs |
-| Subagent invocation | Compiled subagent graph wrapped as `transfer_to_*` tool | Cleanest LangGraph pattern; both ends share checkpointer; HITL bubbles correctly | `langgraph-supervisor` library | Younger API, deepagent worker support uncertain — wrap manually |
-| Checkpointer | `PostgresSaver` | Production-grade, gives time-travel and persistence for free | `MemorySaver` | Loses everything on restart |
+| LLM abstraction | `harness.model_registry` over the `models` table | Provider + key + transport resolved from the catalog, never a name heuristic (ADR-0009) | bare `init_chat_model` on a model name | Can't carry encrypted keys, custom base URLs, or per-model transport |
+| Subagent invocation | Direct `invoke_subagent` from the `run_subagent` node, isolated by `checkpoint_ns` | No tool-call indirection; parallelism controlled by the plan, not the model | Compiled subagent wrapped as a `transfer_to_*` tool (v1.0) | Forced a ReAct supervisor; replaced in v1.1 |
+| | | | `langgraph-supervisor` library | Younger API, deepagent worker support uncertain |
+| Checkpointer | `AsyncPostgresSaver`, shared by supervisor + every subagent | Production-grade; gives time-travel and persistence free; shared instance is what makes the HITL bridge work | `MemorySaver` | Loses everything on restart |
 | Cross-thread memory (deferred) | LangGraph `Store` (Postgres-backed) | Future hook for the real persistence layer | Bolt-on now | Premature for v1 |
 | Tools — MCP | `MultiServerMCPClient` from `langchain-mcp-adapters` | Per-agent MCP server list, one client | Custom MCP plumbing | Reinventing |
 | Tools — builtin | LangChain community tools registered by name | Frontend toggles by name, backend resolves to instance | Hard-coded list per agent | Doesn't scale |
-| Subagent registry build | Naive list-all (all owned/subscribed agents become tools) | Fine for ≤10 agents, simplest path to v1 | Semantic-search-then-delegate | Overkill for v1 (deferred to v1.5) |
-| Sub-sub-agents | Fixed defaults (`research-agent`, `summarizer`) | Simple, useful, no UX rabbit hole | User-configurable | Deferred to v1.5 |
+| Subagent registry build | Naive list-all (every owned/subscribed agent goes into the router prompt) | Fine for ≤10 agents, simplest path to v1 | Semantic-search-then-delegate | Overkill for v1 (still deferred) |
+| Sub-sub-agents | Defaults (`research-agent`, `summarizer`) merged with per-agent user config | Useful out of the box, configurable when it matters (shipped v1.5) | Fixed defaults only (v1.0) | Too rigid once agents specialised |
+| Elicitation | Builtin `ask_user` tool, 1–3 chip questions per batch (ADR-0007/0008) | Structured, resumable, keeps questionnaires out of final answers | Free-text questions in the answer | Wall-of-questions UX; not machine-readable |
+| Config + secrets | `models` / `app_settings` tables, Fernet-encrypted keys (ADR-0009/0010) | Single source of truth, editable from the UI, no secrets on disk | `.env` files | Drifts from the DB; secrets in plaintext on disk |
+| Skills storage | DB-only — `skills.body` + `skill_assets` (ADR-0011) | No volume mounts, no filesystem/DB sync problem, works multi-replica | Folder on a mounted volume | Two sources of truth; blocks horizontal scale |
+| Memory | Standalone MCP server, own DB; extraction runs in the harness (ADR-0001/0002) | Reusable by non-harness MCP clients; no provider key crosses the MCP wire | In-process memory module | Couples memory lifecycle to the harness; OpenAI-only extraction |
 | Backend runtime | Self-hosted LangGraph Server (`langgraph build` → Docker) | `useStream`/`useThreads`/agent-chat-ui work unchanged; thread/run/checkpoint REST surface is free | Custom FastAPI | Loses SDK hooks |
 | | | | LangGraph Platform managed | Vendor lock for a personal harness |
 | Control plane | Custom HTTP routes inside LangGraph Server | One service, one Postgres pool | Separate FastAPI app | Needless second service |
@@ -268,23 +320,66 @@ In v1 only the first clause matches (`owner_id = 'me'`). When multi-user flips o
 
 ## Wiring pattern (prose)
 
-**Supervisor build at the start of each chat turn.** The supervisor for user `me` is built lazily from `agent_configs WHERE owner_id = 'me' OR id IN (active_subscriptions) OR visibility = 'public'`. For each row, we build the deepagent (memoized per `(agent_config_id, version)` with TTL) and wrap it as a `transfer_to_<name>(task: str)` tool. The tool body invokes the deepagent's compiled graph with the parent thread's `RunnableConfig` (so they share a checkpointer and inherit the parent thread context), passing the `task` argument as the initial human message, and returns the deepagent's final AI message content as the tool result. The supervisor itself is then `create_agent(model=init_chat_model(supervisor_model), tools=transfer_tools, system_prompt=routing_prompt, checkpointer=checkpointer)`, also memoized per user with a short TTL.
+**Supervisor build.** `build_supervisor(user_id)` compiles the 6-node
+`StateGraph` lazily and memoises it per `(user_id, supervisor_settings.updated_at)`
+with a 60-second TTL. The agent registry it routes over comes from
+`agent_configs WHERE owner_id = :u OR id IN (SELECT agent_id FROM subscriptions …)
+OR visibility = 'public'` — in v1 only the first clause ever matches. Registry
+rows become **name + description entries in the router prompt**, not tools; the
+router picks agents by name inside its structured `PlanLLM` output.
 
-**The supervisor's compiled graph is what `agent-chat-ui` chats with via `useStream`.** From the frontend's perspective, nothing exotic: one thread, one stream, messages come in, tool calls come in (which happen to be `transfer_to_*` calls), tool results come in. The deepagent's internal steps stream too — they appear as nested events under the tool call, which agent-chat-ui already renders sensibly.
+**Subagent dispatch.** The `run_subagent` node calls
+`subagent_dispatch.invoke_subagent`, which builds (or reuses) the deepagent —
+memoised per `(agent_config_id, version)` — and drives its compiled graph under
+`config = {"configurable": {"thread_id": <parent>, "checkpoint_ns": "sub:<name>:<call_id>"}}`.
+Same checkpointer as the supervisor, isolated namespace per call. The final AI
+message content is extracted (`_message_text`, block-list aware) and written
+into `stage_outputs`, where `stage_runner` can splice it into a later stage's
+task body.
 
-**Cache busting.** When you edit a subagent's config (POST/PATCH `/agents/:id`), we increment `agent_configs.version` and bust the memoized entry for the old version. The next turn picks up the new config. Existing in-flight threads keep using the version they snapshotted (the lock-config-per-thread rule).
+**What the frontend streams.** The supervisor's compiled graph is what the chat
+UI talks to via `useStream` — one thread, one stream. Progress arrives as
+`activity_log` entries on state (`router_decided`, `stage_started`,
+`subagent_started/finished`, `final_emitted`), which the Activity Panel renders.
+Subagent chat models are tagged `nostream`, so their answer tokens are
+deliberately *omitted* from the `messages` stream — the answer reaches the user
+only through `emit_final`. See ADR-0001.
+
+**Cache busting.** Editing an agent (`PATCH /agents/:id`, or attaching/detaching
+a skill, MCP, tool, or sub-sub-agent) increments `agent_configs.version` via
+`_bump_agent_version_if_exists`, which busts the memoised entry for the old
+version. The next turn picks up the new config. In-flight threads keep the
+version they snapshotted — the lock-config-per-thread rule.
 
 ---
 
 ## Parallel and sequential subagent invocation
 
-Both come from native LangGraph behavior — no custom logic.
+Both are **explicit in the plan**, not emergent from tool-calling. The router
+emits `PlanLLM { stages: list[list[TaskSpec]] }` — the **outer list is
+sequential, the inner list is parallel**.
 
-**Parallel.** Modern LLMs natively emit multiple tool calls in a single assistant message when the user query has independent subtasks ("recommend a movie AND tell me my workout for today"). LangGraph's `ToolNode` executes them in parallel by default. Our supervisor inherits this for free.
+**Parallel.** Every `TaskSpec` inside one stage is dispatched simultaneously via
+LangGraph `Send` edges into `run_subagent`, and `collect_stage` waits for all of
+them. "Recommend a movie AND tell me my workout for today" → one stage, two
+tasks.
 
-**Sequential.** When subtasks have dependencies ("based on my fitness goal, recommend a movie I can do cardio to"), the supervisor's react loop calls the first subagent, gets the result, then calls the second with the first's output baked into the next prompt. This is the default react agent loop — also free.
+**Sequential.** Stages run in order, and a `TaskSpec` can declare
+`depends_on_stages: list[int]`. Before dispatch, `stage_runner` splices the named
+upstream stages' real outputs (from the `stage_outputs` reducer) into the task
+body — so stage B receives stage A's *actual reply*, not a description of its
+expected shape. "Plan my workout based on the diet you suggested" → two stages,
+the second depending on the first.
 
-**The catch:** the supervisor model has to be smart enough to *decide* parallel vs. sequential. Nano-class models flake on this. That's why the v1 default is `claude-haiku-4-5-20251001` (mini-class), and why the routing prompt includes explicit examples like:
+> This replaced v1.1's original behaviour, where a downstream stage only ever
+> saw the expected output shape. Shipped as the typed inter-stage data channel
+> in v1.5.
+
+**The catch:** the supervisor model still has to be smart enough to *decide*
+parallel vs. sequential, and to get `depends_on_stages` right. Nano-class models
+flake on this. That's why the default is mini-class
+(`claude-haiku-4-5-20251001`), and why the routing prompt includes explicit
+examples like:
 
 ```
 - "Recommend a movie and what should I eat for dinner" → call movie-rec and meal-planner in parallel
@@ -318,11 +413,42 @@ LangGraph copies the state up to `old_checkpoint_id`, applies the new input, run
 
 ## HITL — how it works
 
-A `require_tool_approval` flag lives on each agent config. When a subagent is built, its tool nodes are wrapped to consult this flag.
+Two interrupt types share one mechanism:
 
-**Flow.** Subagent emits a tool call. The wrapper checks `require_tool_approval`. If true, it calls `interrupt({"tool_calls": [...], "agent_id": "...", "rationale": "..."})`. LangGraph pauses the subagent run, returns control upward through the `transfer_to_*` tool wrapper, which surfaces the interrupt to the supervisor. The supervisor's tool call is now in a paused state; the frontend's `useStream` sees the interrupt event. UI renders inline approve / reject / edit-args under the supervisor's `transfer_to_*` call. User clicks approve → frontend calls resume with `Command(resume="approve")` — the interrupt unwinds in reverse order, subagent picks up its tool call, completes, returns, supervisor continues.
+- **`tool_approval`** — a `require_tool_approval` flag on each agent config. When
+  a subagent is built, every tool is wrapped to `interrupt({"type": "tool_approval",
+  "agent": …, "tool": …, "args": …, "rationale": …})` before executing
+  (`subagent_factory.py`).
+- **`ask_user`** — a builtin tool injected into every subagent
+  (`tools/ask_user.py`), which interrupts with 1–3 chip-shaped questions. See
+  ADR-0007 / ADR-0008.
 
-**Key requirement that makes this work:** supervisor and all subagents share the same `PostgresSaver` instance. If they didn't, the interrupt couldn't unwind cleanly across the boundary, and resume would not find the right paused state. **This is non-negotiable.**
+**Flow (the interrupt bridge, ADR-0012).** The subagent calls `interrupt(...)`
+and LangGraph pauses it, persisting the pending interrupt under its own
+`sub:<name>:<call_id>` namespace. Because `invoke_subagent` drives the subagent
+*imperatively* from inside a supervisor node, that interrupt does not unwind on
+its own — it would escape the `astream` as a node error. So the dispatch node:
+
+1. reads the subagent's persisted state (`build.graph.aget_state`) to tell
+   fresh-start from resume;
+2. re-raises the pending payload as a **supervisor-level `interrupt(pending.value)`**,
+   which is what reaches the frontend (same payload shape the cards already
+   render — no frontend change was needed);
+3. on resume, drives the subagent with `Command(resume=decision)` under its own
+   namespace, looping while further approvals are pending.
+
+The frontend's `useStream` sees the interrupt event and renders `HitlApprovalCard`
+(approve / reject / edit-args) or `AskUserCard` (chips + Submit) inline.
+
+> ⚠️ **Single-subagent stages only.** If a stage fans out to more than one
+> subagent (`stage_size > 1`), correct resume needs `interrupt_id → decision`
+> mapping plus a frontend interrupt queue. Until then an interrupt inside a
+> parallel stage makes that subagent stop with a graceful note rather than pause,
+> so the stage never dangles. Deferred — see `DEFERRED.md`.
+
+**Key requirement that makes this work:** supervisor and all subagents share the
+same `AsyncPostgresSaver` instance. If they didn't, the bridge could not find the
+paused subagent's state to resume it. **This is non-negotiable.**
 
 ---
 
@@ -532,14 +658,18 @@ GET    /providers                   # list of supported providers + their models
 
 ## Implementation plan
 
+> **Historical — this build order is complete.** It records how v1.0 was
+> assembled, not what to do next. For the current head state read the **Design
+> changelog** below; for what's intentionally unbuilt read `DEFERRED.md`.
+
 **Order:**
 
-1. Postgres + migrations (`001_init.sql` … `005_skills_in_db.sql`)
+1. Postgres + migrations (`001_init.sql` … `006_model_deployment.sql`)
 2. `db.py` + `models.py` (Pydantic schemas) + `crypto.py` / `app_config.py` / `model_registry.py`
-3. `checkpoint.py` (PostgresSaver setup)
+3. `checkpoint.py` (`AsyncPostgresSaver` setup)
 4. `skill_loader.py` (DB reader + frontmatter parser + pure load-mode dispatcher)
 5. `subagent_factory.py` (`build_subagent(config) -> CompiledGraph`)
-6. `subagent_as_tool.py` (wrap subagent as `transfer_to_*` tool)
+6. ~~`subagent_as_tool.py` (wrap subagent as `transfer_to_*` tool)~~ — superseded in v1.1 by `subagent_dispatch.py` (`invoke_subagent` + HITL interrupt bridge)
 7. `supervisor.py` (`build_supervisor(user_id) -> CompiledGraph`)
 8. `tools/builtin.py` + `tools/defaults.py` (sub-sub-agent definitions)
 9. `langgraph.json` (graph registration + custom HTTP routes)
@@ -562,6 +692,36 @@ GET    /providers                   # list of supported providers + their models
 ---
 
 ## Design changelog (post-lock)
+
+### 2026-08-28 — Documentation reconciled to v1.10 (no code change)
+
+**Change.** A doc-only pass. The body of this file still described the **v1.0**
+topology — supervisor as a `create_agent` ReAct loop with `transfer_to_<name>`
+tools — which its own changelog had recorded as replaced back in v1.1. The
+Topology diagram, "Inside one subagent", the component-selection table, "Wiring
+pattern", "Parallel and sequential", and "HITL — how it works" were rewritten to
+the shipped system; the Implementation plan is now explicitly marked historical.
+Alongside: `README.md`'s status block moved v1.5 → v1.10 (v1.6–v1.10 and the
+memory server were entirely missing), `DEFERRED.md`'s baseline was reordered and
+its v1.9 entry added, `CLAUDE.md` was rewritten (it still read "Design locked at
+v1.0, implementation pending"), `AGENTS.md` became a symlink to it, and
+`HOW_TO_RESUME.md` was deleted.
+
+**Why.** Version state had been duplicated across five files and four had
+drifted. The failure was concrete, not cosmetic: `DEFERRED.md`'s plans cited
+`subagent_as_tool._ensure_version_snapshot`, `make_transfer_tool`, and
+`SubagentCard.tsx` — all deleted — so three deferred items would have started
+from a false premise, and `HOW_TO_RESUME.md`'s setup instructions
+(`cp .env.example .env`) could not work at all after ADR-0010.
+
+**Impact.** No code change beyond one stale docstring in `tools/defaults.py`
+(it claimed user-configurable sub-sub-agents were "deferred to v1.5"; they
+shipped in v1.5). Structurally, single-sourcing is now enforced by convention:
+this changelog is declared authoritative, `README.md` and `CLAUDE.md` say so and
+carry summaries only, and the deleted resume doc is replaced by a pointer-only
+section in `README.md`.
+
+**Classification.** Tweak — documentation only.
 
 ### 2026-08-27 — OpenAI reasoning models routed to the Responses API
 
