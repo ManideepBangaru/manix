@@ -17,6 +17,13 @@ dependencies = [
     "langchain-ollama>=1.1,<2",
     "langchain-community>=0.4,<0.5",
     "langchain-mcp-adapters>=0.2,<0.3",
+    # Hard cap on the MCP SDK. langchain-mcp-adapters 0.2.x declares only
+    # `mcp>=1.9.2` (no ceiling), so a fresh container build resolves to mcp 2.x,
+    # which dropped `mcp.shared.context.RequestContext` (renamed to BaseContext)
+    # and breaks the adapters' import at container start. Every adapters release
+    # to date — 0.3.x included — is 1.x-only, so pin it here rather than relying
+    # on a transitive bound that does not exist.
+    "mcp>=1.24,<2",
     "deepagents>=0.5.7,<0.6",
     "langsmith>=0.8,<0.9",
 

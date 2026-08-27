@@ -343,10 +343,7 @@ async def invoke_subagent(
     if not msgs:
         content = "(subagent returned no messages)"
     else:
-        last = msgs[-1]
-        content = getattr(last, "content", str(last))
-        if not isinstance(content, str):
-            content = str(content)
+        content = _message_text(msgs[-1])
 
     transcript, truncated = _serialize_transcript(msgs)
 
@@ -445,19 +442,31 @@ def _serialize_transcript(msgs: list[BaseMessage]) -> tuple[list[dict[str, Any]]
     return out, truncated
 
 
-def _project_message(m: BaseMessage) -> dict[str, Any]:
-    msg_type = getattr(m, "type", None) or "ai"
+def _message_text(m: BaseMessage) -> str:
+    """Flatten a message's content to plain text.
+
+    Content is a bare string on the Chat Completions path but a list of typed
+    blocks on the OpenAI Responses path (and for Anthropic thinking blocks).
+    Only ``text`` blocks contribute — ``reasoning`` blocks carry a ``summary``,
+    not user-facing answer text, and per ADR-0001 the panel narrates *how*,
+    not *what*. ``str(content)`` on a block list would splice a Python repr
+    into the answer and into downstream stage tasks, so never fall back to it.
+    """
     raw_content = getattr(m, "content", "")
     if isinstance(raw_content, list):
         parts: list[str] = []
         for p in raw_content:
             if isinstance(p, str):
                 parts.append(p)
-            elif isinstance(p, dict) and "text" in p:
+            elif isinstance(p, dict) and p.get("type", "text") == "text":
                 parts.append(str(p.get("text", "")))
-        content = "".join(parts)
-    else:
-        content = str(raw_content) if raw_content is not None else ""
+        return "".join(parts)
+    return str(raw_content) if raw_content is not None else ""
+
+
+def _project_message(m: BaseMessage) -> dict[str, Any]:
+    msg_type = getattr(m, "type", None) or "ai"
+    content = _message_text(m)
     if len(content) > _TRANSCRIPT_MAX_CHARS_PER_MSG:
         content = content[:_TRANSCRIPT_MAX_CHARS_PER_MSG] + "\n…(truncated)"
 
