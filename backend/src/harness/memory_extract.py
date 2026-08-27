@@ -109,7 +109,7 @@ async def run_extraction(
 
     try:
         chat = await model_registry.build_chat_model(user_id, provider, model, {"temperature": 0.1})
-        structured = chat.with_structured_output(ExtractionOutput)
+        structured = model_registry.structured_output(chat, ExtractionOutput)
         result: Any = await structured.ainvoke(
             [
                 SystemMessage(content=SYSTEM_PROMPT),

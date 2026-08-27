@@ -563,6 +563,68 @@ GET    /providers                   # list of supported providers + their models
 
 ## Design changelog (post-lock)
 
+### 2026-08-27 — OpenAI reasoning models routed to the Responses API
+
+**Change.** `model_registry.build_chat_model` now `setdefault`s
+`use_responses_api=True` for OpenAI models matching
+`_OPENAI_RESPONSES_ONLY_PREFIXES` (`gpt-5.` dotted point releases, plus any
+`codex` model). A per-agent `model_params` value still overrides it. Alongside
+it, message-content extraction was hardened for block-list content: a shared
+`_message_text()` in `subagent_dispatch.py` (used by both the subagent's final
+answer and the transcript projection) and a reorder of the flatten-before-strip
+in `threads.py`'s title generation.
+
+**Why.** OpenAI rejects function tools on `/v1/chat/completions` for these
+models unless reasoning is switched off entirely — *"Function tools with
+reasoning_effort are not supported for gpt-5.6-luna in /v1/chat/completions"*
+(observed live, 400 on every subagent dispatch). Every model the harness builds
+is tool-bound — the supervisor to its router schema, subagents to the deepagent
+toolset — so Chat Completions is simply unusable for them, and disabling
+reasoning would throw away the reason to pick the model. langchain-openai
+carries its own narrower prefix list and auto-routes only the `*-pro` variants,
+so anything newer than the installed version lands on Chat Completions and
+400s.
+
+The Responses path returns `AIMessage.content` as a list of typed blocks rather
+than a string (`output_version="responses/v1"`; even `v0` keeps a list). The old
+`str(content)` fallback would have spliced a Python repr into the user-facing
+answer and into downstream stage tasks via `_splice_dependencies` — a silent
+corruption, worse than the 400 it replaced. Hence the extraction hardening
+lands in the same change.
+
+**Follow-on: structured output is now pinned to a non-streaming call.** New
+`model_registry.structured_output(model, schema)` wraps
+`with_structured_output` after `model_copy(update={"disable_streaming": True})`;
+the router, memory extraction, and the generate route all go through it.
+LangGraph attaches a streaming callback handler to every node, so `ainvoke`
+silently took the streaming path — and on the Responses API that branch is
+broken for nested Pydantic schemas. langchain-openai hands the class to the
+SDK when not streaming (`to_strict_json_schema` recurses correctly), but when
+streaming it converts `model_json_schema()` itself and force-sets
+`strict=True` without adding `additionalProperties: false` to `$defs` entries
+or filling their `required`. OpenAI rejects it: *"Invalid schema for
+response_format 'PlanLLM': In context=(), 'additionalProperties' is required to
+be supplied and to be false."* Verified locally by diffing the constructed
+request payload with streaming on and off. Streaming a structured result buys
+nothing — every caller awaits the fully-parsed object — so this is disabled for
+all providers rather than special-cased for OpenAI. The supervisor's own
+`model` stays streaming; only the router's copy is pinned.
+
+**Impact.** No schema change. Non-dotted `gpt-5` / `-mini` / `-nano` and the
+o-series stay on Chat Completions, where they already work with tools.
+Reasoning blocks are dropped from extracted text, consistent with ADR-0001.
+Under strict mode every schema field becomes `required`, so the router now
+always emits `depends_on_stages` (as `[]` when unused) instead of omitting it.
+
+**Known limitation.** The prefix tuple is a name heuristic and will go stale the
+same way langchain's did. This is *transport*, not provider resolution, so
+ADR-0009 is not violated — but the durable fix is a catalog column on `models`
+(precedent: migration 006's `deployment` / `base_url` for Ollama) letting the
+user pick the transport when adding the model. Follow-up, not v1.10.
+
+**Classification.** Tweak — one overridable default in the model registry, plus
+defensive content extraction.
+
 ### 2026-07-18 — Ollama context window default (`num_ctx` = 16384)
 
 **Change.** `model_registry.build_chat_model` now `setdefault`s `num_ctx=16384`

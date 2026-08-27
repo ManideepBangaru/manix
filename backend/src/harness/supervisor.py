@@ -326,7 +326,9 @@ async def build_supervisor(user_id: str | None = None) -> Any:
         graph = _build_unconfigured_graph(checkpointer)
         _cache[user_id] = _CacheEntry(graph=graph, settings_stamp=stamp, expires_at=now + _TTL_SECONDS)
         return graph
-    router_model = model.with_structured_output(PlanLLM)
+    # Non-streaming (see model_registry.structured_output). `model` itself
+    # stays streaming — the chitchat path below relies on it.
+    router_model = model_registry.structured_output(model, PlanLLM)
 
     router_system = build_router_system_prompt(
         routing_prompt_extra=settings["routing_prompt"] or "",
@@ -657,7 +659,7 @@ async def build_supervisor(user_id: str | None = None) -> Any:
 
         t0 = time.monotonic()
         result = await invoke_subagent(
-            build=dispatch_build,
+            build=build,
             task=task,
             parent_cfg=parent_cfg,
             call_id=call_id,

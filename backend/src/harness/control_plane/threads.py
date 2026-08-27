@@ -241,10 +241,14 @@ async def title_thread(request: Request) -> Response:
                 {"role": "user", "content": snippet},
             ]
         )
-        raw = (getattr(result, "content", "") or "").strip()
+        # Block-list content (OpenAI Responses path, Anthropic thinking) must
+        # be flattened *before* any string op — `.strip()` on a list threw,
+        # and the broad except below silently downgraded every title to the
+        # raw snippet.
+        raw: Any = getattr(result, "content", "") or ""
         if isinstance(raw, list):
             raw = "".join(p.get("text", "") if isinstance(p, dict) else str(p) for p in raw)
-        title = raw.strip().strip('"').strip("'")[:80] or snippet[:60]
+        title = str(raw).strip().strip('"').strip("'")[:80] or snippet[:60]
     except Exception as e:  # noqa: BLE001
         log.warning("thread.title.fallback", error=str(e))
         title = snippet.splitlines()[0][:60]
