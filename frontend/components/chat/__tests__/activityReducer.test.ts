@@ -40,7 +40,10 @@ describe("reduceActivity", () => {
         content: "Here is the answer about X.",
         transcript: [
           {
-            type: "ai",
+            // Real backend shape — `subagent_dispatch._project_message` emits
+            // the message kind under `role`, not `type`.
+            role: "ai",
+            content: "Here is the answer about X.",
             tool_calls: [{ id: "tc-1", name: "web_search", args: { q: "latest X" } }],
           },
         ],
@@ -266,5 +269,56 @@ describe("reduceActivity", () => {
     ];
     const row = reduceActivity(log, events).get(IN_FLIGHT)!.subagents[0];
     expect(row.tools).toHaveLength(0);
+  });
+
+  // Regression: the backend projects transcript messages with the kind under
+  // `role` (subagent_dispatch._project_message). Reading `type` instead made
+  // extractToolsFromTranscript return [] for every real payload, so cold-load
+  // (reload / thread switch / time-travel) silently showed no tool chips.
+  describe("cold-load tool chips project from the persisted transcript", () => {
+    const withTranscript = (transcript: unknown[]): ActivityLogEntry[] => [
+      {
+        kind: "router_decided",
+        ts: ts(0),
+        mode: "delegate",
+        rationale: "...",
+        stages: [[{ agent_name: "research-agent", task: "t", call_id: "c1" }]],
+      },
+      { kind: "subagent_started", ts: ts(10), stage: 0, call_id: "c1", agent_name: "research-agent", agent_id: "a1", task: "t" },
+      { kind: "subagent_finished", ts: ts(50), stage: 0, call_id: "c1", agent_name: "research-agent", agent_id: "a1", content: "ans", transcript, transcript_truncated: false, duration_ms: 40 },
+      { kind: "final_emitted", ts: ts(60), message_id: "m1", mode: "delegate", source_agents: ["research-agent"] },
+    ];
+
+    it("reads the backend's `role` key", () => {
+      const t = reduceActivity(
+        withTranscript([
+          { role: "ai", content: "", tool_calls: [{ id: "tc-1", name: "web_search", args: { q: "x" } }] },
+        ]),
+        [],
+      ).get("m1")!;
+      expect(t.toolCount).toBe(1);
+      expect(t.subagents[0].tools[0].toolName).toBe("web_search");
+    });
+
+    it("also tolerates a raw LangChain-shaped `type` key", () => {
+      const t = reduceActivity(
+        withTranscript([
+          { type: "ai", tool_calls: [{ id: "tc-1", name: "web_search", args: { q: "x" } }] },
+        ]),
+        [],
+      ).get("m1")!;
+      expect(t.toolCount).toBe(1);
+    });
+
+    it("skips non-ai transcript messages", () => {
+      const t = reduceActivity(
+        withTranscript([
+          { role: "human", content: "t" },
+          { role: "tool", content: "result", tool_call_id: "tc-1" },
+        ]),
+        [],
+      ).get("m1")!;
+      expect(t.toolCount).toBe(0);
+    });
   });
 });

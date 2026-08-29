@@ -693,6 +693,68 @@ GET    /providers                   # list of supported providers + their models
 
 ## Design changelog (post-lock)
 
+### 2026-08-29 — Four bug fixes: drift detection, cold-load tool chips, HITL timing
+
+**Change.** Four defects found in a bug hunt over the supervisor / dispatch /
+activity path, fixed with regression tests.
+
+1. **`agent_configs.version` now bumps on every sub-resource mutation.** Six
+   routes — `attach_skill`, `detach_skill`, `add_agent_mcp`, `remove_agent_mcp`,
+   `attach_tool`, `detach_tool` — dropped the subagent cache
+   (`invalidate_subagent`) without bumping `version`. A running thread therefore
+   picked up new skills/MCPs/tools on its next dispatch while
+   `thread_agent_versions` still saw no drift, so `ConfigDriftBanner` never
+   rendered. All nine sub-resource routes now call
+   `_bump_agent_version_if_exists`.
+2. **`_ensure_version_snapshot` returns the locked version, not the current
+   one.** Its memo was a `set`, and the hit path returned `current_version` — so
+   every dispatch after the first reported the *current* version into
+   `agent_config_version`, the LangSmith `version:` tag and trace metadata, and
+   skipped the drift check entirely (`agent.version_drift` could fire at most
+   once per thread per process). The memo is now `dict[(thread, agent) → int]`,
+   bounded and oldest-first evicting (thread metadata in Postgres remains the
+   source of truth, so eviction is safe), and drift is re-checked on every hit.
+3. **Cold-load tool chips render again.** `subagent_dispatch._project_message`
+   emits each transcript message under **`role`**; `activityReducer`'s
+   `extractToolsFromTranscript` read `type`, so it matched nothing and always
+   returned `[]`. Live chips (custom-event channel) were unaffected, but after a
+   reload, thread switch, or time-travel every subagent row showed zero tools.
+   The reducer now reads `role` (tolerating `type`). The existing test fixture
+   used `type` too, which is why the suite stayed green — corrected.
+4. **`duration_ms` survives a HITL pause.** `run_subagent_node` re-runs from the
+   top on resume, so its local `t0` restarted and the panel reported only the
+   leg after the user's last answer. Start time is now keyed by the plan's
+   deterministic `call_id` in `_dispatch_started_at` (bounded), created once and
+   dropped on completion — an interrupt deliberately leaves it in place.
+
+**Why.** (1) and (2) are the two halves of drift detection; both were dark, so
+the shipped guarantee DEFERRED.md states as *"we know when drift happens"* did
+not hold, and the `agent.version_drift` log it names as the trigger for building
+strict replay was effectively unreachable. (3) and (4) are user-visible wrong
+output in the Activity Panel.
+
+**Impact.**
+
+- `backend/src/harness/control_plane/agents.py` — six `_bump_agent_version_if_exists` calls; helper docstring now states the rule for all sub-resources.
+- `backend/src/harness/subagent_dispatch.py` — `_snapshotted` set → bounded dict; new `_memoise_snapshot` / `_warn_if_drifted`.
+- `backend/src/harness/supervisor.py` — new `_dispatch_started_at` / `_dispatch_start`; `run_subagent_node` uses and clears it.
+- `frontend/components/chat/activityReducer.ts` — `extractToolsFromTranscript` reads `role`.
+- Tests: new `backend/tests/test_version_snapshot.py` (5); `test_supervisor_query.py` +3 timer tests; `test_routes.py` + `test_sub_resource_attach_detach_bumps_version`; `activityReducer.test.ts` fixture corrected + 3 cold-load tests.
+
+Locked invariants preserved: no schema change; ADR-0001 still holds (the reducer
+projects tool *calls* only, never answer text); lock-config-per-thread strict
+replay stays deferred — this restores the drift *warning*, not historical replay.
+DEFERRED.md's "Schema hooks (already present)" claim is now actually true.
+
+**Classification.** Tweak — four localised fixes, no migration, no topology change.
+
+**Verification.** Backend 96 passed / 42 skipped; frontend 11 passed; `tsc`
+clean; ruff clean on changed files. The frontend regressions were confirmed to
+fail against pre-fix source. **The six version-bump route assertions are
+Postgres-gated and remain unrun** — Docker was unavailable and a local
+Postgres could not start in the sandbox — so that fix is verified by inspection
+only.
+
 ### 2026-08-28 — Documentation reconciled to v1.10 (no code change)
 
 **Change.** A doc-only pass. The body of this file still described the **v1.0**

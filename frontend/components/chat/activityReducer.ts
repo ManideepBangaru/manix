@@ -387,7 +387,15 @@ function previewArgs(args: unknown): string {
   return s.slice(0, ARGS_PREVIEW_MAX - 1) + "…";
 }
 
+/**
+ * One projected message from `subagent_finished.transcript`.
+ *
+ * The backend (`subagent_dispatch._project_message`) emits the message kind
+ * under **`role`** — `{"role": "ai", "content": ..., "tool_calls": [...]}`.
+ * `type` is accepted too so a raw LangChain-shaped message still projects.
+ */
 interface TranscriptMessage {
+  role?: string;
   type?: string;
   tool_calls?: Array<{ id?: string; name?: string; args?: unknown }>;
 }
@@ -398,7 +406,8 @@ function extractToolsFromTranscript(transcript: unknown[]): ToolChip[] {
   for (const raw of transcript) {
     if (!raw || typeof raw !== "object") continue;
     const m = raw as TranscriptMessage;
-    if (m.type !== "ai" && m.type !== "AIMessage") continue;
+    const kind = m.role ?? m.type;
+    if (kind !== "ai" && kind !== "AIMessage") continue;
     const calls = Array.isArray(m.tool_calls) ? m.tool_calls : [];
     for (const c of calls) {
       const id = typeof c?.id === "string" ? c.id : null;

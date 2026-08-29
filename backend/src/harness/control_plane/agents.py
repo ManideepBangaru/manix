@@ -243,6 +243,7 @@ async def attach_skill(request: Request) -> Response:
             ),
             {"a": aid, "s": str(body.skill_id), "m": body.load_mode.value},
         )
+        await _bump_agent_version_if_exists(aid, conn)
     invalidate_subagent(aid)
     return ok({"agent_id": aid, "skill_id": str(body.skill_id), "load_mode": body.load_mode.value})
 
@@ -255,6 +256,7 @@ async def detach_skill(request: Request) -> Response:
             text("DELETE FROM agent_skills WHERE agent_id = :a AND skill_id = :s"),
             {"a": aid, "s": sid},
         )
+        await _bump_agent_version_if_exists(aid, conn)
     invalidate_subagent(aid)
     return ok({"detached": sid})
 
@@ -312,6 +314,7 @@ async def add_agent_mcp(request: Request) -> Response:
                 },
             )
         ).mappings().first()
+        await _bump_agent_version_if_exists(aid, conn)
     invalidate_subagent(aid)
     return ok(_mcp_public(dict(row)), 201)
 
@@ -324,6 +327,7 @@ async def remove_agent_mcp(request: Request) -> Response:
             text("DELETE FROM agent_mcp_servers WHERE id = :m AND agent_id = :a"),
             {"m": mcp_id, "a": aid},
         )
+        await _bump_agent_version_if_exists(aid, conn)
     invalidate_subagent(aid)
     return ok({"deleted": mcp_id})
 
@@ -361,6 +365,7 @@ async def attach_tool(request: Request) -> Response:
             ),
             {"a": aid, "t": tool_name, "c": _jsonb(config)},
         )
+        await _bump_agent_version_if_exists(aid, conn)
     invalidate_subagent(aid)
     return ok({"agent_id": aid, "tool_name": tool_name})
 
@@ -375,6 +380,7 @@ async def detach_tool(request: Request) -> Response:
             ),
             {"a": aid, "t": tool_name},
         )
+        await _bump_agent_version_if_exists(aid, conn)
     invalidate_subagent(aid)
     return ok({"detached": tool_name})
 
@@ -389,8 +395,16 @@ async def _bump_agent_version_if_exists(aid: str, conn: Any) -> bool:
     """Increment ``agent_configs.version`` for sub-resource mutations.
 
     Returns True if a row was updated, False if the agent doesn't exist (so
-    the caller can 404). Mirrors the pattern at ``update_agent``, extracted
-    so sub-sub-agent mutations bump version consistently.
+    the caller can 404). Mirrors the pattern at ``update_agent``.
+
+    **Every** route that changes what an agent *is* must call this — attaching
+    or detaching a skill, MCP server, builtin tool, or sub-sub-agent all change
+    the agent's behaviour just as much as a PATCH does. ``version`` is the
+    signal ``subagent_dispatch._ensure_version_snapshot`` snapshots per thread
+    and ``threads.thread_agent_versions`` compares against to raise the
+    config-drift banner; a mutation that skips the bump changes a running
+    thread's behaviour (the ``invalidate_subagent`` cache drop is picked up on
+    the next dispatch) with no warning shown to the user.
     """
     result = await conn.execute(
         text(

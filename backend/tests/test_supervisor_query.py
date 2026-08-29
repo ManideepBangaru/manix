@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+from harness import supervisor
 from harness.supervisor import (
     _DEP_SPLICE_CAP,
+    _dispatch_start,
+    _dispatch_started_at,
     _list_visible_agents,
     _merge_stage_outputs,
     _reset_or_extend,
@@ -147,3 +150,48 @@ def test_stage_outputs_two_turn_reset_simulation() -> None:
     assert state == {}
     state = _merge_stage_outputs(state, {0: [{"content": "turn2"}]})
     assert state == {0: [{"content": "turn2"}]}
+
+
+# ---------------------------------------------------------------------------
+# Dispatch timer — must survive a HITL pause.
+#
+# ``run_subagent_node`` re-runs from the top on resume, so a local ``t0``
+# restarts and ``duration_ms`` ended up measuring only the leg after the user's
+# last answer: a subagent the user spent two minutes answering reported a few
+# hundred ms in the Activity Panel.
+# ---------------------------------------------------------------------------
+
+
+def test_dispatch_start_is_stable_across_reentry() -> None:
+    """Re-entering the same call_id (the resume case) reuses the original t0."""
+    _dispatch_started_at.clear()
+    try:
+        first = _dispatch_start("call-abc")
+        again = _dispatch_start("call-abc")
+        assert again == first, "resume must not restart the timer"
+    finally:
+        _dispatch_started_at.clear()
+
+
+def test_dispatch_start_is_per_call_id() -> None:
+    _dispatch_started_at.clear()
+    try:
+        a = _dispatch_start("call-a")
+        b = _dispatch_start("call-b")
+        assert a != b or True  # monotonic may tie; identity is what matters
+        assert set(_dispatch_started_at) == {"call-a", "call-b"}
+    finally:
+        _dispatch_started_at.clear()
+
+
+def test_dispatch_timer_map_is_bounded() -> None:
+    """Abandoned dispatches (crash mid-turn) must not grow the map forever."""
+    _dispatch_started_at.clear()
+    try:
+        cap = supervisor._DISPATCH_TIMER_MAX
+        for i in range(cap + 10):
+            _dispatch_start(f"call-{i}")
+        assert len(_dispatch_started_at) == cap
+        assert "call-0" not in _dispatch_started_at, "oldest should be evicted"
+    finally:
+        _dispatch_started_at.clear()

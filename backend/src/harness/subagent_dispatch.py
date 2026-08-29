@@ -63,15 +63,51 @@ def sanitize(name: str) -> str:
 # ---------------------------------------------------------------------------
 
 
-_snapshotted: set[tuple[str, str]] = set()
+# Process memo: (thread_id, agent_id) → the version this thread is LOCKED to.
+#
+# It must hold the snapshotted *value*, not merely the fact that a snapshot
+# happened. Memoising only the fact and returning ``current_version`` on a hit
+# meant every dispatch after the first reported whatever the version is *now* —
+# so ``agent_config_version``, the LangSmith ``version:`` tag and the trace
+# metadata all drifted to current, and the drift check below was skipped
+# entirely (``agent.version_drift`` could never fire twice for a thread).
+#
+# Bounded: thread metadata in Postgres is the source of truth, so evicting an
+# entry is always safe — the next dispatch just re-reads and re-derives it.
+_snapshotted: dict[tuple[str, str], int] = {}
+
+_SNAPSHOT_MEMO_MAX = 2048
+
+
+def _memoise_snapshot(key: tuple[str, str], version: int) -> None:
+    """Record the locked version, evicting oldest-first past the cap."""
+    _snapshotted[key] = version
+    while len(_snapshotted) > _SNAPSHOT_MEMO_MAX:
+        _snapshotted.pop(next(iter(_snapshotted)), None)
+
+
+def _warn_if_drifted(
+    thread_id: str, agent_id: str, snapshotted: int, current_version: int
+) -> None:
+    if snapshotted != current_version:
+        log.warning(
+            "agent.version_drift",
+            thread_id=thread_id,
+            agent_id=agent_id,
+            snapshotted=snapshotted,
+            current=current_version,
+            note="loading current version; history table needed for strict replay",
+        )
 
 
 async def _ensure_version_snapshot(
     thread_id: str, agent_id: str, current_version: int
 ) -> int:
     key = (thread_id, agent_id)
-    if key in _snapshotted:
-        return current_version
+    memo = _snapshotted.get(key)
+    if memo is not None:
+        _warn_if_drifted(thread_id, agent_id, memo, current_version)
+        return memo
     try:
         from langgraph_runtime.database import connect
         from langgraph_runtime.ops import Threads
@@ -88,7 +124,8 @@ async def _ensure_version_snapshot(
             elif isinstance(got, dict):
                 existing = got
             if existing is None:
-                _snapshotted.add(key)
+                # No thread row to snapshot into — don't memoise, or we'd pin
+                # a value we never actually persisted. Retry on the next call.
                 return current_version
             meta = existing.get("metadata") or {}
             versions = dict(meta.get("agent_versions") or {})
@@ -102,19 +139,12 @@ async def _ensure_version_snapshot(
                 if hasattr(patched, "__aiter__"):
                     async for _ in patched:
                         break
-                _snapshotted.add(key)
+                _memoise_snapshot(key, current_version)
                 return current_version
-            _snapshotted.add(key)
-            if int(snapped) != current_version:
-                log.warning(
-                    "agent.version_drift",
-                    thread_id=thread_id,
-                    agent_id=agent_id,
-                    snapshotted=snapped,
-                    current=current_version,
-                    note="loading current version; history table needed for strict replay",
-                )
-            return int(snapped)
+            snapped_int = int(snapped)
+            _memoise_snapshot(key, snapped_int)
+            _warn_if_drifted(thread_id, agent_id, snapped_int, current_version)
+            return snapped_int
     except Exception as e:  # pragma: no cover - best-effort
         log.warning("agent.version_snapshot_failed", thread_id=thread_id, error=str(e))
         return current_version

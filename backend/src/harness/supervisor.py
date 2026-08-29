@@ -201,6 +201,33 @@ _cache: dict[str, _CacheEntry] = {}
 _extract_tasks: set[asyncio.Task[dict[str, Any]]] = set()
 
 
+# Dispatch wall-clock start, keyed by the plan's deterministic ``call_id``.
+#
+# ``run_subagent_node`` re-runs from the top on every HITL resume, so a plain
+# local ``t0`` restarts and ``duration_ms`` ends up measuring only the leg after
+# the user's last answer — a subagent the user spent two minutes answering
+# reports a few hundred ms. Keying on ``call_id`` (stable across replays,
+# sealed into the plan by the router) makes the timer survive the pause.
+#
+# Entries are dropped when the dispatch completes; the cap bounds abandoned
+# ones (process restart mid-turn, node error). Losing an entry only costs
+# accuracy — the fallback is the old post-resume-only measurement.
+_dispatch_started_at: dict[str, float] = {}
+
+_DISPATCH_TIMER_MAX = 2048
+
+
+def _dispatch_start(call_id: str) -> float:
+    """Wall-clock start for ``call_id``, created once and reused across resumes."""
+    t0 = _dispatch_started_at.get(call_id)
+    if t0 is None:
+        t0 = time.monotonic()
+        _dispatch_started_at[call_id] = t0
+        while len(_dispatch_started_at) > _DISPATCH_TIMER_MAX:
+            _dispatch_started_at.pop(next(iter(_dispatch_started_at)), None)
+    return t0
+
+
 def _trailing_transcript_for_extract(
     messages: list[BaseMessage],
     *,
@@ -657,7 +684,9 @@ async def build_supervisor(user_id: str | None = None) -> Any:
         except Exception:  # pragma: no cover - not inside a streaming context
             pass
 
-        t0 = time.monotonic()
+        # Survives HITL pauses — this node re-runs from the top on resume, so a
+        # local t0 would only time the leg after the user's last answer.
+        t0 = _dispatch_start(call_id)
         result = await invoke_subagent(
             build=build,
             task=task,
@@ -666,6 +695,9 @@ async def build_supervisor(user_id: str | None = None) -> Any:
             stage_size=stage_size,
         )
         duration_ms = int((time.monotonic() - t0) * 1000)
+        # Only on completion: an interrupt propagates out of invoke_subagent
+        # above, deliberately leaving the entry in place for the resumed leg.
+        _dispatch_started_at.pop(call_id, None)
         result["stage"] = stage_idx
 
         finished_evt = {
