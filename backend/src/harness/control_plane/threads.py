@@ -15,13 +15,9 @@ SDK is the supported surface. Same code works against ``langgraph dev``
 
 from __future__ import annotations
 
-import os
-from functools import lru_cache
 from typing import Any, cast
 from uuid import UUID
 
-from langgraph_sdk import get_client
-from langgraph_sdk.client import LangGraphClient
 from sqlalchemy import bindparam, text
 from starlette.requests import Request
 from starlette.responses import Response
@@ -31,6 +27,7 @@ from harness import model_registry
 from harness.app_config import current_app_config
 from harness.control_plane._helpers import current_user_id, err, ok
 from harness.db import connection
+from harness.lg_client import client as lg_client
 from harness.logging_setup import get_logger
 from harness.model_registry import UnknownModelError
 
@@ -44,16 +41,9 @@ _TITLE_SYSTEM = (
 )
 
 
-@lru_cache(maxsize=1)
-def _client() -> LangGraphClient:
-    """One shared async SDK client, talking to the local LangGraph Server.
-
-    The base image binds the API on :8000 inside the container; ``langgraph
-    dev`` defaults to :2024. Override via ``LANGGRAPH_API_URL`` if needed.
-    """
-    url = os.environ.get("LANGGRAPH_API_URL", "http://localhost:8000")
-    api_key = os.environ.get("LANGGRAPH_API_KEY") or None
-    return get_client(url=url, api_key=api_key)
+# Moved to ``harness.lg_client`` so the subagent dispatch can share one client
+# (it needs the same thread-metadata API for the lock-config snapshot).
+_client = lg_client
 
 
 async def _title_model():

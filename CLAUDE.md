@@ -4,8 +4,8 @@ A self-hosted multi-agent platform built on LangGraph + deepagents. Single user
 (solo mode) for v1, designed so that flipping it to a multi-tenant subscription
 model later is additive, not a rebuild.
 
-**Status:** **v1.10 shipped.** This is a working system, not a design document —
-196 tracked files, running under Docker Compose.
+**Status:** **v1.11 shipped.** This is a working system, not a design document —
+running under Docker Compose.
 
 **Sources of truth, in priority order:**
 1. `ARCHITECTURE.md` — the full design *and* the **Design changelog** at the
@@ -128,9 +128,12 @@ Both bubble up through the **interrupt bridge** in `subagent_dispatch.py`
 fresh-vs-resume, re-raises the pending `Interrupt` at supervisor level, then
 resume-drives the subagent with `Command(resume=…)` under its own namespace.
 
-⚠️ **Single-subagent stages only.** In a parallel stage (`stage_size > 1`) an
-interrupting subagent stops with a graceful note instead of pausing. Parallel
-HITL is deferred — see `DEFERRED.md`.
+**Parallel stages included** (ADR-0013, v1.11). A subagent in a parallel stage
+pauses and asks normally; siblings keep running to completion in the same
+superstep. Several simultaneous asks queue and drain one card at a time, keyed
+by LangGraph's `Interrupt.id` — the runtime's own pending list is the queue, so
+don't add one. Every interrupt payload is stamped with the dispatching agent's
+`call_id`/`agent`/`agent_id` (overwritten, not defaulted).
 
 ### Skills
 

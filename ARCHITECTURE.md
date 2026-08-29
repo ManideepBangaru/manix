@@ -693,6 +693,97 @@ GET    /providers                   # list of supported providers + their models
 
 ## Design changelog (post-lock)
 
+### 2026-08-29 — Config-drift snapshot repaired (it had never worked in production)
+
+**Change.** `subagent_dispatch._ensure_version_snapshot` now reads and patches
+thread metadata through the LangGraph SDK client (`harness.lg_client`) instead of
+`langgraph_runtime.ops.Threads`, and serialises the read-modify-write with a
+per-thread `asyncio.Lock`.
+
+**Why.** The import never resolved in the licensed runtime image — `dir()` on
+that module at runtime returns `['TYPE_CHECKING']`, nothing else. Every call
+therefore fell into the function's `except` and returned `current_version`
+without writing anything, so **`thread.metadata.agent_versions` was never
+populated and the config-drift banner was permanently dark.** Production logs
+show `agent.version_snapshot_failed: cannot import name 'Threads' from
+'langgraph_runtime.ops'` on every dispatch, and every `/agent_versions` response
+at exactly 33 bytes — `{"stale":false,"stale_agents":[]}` — including right
+after an agent was edited twice.
+
+This also means the two drift fixes earlier today were inert: the version bumps
+were landing in `agent_configs`, but nothing was ever recorded on the thread to
+compare them against.
+
+`control_plane/threads.py` already knew this — its module docstring says the
+licensed runtime *"does not expose a Python `Threads` ops class"* and it has used
+the SDK over HTTP loopback all along. The dispatch simply never got the memo, so
+this change moves the shared client into `harness.lg_client` and points both at it.
+
+**The lock is not incidental.** `threads.update` replaces metadata wholesale, so
+two dispatches snapshotting one thread concurrently lose an entry: both read the
+old metadata, both merge their own agent, the second write clobbers the first.
+Parallel stages make that the common case — in the thread that motivated
+ADR-0013 both subagents called this within the same millisecond. Verified by
+disabling the lock and watching the regression test report
+`{'agent-b': 7} == {'agent-a': 1, 'agent-b': 7}`.
+
+**Impact.**
+
+- `backend/src/harness/lg_client.py` — new: the shared `@lru_cache`d SDK client.
+- `backend/src/harness/control_plane/threads.py` — its private `_client` now aliases the shared one.
+- `backend/src/harness/subagent_dispatch.py` — SDK-based snapshot; `_thread_locks` + `_thread_lock`; double-checked memo under the lock.
+- `backend/tests/test_version_snapshot.py` — 4 new tests: first dispatch writes and preserves existing metadata, an existing snapshot is read back without writing, concurrent dispatches keep both entries, and a client failure is non-fatal.
+
+**Classification.** Tweak — one new module, one substituted call path. No schema change.
+
+**Verification.** Backend 102 passed / 42 skipped; ruff clean on changed files.
+The SDK call path itself is exercised against a fake client — end-to-end
+confirmation is one real two-agent turn showing `agent_versions` populated and
+`/agent_versions` returning more than 33 bytes.
+
+### 2026-08-29 — v1.11: Parallel-stage HITL (ask while siblings keep working)
+
+**Change.** A subagent in a parallel stage can now pause and ask the user. Its
+siblings are not cancelled — they run to completion in the same superstep. When
+several ask at once the questions queue and drain one card at a time. Full
+rationale in [ADR-0013](docs/adr/0013-parallel-stage-hitl.md).
+
+**Why.** ADR-0012 deferred this and substituted a canned note
+(`_PARALLEL_HITL_NOTE`) whenever `stage_size > 1`. That silently dropped half of
+a two-part request in thread `01a04477-42c8-77a3-80dd-886e1e068dcb` while the
+run reported `status=success`. It was not a router error: `router_prompt.py`
+rule 5 tells the router to leave ambiguity for the specialist's `ask_user`, and
+rule 3 tells it to parallelize independent specialists — the prompt steers
+directly into a plan the runtime refused to execute.
+
+**What made it small.** Three probes against a real `StateGraph` overturned the
+assumption behind the deferral: (1) an interrupting branch does not cancel its
+siblings — a slow sibling's write was present in state *at the pause*; (2) a
+partial `Command(resume={id: value})` resolves one branch and leaves the rest
+cleanly pending, so `__interrupt__` is itself the queue; (3) the SDK already
+exposes `interrupts` (plural), documented for `Send()` fan-out. The change is
+therefore mostly a deletion.
+
+**Impact.**
+
+- `backend/src/harness/subagent_dispatch.py` — `stage_size` guard and `_PARALLEL_HITL_NOTE` removed; new `_tag_payload` stamps `call_id`/`agent`/`agent_id` (overwrite, not `setdefault` — dispatch identity is fact, payload identity is claim); `subagent.hitl_pause` log replaces `subagent.hitl_in_parallel_stage_skipped`.
+- `backend/src/harness/supervisor.py` — `_stage_size` dropped from the `Send` payload and `stage_size` from `run_subagent_node` / `invoke_subagent`.
+- `frontend/components/chat/Chat.tsx` — reads `stream.interrupts`; resume keyed by `Interrupt.id` (bare-value fallback retained); new `InterruptQueueBanner` when >1 pending.
+- `backend/tests/test_hitl_dispatch.py` — the parallel-skip test is replaced by three `Send`-fan-out tests: sibling completes during the pause, two asks queue and drain by id, and concurrent asks keep their own identity (adversarial: both interrupt with the *same* payload, so only dispatch-side stamping can tell them apart).
+
+Locked invariants preserved: ADR-0001 unaffected (the panel still narrates *how*); the ADR-0012 interrupt bridge is unchanged — only its parallel guard is gone; no schema change; `checkpoint_ns = sub:<name>:<call_id>` isolation unchanged.
+
+**Classification.** Refactor — 2 backend + 1 frontend source files, no migration, no topology change.
+
+**Verification.** Backend 98 passed / 42 skipped; frontend 11 passed; `tsc` clean; ruff clean on changed files.
+
+**Deferred (still relevant).** Answers remain sequential — simultaneous cards
+would need cross-resume client state and invite contradictory answers.
+`ASK_USER_BATCH_CAP` stays per dispatch, so an N-subagent stage can ask up to N
+batches in a turn. Strict lock-config-per-thread replay is still deferred. (The
+`agent.version_snapshot_failed` import bug noted here originally was fixed the
+same day — see the entry above.)
+
 ### 2026-08-29 — Four bug fixes: drift detection, cold-load tool chips, HITL timing
 
 **Change.** Four defects found in a bug hunt over the supervisor / dispatch /

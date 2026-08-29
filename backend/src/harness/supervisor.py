@@ -597,10 +597,6 @@ async def build_supervisor(user_id: str | None = None) -> Any:
                     {
                         "_task_spec": dispatched_spec,
                         "_stage": idx,
-                        # Stage fan-out width. HITL interrupts are surfaced to the
-                        # user only in single-subagent stages; parallel stages
-                        # auto-resolve them (ADR-0012, DEFERRED.md).
-                        "_stage_size": len(stage),
                     },
                 )
             )
@@ -609,7 +605,6 @@ async def build_supervisor(user_id: str | None = None) -> Any:
     async def run_subagent_node(payload: dict[str, Any]) -> dict[str, Any]:
         spec = payload["_task_spec"]
         stage_idx: int = payload["_stage"]
-        stage_size: int = payload.get("_stage_size", 1)
         agent_name: str = spec["agent_name"]
         task: str = spec["task"]
         call_id: str = spec["call_id"]
@@ -692,7 +687,6 @@ async def build_supervisor(user_id: str | None = None) -> Any:
             task=task,
             parent_cfg=parent_cfg,
             call_id=call_id,
-            stage_size=stage_size,
         )
         duration_ms = int((time.monotonic() - t0) * 1000)
         # Only on completion: an interrupt propagates out of invoke_subagent

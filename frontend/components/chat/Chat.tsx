@@ -184,15 +184,40 @@ export function Chat({ threadId }: Props) {
     }
   }, [threadId, messages]);
 
-  const interruptValue = (stream as unknown as { interrupt?: { value?: unknown } }).interrupt?.value;
+  // Parallel-stage HITL (ADR-0013): more than one subagent can be paused at
+  // once, so read the whole pending list rather than `stream.interrupt` — the
+  // SDK documents that as a convenience alias for `interrupts[0]`.
+  //
+  // LangGraph's pending list IS the queue; we don't keep one. Render its head,
+  // answer keyed by `Interrupt.id`, and resuming that one leaves the others
+  // pending — the next head arrives on the following stream update.
+  // Fall back to the singular `interrupt` if `interrupts` is ever absent at
+  // runtime. The access is behind a cast, so a hook that doesn't populate the
+  // plural field would silently yield an empty queue and render NO card at all
+  // — including the single-agent case that works today. `interrupt` is
+  // documented as an alias for `interrupts[0]`, so this degrades to exactly the
+  // pre-ADR-0013 behaviour instead of losing HITL entirely.
+  const s = stream as unknown as {
+    interrupts?: { id?: string; value?: unknown }[];
+    interrupt?: { id?: string; value?: unknown };
+  };
+  const pendingInterrupts = s.interrupts?.length
+    ? s.interrupts
+    : s.interrupt
+      ? [s.interrupt]
+      : [];
+  const headInterrupt = pendingInterrupts[0];
+  const interruptValue = headInterrupt?.value;
+  const queueDepth = pendingInterrupts.length;
   const approval = isToolApproval(interruptValue) ? interruptValue : null;
   const askUser = isAskUser(interruptValue) ? interruptValue : null;
   const askUserLegacy =
     !askUser && isAskUserLegacy(interruptValue) ? interruptValue : null;
-  // Any kind of HITL interrupt should disable the composer + bubble edit —
-  // including a legacy-shaped ask we can't answer, otherwise a typed message
-  // would land in thread state while the graph is still paused.
-  const interruptPending = !!approval || !!askUser || !!askUserLegacy;
+  // Gate on the QUEUE, not on whether we recognised the head's shape. A payload
+  // we can't render still holds the run paused; treating it as "not pending"
+  // would re-enable the composer and — now that answers drain a queue — hide
+  // every question behind it forever.
+  const interruptPending = pendingInterrupts.length > 0;
 
   function send(text: string) {
     lastSentRef.current = text;
@@ -220,9 +245,18 @@ export function Chat({ threadId }: Props) {
     if (text) send(text);
   }
 
+  /**
+   * Answer the interrupt currently on screen.
+   *
+   * Keyed by `Interrupt.id` so the answer reaches the branch that asked it —
+   * required once fan-out can pause several subagents at once, and harmless
+   * with one. Falls back to a bare value if the runtime gave us no id (older
+   * backends, static breakpoints), which is the pre-ADR-0013 contract.
+   */
   function resume(decision: unknown) {
+    const id = headInterrupt?.id;
     stream.submit(undefined, {
-      command: { resume: decision },
+      command: { resume: id ? { [id]: decision } : decision },
       streamMode: ["values", "messages", "updates", "custom"],
     });
   }
@@ -397,6 +431,9 @@ export function Chat({ threadId }: Props) {
             );
           })}
 
+          {interruptPending && queueDepth > 1 ? (
+            <InterruptQueueBanner depth={queueDepth} />
+          ) : null}
           {approval ? <HitlApprovalCard payload={approval} onResume={resume} /> : null}
           {askUser ? <AskUserCard payload={askUser} onResume={resume} /> : null}
           {askUserLegacy ? <AskUserStaleShapeCard payload={askUserLegacy} /> : null}
@@ -469,6 +506,25 @@ function EmptyHero() {
         <span className="dotsep" />
         <span><kbd>⌘K</kbd> for everything</span>
       </div>
+    </div>
+  );
+}
+
+/**
+ * Shown above the active card when more than one subagent is paused at once
+ * (ADR-0013). Answering the visible card resumes only that branch; the next
+ * question arrives on the following stream update, so the user is told a queue
+ * exists rather than being surprised by a second card appearing.
+ */
+function InterruptQueueBanner({ depth }: { depth: number }) {
+  const others = depth - 1;
+  return (
+    <div className="rf-drift-banner" role="status">
+      <span style={{ flex: 1, wordBreak: "break-word" }}>
+        {`${depth} specialists need your input. Answering this one keeps the rest running — ${
+          others === 1 ? "1 more question" : `${others} more questions`
+        } after this.`}
+      </span>
     </div>
   );
 }

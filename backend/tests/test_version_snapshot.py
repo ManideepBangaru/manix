@@ -14,6 +14,7 @@ These exercise the memo path directly: it returns before touching
 
 from __future__ import annotations
 
+import asyncio
 from typing import Any
 
 import pytest
@@ -94,6 +95,117 @@ async def test_memo_is_keyed_per_thread_and_agent() -> None:
 
     assert await _ensure_version_snapshot("thread-1", "agent-1", 99) == 2
     assert await _ensure_version_snapshot("thread-2", "agent-1", 99) == 9
+
+
+# ---------------------------------------------------------------------------
+# The snapshot write itself.
+#
+# This used to call ``langgraph_runtime.ops.Threads``, which does not exist at
+# runtime in the licensed image (the module exports only ``TYPE_CHECKING``), so
+# EVERY call fell into the ``except`` and no snapshot was ever written — the
+# config-drift banner was permanently dark in production. It now goes through
+# the LangGraph SDK client, the same surface the control plane has always used.
+# ---------------------------------------------------------------------------
+
+
+class _FakeThreads:
+    def __init__(self, meta: dict[str, Any] | None = None) -> None:
+        self.meta: dict[str, Any] = meta if meta is not None else {}
+        self.updates: list[dict[str, Any]] = []
+        self.get_calls = 0
+
+    async def get(self, thread_id: str) -> dict[str, Any]:
+        self.get_calls += 1
+        # Read FIRST, then yield — that ordering is the race window. The server
+        # reads at request time and the response travels back while a second
+        # request is already in flight, so a concurrent caller can be holding a
+        # snapshot that is already stale. Reading after the yield would hand
+        # back fresh state and the concurrency test below would pass even with
+        # the lock removed.
+        snapshot = dict(self.meta)
+        await asyncio.sleep(0)
+        return {"thread_id": thread_id, "metadata": snapshot}
+
+    async def update(self, thread_id: str, metadata: dict[str, Any]) -> None:
+        # ``threads.update`` REPLACES metadata wholesale — model that exactly,
+        # so a partial write would visibly lose keys.
+        self.meta = dict(metadata)
+        self.updates.append(dict(metadata))
+
+
+class _FakeClient:
+    def __init__(self, threads: _FakeThreads) -> None:
+        self.threads = threads
+
+
+@pytest.fixture
+def fake_threads(monkeypatch: pytest.MonkeyPatch) -> _FakeThreads:
+    threads = _FakeThreads({"owner_id": "me", "title": "Movie night"})
+    monkeypatch.setattr(
+        subagent_dispatch, "lg_client", lambda: _FakeClient(threads)
+    )
+    return threads
+
+
+@pytest.mark.asyncio
+async def test_first_dispatch_writes_the_snapshot(fake_threads: _FakeThreads) -> None:
+    got = await _ensure_version_snapshot("thread-1", "agent-1", current_version=4)
+
+    assert got == 4
+    assert fake_threads.meta["agent_versions"] == {"agent-1": 4}
+    # Pre-existing metadata must survive the merge.
+    assert fake_threads.meta["owner_id"] == "me"
+    assert fake_threads.meta["title"] == "Movie night"
+
+
+@pytest.mark.asyncio
+async def test_existing_snapshot_is_read_back_not_overwritten(
+    fake_threads: _FakeThreads,
+) -> None:
+    fake_threads.meta["agent_versions"] = {"agent-1": 2}
+
+    got = await _ensure_version_snapshot("thread-1", "agent-1", current_version=9)
+
+    assert got == 2, "the thread stays locked to the version it snapshotted"
+    assert fake_threads.updates == [], "reading a snapshot must not write"
+
+
+@pytest.mark.asyncio
+async def test_concurrent_dispatches_do_not_lose_each_others_entries(
+    fake_threads: _FakeThreads,
+) -> None:
+    """Parallel stages make the read-modify-write race the common case.
+
+    Both subagents snapshot the same thread within a millisecond of each other
+    (exactly what the production logs show). Without the per-thread lock, both
+    read the old metadata and the second ``update`` clobbers the first agent's
+    entry — silently un-tracking one agent for the life of the thread.
+    """
+    results = await asyncio.gather(
+        _ensure_version_snapshot("thread-1", "agent-a", 1),
+        _ensure_version_snapshot("thread-1", "agent-b", 7),
+    )
+
+    assert sorted(results) == [1, 7]
+    assert fake_threads.meta["agent_versions"] == {"agent-a": 1, "agent-b": 7}
+    assert fake_threads.meta["owner_id"] == "me"
+
+
+@pytest.mark.asyncio
+async def test_snapshot_failure_is_non_fatal(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A snapshot problem must never take down the dispatch."""
+
+    class _Boom:
+        @property
+        def threads(self) -> Any:
+            raise RuntimeError("server unreachable")
+
+    monkeypatch.setattr(subagent_dispatch, "lg_client", lambda: _Boom())
+
+    got = await _ensure_version_snapshot("thread-1", "agent-1", current_version=3)
+
+    assert got == 3, "falls back to the current version rather than raising"
+    assert ("thread-1", "agent-1") not in _snapshotted, "a failed write must not memoise"
 
 
 def test_memo_is_bounded_and_evicts_oldest_first() -> None:
