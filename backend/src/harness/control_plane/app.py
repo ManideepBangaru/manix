@@ -43,7 +43,6 @@ from starlette.responses import Response
 from starlette.routing import Route
 
 from harness.app_config import load_app_config
-from harness.checkpoint import get_checkpointer
 from harness.control_plane import agents, generate, models, settings, skills, threads
 from harness.control_plane._helpers import ok
 from harness.logging_setup import configure_logging, get_logger
@@ -63,7 +62,6 @@ async def lifespan(_app: Starlette) -> AsyncIterator[None]:
     await import_legacy_skill_folders()  # one-time: pre-005 skill folders → DB
     await seed_default_agent()  # first boot: one agent on the chosen provider
     await seed_example_skill()  # first boot: an example skill so /skills isn't empty
-    await get_checkpointer()  # eager setup so the first request doesn't pay for it
     log.info("harness.ready")
     yield
     log.info("harness.shutdown")

@@ -46,12 +46,11 @@ from langchain_core.messages import AIMessage, BaseMessage, BaseMessageChunk, Sy
 from langchain_core.runnables import RunnableConfig
 from langgraph.graph import END, START, StateGraph
 from langgraph.graph.message import add_messages
-from langgraph.types import Send
+from langgraph.types import Checkpointer, Send
 from sqlalchemy import text
 
 from harness import model_registry
 from harness.app_config import current_app_config
-from harness.checkpoint import get_checkpointer
 from harness.db import connection
 from harness.logging_setup import get_logger
 from harness.memory_client import get_user_profile_block, trigger_extract
@@ -307,8 +306,25 @@ def _schedule_post_turn_extract(
 # ---------------------------------------------------------------------------
 
 
-async def build_supervisor(user_id: str | None = None) -> Any:
-    """Return a compiled supervisor graph for ``user_id`` (default: solo owner)."""
+async def build_supervisor(
+    user_id: str | None = None,
+    *,
+    checkpointer: Checkpointer = None,
+) -> Any:
+    """Return a compiled supervisor graph for ``user_id`` (default: solo owner).
+
+    ``checkpointer`` defaults to ``None``, which means "inherit" — the Agent
+    Server injects its own saver into every factory graph on every run
+    (``langgraph_api.graph`` does ``copy(update={"checkpointer": ...})``), so
+    compiling one in here only added a second connection pool and a duplicate
+    ``setup()`` that created tables nobody read. The shared-saver invariant the
+    HITL bridge depends on (ADR-0012) still holds; the server provides it.
+
+    The parameter exists so tests can inject an ``InMemorySaver`` and drive a
+    thread across turns. Typed ``Checkpointer`` rather than
+    ``BaseCheckpointSaver | None`` because ``False`` ("never inherit") is a
+    meaningful third value.
+    """
     user_id = user_id or current_app_config().owner_id
 
     settings = await _load_supervisor_settings(user_id)
@@ -331,8 +347,6 @@ async def build_supervisor(user_id: str | None = None) -> Any:
         model=settings["supervisor_model"],
         subagents=[b.name for b in builds],
     )
-
-    checkpointer = await get_checkpointer()
 
     # Provider + decrypted key come from the models catalog (ADR-0009); ollama
     # base_url is injected by build_chat_model. If the supervisor model isn't in

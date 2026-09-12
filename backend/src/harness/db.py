@@ -65,8 +65,9 @@ async def ensure_database() -> None:
     already there. Raises if the server itself is unreachable, since at that
     point the operator needs to fix the env / start Postgres.
     """
-    import asyncpg
     from urllib.parse import urlparse, urlunparse
+
+    import asyncpg
 
     url = sync_database_url()
     parsed = urlparse(url)

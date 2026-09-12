@@ -9,32 +9,15 @@ running can still ``uv run pytest`` and get green.
 
 from __future__ import annotations
 
-import os
 from collections.abc import Iterator
 from typing import Any
 
-import psycopg
 import pytest
 from starlette.testclient import TestClient
 
+from tests.dbutil import requires_db
 
-def _postgres_reachable() -> bool:
-    url = os.environ.get(
-        "DATABASE_URL", "postgresql://harness:harness@localhost:5432/harness"
-    )
-    sync_url = url.replace("postgresql+asyncpg://", "postgresql://", 1)
-    try:
-        with psycopg.connect(sync_url, connect_timeout=2) as conn:
-            conn.execute("SELECT 1")
-        return True
-    except Exception:
-        return False
-
-
-pytestmark = pytest.mark.skipif(
-    not _postgres_reachable(),
-    reason="Postgres unreachable — start it with `docker compose up -d postgres`",
-)
+pytestmark = requires_db
 
 
 @pytest.fixture(scope="module")

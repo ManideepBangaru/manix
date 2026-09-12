@@ -178,9 +178,12 @@ Yellow = supervisor graph nodes. Blue = user-created deep-agents.
 
 Three properties carry most of the design weight:
 
-- **Supervisor and all subagents share one `AsyncPostgresSaver`** — that's what
-  lets HITL interrupts unwind cleanly across the boundary, and what the
-  interrupt bridge (ADR-0012) relies on to find a paused subagent again.
+- **Supervisor and all subagents share one checkpointer** — that's what lets HITL
+  interrupts unwind cleanly across the boundary, and what the interrupt bridge
+  (ADR-0012) relies on to find a paused subagent again. **The Agent Server
+  provides it**, injecting its own saver into the factory graph on every run;
+  the harness compiles with `checkpointer=None` ("inherit") and no longer owns a
+  pool of its own. The invariant is unchanged — only its owner is.
 - **Each subagent run is isolated under `checkpoint_ns = sub:<name>:<call_id>`**,
   where `call_id` is sealed deterministically into the plan. Two parallel runs of
   the same agent never collide.
@@ -447,8 +450,11 @@ The frontend's `useStream` sees the interrupt event and renders `HitlApprovalCar
 > so the stage never dangles. Deferred — see `DEFERRED.md`.
 
 **Key requirement that makes this work:** supervisor and all subagents share the
-same `AsyncPostgresSaver` instance. If they didn't, the bridge could not find the
-paused subagent's state to resume it. **This is non-negotiable.**
+same checkpointer instance. If they didn't, the bridge could not find the paused
+subagent's state to resume it. **This is non-negotiable** — but it is satisfied
+by the runtime, not by us: `langgraph_api` overwrites `graph.checkpointer` on
+every run of a factory graph, so the supervisor compiles with `None` ("inherit")
+and the subagents, compiled without one, inherit the same instance.
 
 ---
 
@@ -692,6 +698,41 @@ GET    /providers                   # list of supported providers + their models
 ---
 
 ## Design changelog (post-lock)
+
+### 2026-09-13 — The harness stops owning a checkpointer; the supervisor graph becomes testable
+
+**Change.** `build_supervisor` takes a `checkpointer: Checkpointer = None` kwarg and no longer
+calls `get_checkpointer()`. `harness/checkpoint.py` is deleted, along with the eager
+`get_checkpointer()` in the control-plane lifespan. New `tests/dbutil.py` holds the Postgres
+helpers four test modules each carried a private copy of, and `conftest.py` gains a
+`FakeChatModel` + `supervisor_env` fixture.
+
+**Why.** `langgraph_api.graph` does `graph_obj.copy(update={"checkpointer": checkpointer})`
+unconditionally for factory graphs, so the `AsyncPostgresSaver` we compiled in was overwritten on
+every single run. It bought nothing and cost a second 20-connection pool plus a `setup()` that ran
+its `CREATE TABLE` DDL from **every** process at boot (the API process and the queue worker both
+enter the lifespan) to create tables nobody read. The shared-saver invariant ADR-0012 depends on is
+unchanged — the runtime supplies it.
+
+The test scaffolding is the other half. Nothing imported `build_supervisor`, so the gather over
+agent builds, the router's unknown-agent fallback and `emit_final`'s no-re-polish rule had no
+coverage at all; they were reachable only by running the real app against Postgres with a provider
+key. Patch targets are load-bearing and fail silently when wrong: `supervisor.py` binds most of its
+collaborators with `from … import`, so they must be patched as `harness.supervisor.<name>`, while
+`build_model_for` is called through the module and is patched at its home.
+
+**Impact.**
+- `backend/src/harness/supervisor.py` — `Checkpointer` import, new kwarg, eager fetch removed.
+- `backend/src/harness/control_plane/app.py` — import + lifespan call removed.
+- `backend/src/harness/checkpoint.py` — **deleted**.
+- `backend/tests/dbutil.py` — new: `postgres_reachable`, `requires_db`, `sync_run` (keeping the
+  load-bearing `get_engine.cache_clear()`), `migrated_fixture`. The dead, weaker `has_db` fixture
+  is gone.
+- `backend/tests/test_supervisor_graph.py` — new: 5 tests, no DB, no provider key.
+- Suite: 111 → 116 passing, and the supervisor tests run in 0.5 s instead of 31 s because they no
+  longer dial Postgres.
+
+**Classification.** Tweak — one parameter, one deletion. No schema change, no contract change.
 
 ### 2026-08-29 — Activity events drop the answer text and the plan copy
 
