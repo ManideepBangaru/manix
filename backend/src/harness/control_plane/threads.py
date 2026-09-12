@@ -45,6 +45,17 @@ _TITLE_SYSTEM = (
 # (it needs the same thread-metadata API for the lock-config snapshot).
 _client = lg_client
 
+# Fields the sidebar actually consumes (`ThreadSummary` in
+# frontend/lib/control-plane.ts is exactly these four; the UI reads only
+# `thread_id` and `metadata.title`).
+#
+# Without an explicit select, `threads.search` returns every column — including
+# `values`, i.e. the full message history AND the cumulative `activity_log` of
+# every thread it returns. At limit=200 that was an 886 KB response for a
+# *sidebar*, refetched on load, after each new thread, and after each title
+# write. It grows with every thread and every turn, forever.
+_LIST_SELECT = ["thread_id", "created_at", "updated_at", "metadata"]
+
 
 async def _title_model():
     """Build the model used to title threads, from the DB catalog (ADR-0009).
@@ -97,6 +108,7 @@ async def list_threads(request: Request) -> Response:
         offset=0,
         sort_by="updated_at",
         sort_order="desc",
+        select=_LIST_SELECT,
     )
     visible = [
         t for t in raw
@@ -189,6 +201,7 @@ async def delete_thread(request: Request) -> Response:
             offset=0,
             sort_by="created_at",
             sort_order="asc",
+            select=["thread_id"],  # BFS only follows ids
         )
         for child in children:
             cid_raw = child.get("thread_id")

@@ -25,6 +25,7 @@ turn" bubble from the UI.
 from __future__ import annotations
 
 import asyncio
+import json
 import re
 from typing import Any
 
@@ -47,7 +48,12 @@ except Exception:  # pragma: no cover - defensive for older langgraph
 # Per-subagent-call transcript caps. We only need enough for users to see
 # *how* the subagent answered; the full record lives in LangSmith.
 _TRANSCRIPT_MAX_MESSAGES = 120
-_TRANSCRIPT_MAX_CHARS_PER_MSG = 4000
+# Tool-call args are the only variable-size field left in a projected message
+# (see ``_project_message`` — message content is deliberately not carried).
+# The panel renders at most 80 chars of args (`ARGS_PREVIEW_MAX` in
+# activityReducer.ts); 200 leaves headroom for a longer preview without paying
+# for it in state that accumulates for the life of the thread.
+_TRANSCRIPT_MAX_ARG_CHARS = 200
 
 log = get_logger(__name__)
 
@@ -482,8 +488,9 @@ def _serialize_transcript(msgs: list[BaseMessage]) -> tuple[list[dict[str, Any]]
     carrying the task, which the activity card already shows in
     ``subagent_started.task``. Keeps the order of the rest.
 
-    Caps total message count and per-message content size so we don't bloat
-    the supervisor's checkpoint. LangSmith retains the full record.
+    Caps total message count so we don't bloat the supervisor's checkpoint;
+    ``_project_message`` carries no message bodies at all. LangSmith retains
+    the full record.
     """
     if not msgs:
         return [], False
@@ -524,13 +531,42 @@ def _message_text(m: BaseMessage) -> str:
     return str(raw_content) if raw_content is not None else ""
 
 
-def _project_message(m: BaseMessage) -> dict[str, Any]:
-    msg_type = getattr(m, "type", None) or "ai"
-    content = _message_text(m)
-    if len(content) > _TRANSCRIPT_MAX_CHARS_PER_MSG:
-        content = content[:_TRANSCRIPT_MAX_CHARS_PER_MSG] + "\n…(truncated)"
+def _cap_args(args: Any) -> Any:
+    """Bound a tool call's args for transport.
 
-    out: dict[str, Any] = {"role": msg_type, "content": content}
+    The panel only ever renders an 80-char preview, but deepagents' filesystem
+    tools (``write_file`` / ``edit_file``) put whole file bodies in ``args`` —
+    unbounded, and cumulative in ``activity_log`` for the life of the thread.
+    Oversized args degrade to a truncated JSON string, which the frontend's
+    ``previewArgs`` already accepts (it handles both objects and strings).
+    """
+    if args is None:
+        return None
+    try:
+        blob = json.dumps(args, ensure_ascii=False, default=str)
+    except Exception:  # pragma: no cover - exotic arg types
+        blob = str(args)
+    if len(blob) <= _TRANSCRIPT_MAX_ARG_CHARS:
+        return args
+    return blob[:_TRANSCRIPT_MAX_ARG_CHARS] + "…"
+
+
+def _project_message(m: BaseMessage) -> dict[str, Any]:
+    """Project one subagent message down to what the Activity Panel consumes.
+
+    **Carries no message content, by design.** The panel's only consumer of a
+    transcript is ``extractToolsFromTranscript``, which reads exactly ``role``
+    and ``tool_calls``. Shipping message bodies meant up to 4 KB × 120 messages
+    per subagent — ~480 KB a turn, ~1 MB for a two-agent stage — accumulating in
+    the cumulative ``activity_log``, re-sent on every ``values`` stream event,
+    and re-parsed by the browser on every update. None of it was ever read.
+
+    It also sat badly with ADR-0001: the panel narrates *how*, not *what*, yet
+    the subagent's answer text was being carried into the panel's own data
+    structure and persisted in the checkpoint. LangSmith retains the full
+    record; that is where it belongs.
+    """
+    out: dict[str, Any] = {"role": getattr(m, "type", None) or "ai"}
     name = getattr(m, "name", None)
     if name:
         out["name"] = name
@@ -540,7 +576,7 @@ def _project_message(m: BaseMessage) -> dict[str, Any]:
             {
                 "id": tc.get("id"),
                 "name": tc.get("name"),
-                "args": tc.get("args"),
+                "args": _cap_args(tc.get("args")),
             }
             for tc in tool_calls
         ]

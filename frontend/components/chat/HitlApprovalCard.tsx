@@ -23,8 +23,18 @@ export function HitlApprovalCard({ payload, onResume }: Props) {
   const [parseError, setParseError] = useState<string | null>(null);
 
   function decide(decision: unknown) {
+    if (busy) return;
     setBusy(true);
-    try { onResume(decision); } finally { setBusy(false); }
+    try {
+      onResume(decision);
+    } catch (e) {
+      // Latch `busy` until the card unmounts. Clearing it in a `finally` put it
+      // back in the same tick (`onResume` is synchronous), so React batched
+      // true→false and the busy state never rendered — the card stayed fully
+      // interactive for the whole resume round-trip and read as frozen.
+      setBusy(false);
+      throw e;
+    }
   }
 
   function submitEdit() {
@@ -117,6 +127,12 @@ export function HitlApprovalCard({ payload, onResume }: Props) {
       </div>
 
       <div className="rf-hitl-actions">
+        {busy ? (
+          <span className="hint" aria-live="polite">
+            Sending your decision — {payload.agent} is picking up where it left
+            off…
+          </span>
+        ) : null}
         {!editing ? (
           <>
             <button className="rf-ghost-btn" onClick={() => setEditing(true)} disabled={busy}>Edit args</button>
@@ -125,7 +141,7 @@ export function HitlApprovalCard({ payload, onResume }: Props) {
               Deny
             </button>
             <button className="rf-primary-btn" onClick={() => decide("approve")} disabled={busy}>
-              <Icons.Check size={13} /> Approve &amp; run
+              <Icons.Check size={13} /> {busy ? "Sending…" : "Approve & run"}
             </button>
           </>
         ) : (
@@ -133,7 +149,7 @@ export function HitlApprovalCard({ payload, onResume }: Props) {
             <button className="rf-ghost-btn" onClick={() => setEditing(false)} disabled={busy}>Cancel edit</button>
             <span style={{ flex: 1 }} />
             <button className="rf-primary-btn" onClick={submitEdit} disabled={busy}>
-              <Icons.Check size={13} /> Run with edits
+              <Icons.Check size={13} /> {busy ? "Sending…" : "Run with edits"}
             </button>
           </>
         )}

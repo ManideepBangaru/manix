@@ -29,7 +29,10 @@ export type RouterDecidedEntry = {
   ts: string;
   mode: "chitchat" | "delegate";
   rationale: string;
-  stages: { agent_name: string; task: string; call_id: string }[][];
+  /** Older backends copied the whole plan in here. Never read — each task is
+   *  already carried per-agent in `subagent_started.task`. Optional so
+   *  pre-existing checkpoints still type-check. */
+  stages?: { agent_name: string; task: string; call_id: string }[][];
 };
 
 export type StageStartedEntry = {
@@ -61,7 +64,11 @@ export type SubagentFinishedEntry = {
   call_id: string;
   agent_name: string;
   agent_id: string;
-  content: string;
+  /** The subagent's answer text. No longer sent (ADR-0001: the panel narrates
+   *  *how*, not *what* — the answer reaches the user via emit_final's
+   *  AIMessage). Optional so pre-existing checkpoints still type-check; the
+   *  reducer must never read it. */
+  content?: string;
   transcript: unknown[];
   transcript_truncated: boolean;
   duration_ms: number;

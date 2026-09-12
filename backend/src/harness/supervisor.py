@@ -432,12 +432,17 @@ async def build_supervisor(user_id: str | None = None) -> Any:
             rationale=plan_dict["rationale"],
         )
 
+        # No ``stages`` here on purpose. The panel reads only ``mode`` and
+        # ``rationale``; the plan's task strings are already carried per-agent
+        # in ``subagent_started.task``, and after dependency splicing each task
+        # can hold up to ``_DEP_SPLICE_CAP`` bytes of upstream context. Copying
+        # the whole plan into the cumulative ``activity_log`` duplicated all of
+        # that, forever, for nothing. The plan lives in ``state["plan"]``.
         activity_evt: dict[str, Any] = {
             "kind": "router_decided",
             "ts": _now(),
             "mode": plan_dict["mode"],
             "rationale": plan_dict["rationale"],
-            "stages": plan_dict["stages"],
         }
         # ``None`` for ``stage_results`` / ``stage_outputs`` is the explicit
         # reset signal handled by ``_reset_or_extend`` and
@@ -631,7 +636,6 @@ async def build_supervisor(user_id: str | None = None) -> Any:
                 "call_id": call_id,
                 "agent_name": agent_name,
                 "agent_id": "",
-                "content": placeholder,
                 "transcript": [],
                 "transcript_truncated": False,
                 "duration_ms": 0,
@@ -694,6 +698,12 @@ async def build_supervisor(user_id: str | None = None) -> Any:
         _dispatch_started_at.pop(call_id, None)
         result["stage"] = stage_idx
 
+        # No ``content`` here on purpose — ADR-0001: the panel narrates *how*,
+        # not *what*. The reducer reads only call_id / ts / duration_ms /
+        # transcript; the answer text already reaches the user through
+        # emit_final's AIMessage, and carrying a second copy into the
+        # cumulative activity_log meant re-shipping every subagent's full
+        # answer on every state update for the life of the thread.
         finished_evt = {
             "kind": "subagent_finished",
             "ts": _now(),
@@ -701,7 +711,6 @@ async def build_supervisor(user_id: str | None = None) -> Any:
             "call_id": call_id,
             "agent_name": result["agent_name"],
             "agent_id": result.get("agent_id", ""),
-            "content": result["content"],
             "transcript": result.get("transcript", []),
             "transcript_truncated": bool(result.get("transcript_truncated")),
             "duration_ms": duration_ms,

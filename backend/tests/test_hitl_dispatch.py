@@ -251,7 +251,14 @@ async def test_one_agent_asks_while_its_sibling_keeps_working() -> None:
 
     done = await parent.ainvoke(Command(resume="action"), config=cfg)
     assert "__interrupt__" not in done
-    assert {r["content"] for r in done["results"]} == {"news done", "picked:action"}
+    # Exactly one entry each: the completed sibling must NOT re-run and append a
+    # second result on resume. `stage_results` feeds emit_final, so a duplicate
+    # would render the same agent's answer twice in the final message.
+    assert len(done["results"]) == 2, done["results"]
+    assert sorted(r["content"] for r in done["results"]) == [
+        "news done",
+        "picked:action",
+    ]
 
 
 async def test_two_agents_asking_queue_and_drain_one_at_a_time() -> None:

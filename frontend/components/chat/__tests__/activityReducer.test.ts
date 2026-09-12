@@ -41,9 +41,9 @@ describe("reduceActivity", () => {
         transcript: [
           {
             // Real backend shape — `subagent_dispatch._project_message` emits
-            // the message kind under `role`, not `type`.
+            // the message kind under `role` (not `type`) and carries NO
+            // message body: the panel only ever reads role + tool_calls.
             role: "ai",
-            content: "Here is the answer about X.",
             tool_calls: [{ id: "tc-1", name: "web_search", args: { q: "latest X" } }],
           },
         ],
@@ -271,6 +271,43 @@ describe("reduceActivity", () => {
     expect(row.tools).toHaveLength(0);
   });
 
+  // The panel narrates *how*, not *what* (ADR-0001). The backend therefore
+  // stopped sending `subagent_finished.content` (the agent's whole answer) and
+  // `router_decided.stages` (the whole plan, each task potentially carrying
+  // kilobytes of spliced upstream context). Both were dead weight in the
+  // cumulative activity_log. This pins the consumer side: a timeline must be
+  // complete without them, so the reducer can't start depending on them again.
+  it("builds a full timeline without answer text or the plan", () => {
+    const log: ActivityLogEntry[] = [
+      { kind: "router_decided", ts: ts(0), mode: "delegate", rationale: "two specialists" },
+      { kind: "subagent_started", ts: ts(10), stage: 0, call_id: "c1", agent_name: "news", agent_id: "n1", task: "latest AI news" },
+      {
+        kind: "subagent_finished",
+        ts: ts(90),
+        stage: 0,
+        call_id: "c1",
+        agent_name: "news",
+        agent_id: "n1",
+        transcript: [
+          { role: "ai", tool_calls: [{ id: "t1", name: "web_search", args: { q: "ai" } }] },
+        ],
+        transcript_truncated: false,
+        duration_ms: 80,
+      },
+      { kind: "final_emitted", ts: ts(100), message_id: "m9", mode: "delegate", source_agents: ["news"] },
+    ];
+
+    const t = reduceActivity(log, []).get("m9")!;
+
+    expect(t.mode).toBe("delegate");
+    expect(t.rationale).toBe("two specialists");
+    expect(t.agentCount).toBe(1);
+    expect(t.subagents[0].status).toBe("complete");
+    expect(t.subagents[0].durationMs).toBe(80);
+    expect(t.subagents[0].task).toBe("latest AI news");
+    expect(t.toolCount).toBe(1);
+  });
+
   // Regression: the backend projects transcript messages with the kind under
   // `role` (subagent_dispatch._project_message). Reading `type` instead made
   // extractToolsFromTranscript return [] for every real payload, so cold-load
@@ -292,7 +329,7 @@ describe("reduceActivity", () => {
     it("reads the backend's `role` key", () => {
       const t = reduceActivity(
         withTranscript([
-          { role: "ai", content: "", tool_calls: [{ id: "tc-1", name: "web_search", args: { q: "x" } }] },
+          { role: "ai", tool_calls: [{ id: "tc-1", name: "web_search", args: { q: "x" } }] },
         ]),
         [],
       ).get("m1")!;
@@ -313,8 +350,8 @@ describe("reduceActivity", () => {
     it("skips non-ai transcript messages", () => {
       const t = reduceActivity(
         withTranscript([
-          { role: "human", content: "t" },
-          { role: "tool", content: "result", tool_call_id: "tc-1" },
+          { role: "human" },
+          { role: "tool", name: "web_search", tool_call_id: "tc-1" },
         ]),
         [],
       ).get("m1")!;
