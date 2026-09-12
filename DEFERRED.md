@@ -16,13 +16,16 @@ We are past v1.0. Treat the items below as deferred *from this baseline*, not fr
 
 - **v1.0** — initial scaffold (supervisor + deepagent subagents + HITL + PostgresSaver + control plane + chat UI).
 - **v1.1 (shipped)** — Router-Plan-Dispatch supervisor: structured `PlanLLM { stages: list[list[TaskSpec]] }`, parallel fan-out via `Send` edges, direct `invoke_subagent` dispatch with isolated `checkpoint_ns=sub:<name>:<call_id>`. Entries below that reference "v1.1 supports sequential multi-stage delegation" mean *this is already shipped*.
-- **v1.2 (shipped)** — Activity Timeline: `activity_log` channel + persisted subagent transcripts (capped 120 msgs / 4 KB each) + frontend `ActivityTimeline.tsx` / `SubagentCard.tsx`. Entries below referencing "v1.2 ships persisted subagent transcripts" mean *this is already shipped*.
+- **v1.2 (shipped)** — Activity Panel: `activity_log` channel + persisted subagent transcripts (capped 120 msgs / 4 KB each) + the frontend Activity Panel (`ActivityPanel.tsx` / `activityReducer.ts` / `useActivityStream.ts` — the older `ActivityTimeline.tsx` / `SubagentCard.tsx` split no longer exists). Entries below referencing "v1.2 ships persisted subagent transcripts" mean *this is already shipped*.
 - **v1.5 (shipped)** — Sharper Orchestration: (a) `POST /agents/test` + inline Test panel, (b) user-configurable sub-sub-agents (`agent_sub_subagents` table + per-agent UI tab), (c) typed inter-stage data channel (`stage_outputs` reducer + `depends_on_stages` on `TaskSpecLLM` + server-side splicing in `fan_out`).
 - **v1.6 (shipped\*)** — Ask-User HITL: builtin `ask_user(question, options[], allow_other, multi_select, rationale)` tool injected into every subagent (`agent_configs.ask_user_enabled DEFAULT TRUE`), `interrupt(...)`-based chip-card UI in chat (`AskUserCard.tsx`), Skip + Other support, hard cap of 3 distinct asks per dispatch, Test-panel preview via `GraphInterrupt` capture. See [ADR-0007](docs/adr/0007-ask-user-hitl-via-builtin-tool.md). **\*Correction (2026-07-17):** only the emit side + Test-panel preview shipped. **Resume through the real supervisor dispatch was never implemented** — `invoke_subagent` drove the subagent with a fresh task message and never threaded `Command(resume=...)` back into the paused `interrupt()`. Fixed by the interrupt bridge, [ADR-0012](docs/adr/0012-hitl-resume-through-imperative-dispatch.md) (v1.10).
 - **v1.7 (shipped\*)** — Batched Ask-User: `ask_user(questions[1-3], rationale)` replaces the single-question schema; one `interrupt(...)` renders one card with stacked question groups, one Submit, position-matched `{answers: [...]}` resume. `ASK_USER_BATCH_CAP = 1` distinct batch per dispatch (total question budget ≤3 unchanged). Movie-recommender cold-start migrated to prose-titles-ask + one 3-question batch. See [ADR-0008](docs/adr/0008-ask-user-batched-asks.md). **\*Same correction as v1.6** — the batched schema shipped, but end-to-end resume only works as of [ADR-0012](docs/adr/0012-hitl-resume-through-imperative-dispatch.md).
-- **v1.10 (shipped)** — HITL interrupt bridge: `ask_user` + tool-approval now pause the supervisor thread and resume the exact paused subagent (`sub:<name>:<call_id>`) end-to-end, for **single-subagent stages**. See [ADR-0012](docs/adr/0012-hitl-resume-through-imperative-dispatch.md). Parallel-stage HITL deferred (below).
 - **v1.8 (shipped)** — DB-first configuration: the `models` table + encrypted API keys are the source of truth (Fernet, `HARNESS_ENCRYPTION_KEY`); `app_settings` holds general app config; `.env` is gone (boot-only secrets live in a setup.sh-generated `docker-compose.override.yml`); skills move DB-only (`skills.body` + `skill_assets`); `setup.sh` provisions the DB first then writes config via `python -m harness.setup_cli apply`. See [ADR-0009](docs/adr/0009-models-and-secrets-in-postgres.md), [ADR-0010](docs/adr/0010-zero-dotenv-db-first-setup.md), [ADR-0011](docs/adr/0011-skills-storage-db-only.md).
-- **Lock-config-per-thread (partially shipped)** — version snapshot + drift warning is live; full historical replay is still in this file (see v1.5 section below).
+- **v1.9 (shipped)** — Frontend-driven model config (**Settings → Models & keys**; `setup.sh` no longer prompts for provider/model; the catalog is hard-enforced by `model_registry.is_enabled`) + memory extraction moved into the harness (`harness.memory_extract` via `model_registry`) so it runs on the user's default catalog model rather than being OpenAI-only. Amends [ADR-0006](docs/adr/0006-defer-step-5-and-trigger-extractor-per-turn.md).
+- **v1.10 (shipped)** — HITL interrupt bridge: `ask_user` + tool-approval now pause the supervisor thread and resume the exact paused subagent (`sub:<name>:<call_id>`) end-to-end, for **single-subagent stages**. See [ADR-0012](docs/adr/0012-hitl-resume-through-imperative-dispatch.md). Parallel-stage HITL deferred (below).
+- **Lock-config-per-thread (partially shipped)** — version snapshot + drift warning is live, and sub-resource mutations (skills / MCPs / builtin tools / sub-subagents) bump `agent_configs.version` via `_bump_agent_version_if_exists`. Full historical replay is still in this file (see v1.5 section below).
+
+**Unnumbered since v1.10** (capability-neutral; see the `ARCHITECTURE.md` design changelog for the authoritative dated log): Ollama `num_ctx` default (2026-07-18), PWA + mobile-responsive layout, and OpenAI reasoning-model transport via the Responses API + non-streaming structured output (2026-08-27).
 
 Anything below that does *not* contradict the above is still deferred.
 
@@ -30,9 +33,26 @@ Anything below that does *not* contradict the above is still deferred.
 
 ## HITL — Human-in-the-loop
 
-### Parallel-stage HITL (interrupt-id-keyed resume + frontend queue)
+### ~~Parallel-stage HITL (interrupt-id-keyed resume + frontend queue)~~ — shipped v1.11 (2026-08-29)
 
-**Status.** Deferred by [ADR-0012](docs/adr/0012-hitl-resume-through-imperative-dispatch.md).
+**Shipped** by [ADR-0013](docs/adr/0013-parallel-stage-hitl.md). A subagent in a
+parallel stage now pauses and asks normally; its siblings keep running to
+completion in the same superstep. Several simultaneous asks queue and are
+drained one card at a time, keyed by `Interrupt.id`.
+
+The deferral rested on an assumption that proved false: probing a real
+`StateGraph` showed LangGraph does **not** cancel siblings when one branch
+interrupts, and a *partial* resume map leaves the others cleanly pending — so
+its own `__interrupt__` list is the queue. The SDK already exposed
+`interrupts` (plural) for exactly this. The fix was mostly deleting the guard.
+Trigger, as predicted below, was a real workflow: thread
+`01a04477-42c8-77a3-80dd-886e1e068dcb` lost the movie half of a two-part request.
+
+The original entry is kept below for the record.
+
+---
+
+**Status.** ~~Deferred by [ADR-0012](docs/adr/0012-hitl-resume-through-imperative-dispatch.md).~~ Superseded by ADR-0013.
 
 **Why deferred.** The v1.10 interrupt bridge makes `ask_user` / tool-approval
 work end-to-end for **single-subagent stages**. When a stage fans out to >1
@@ -132,22 +152,22 @@ Supervisor prompt is updated to "always call `find_agent` first if you're unsure
 **Plan.**
 1. Add `agent_config_versions` table — same columns as `agent_configs` plus `(agent_id, version)` PK; on every PATCH to `agent_configs`, INSERT the *previous* row before bumping version.
 2. Mirror for the satellites that affect agent behavior: `agent_skills_versions`, `agent_mcp_servers_versions`, `agent_builtin_tools_versions`. Each keyed by `(agent_id, agent_version, …)`.
-3. Refactor `subagent_factory._load_agent_full(agent_id)` → `_load_agent_full(agent_id, version)` reading from the versioned tables when `version != current`.
-4. Cache key becomes `(agent_id, version)` — already is. Just plumb the snapshot version through `make_transfer_tool` (the helper exists, it's just ignored on the load side).
+3. Refactor `subagent_factory._load_agent_full(agent_id)` (`subagent_factory.py:127`) → `_load_agent_full(agent_id, version)` reading from the versioned tables when `version != current`.
+4. Cache key becomes `(agent_id, version)` — already is. Just plumb `snapshot_version` (computed in `subagent_dispatch.invoke_subagent`, ~line 197) through to the load side, where it is currently ignored.
 
-**Schema hooks (already present).** `agent_configs.version` column is bumped on every PATCH; `subagent_as_tool._ensure_version_snapshot` already writes the snapshot to thread metadata; `make_transfer_tool` already passes a `snapshot_version` variable through.
+**Schema hooks (already present).** `agent_configs.version` is bumped on every PATCH *and* on sub-resource attach/detach (`control_plane/agents.py::_bump_agent_version_if_exists`); `subagent_dispatch._ensure_version_snapshot` (line 69) already writes the snapshot to thread metadata, and `snapshot_version` already rides into the dispatch's log fields, LangSmith tags, and metadata.
 
 ---
 
 ## v1.7 — Ask-User follow-ups
 
-### Question history in `SubagentCard`
+### Question history in the Activity Panel's subagent row
 
 **Why deferred.** v1.6 ships the Ask-User card live and surfaces `ask_user` invocations as tool chips in the Activity Panel (via the existing `extractToolsFromTranscript` projection). That's enough for "you can see this ran"; it's not enough for "what did the agent ask, what did the user pick" rendered as a Q&A block on cold load.
 
 **Trigger.** Dogfooding shows users wanting to scroll up and read the chip Q&A history of past turns without expanding the raw transcript JSON. Or: time-travel forking gets confusing because the user can't tell which checkpoint sits before vs. after an ask.
 
-**Plan.** Extract `ask_user` tool calls + their `ToolMessage` results from `subagent_finished.transcript` in `extractToolsFromTranscript` (or a sibling helper), expose them on `SubagentRow.asks: AskRecord[]`, render an inline Q&A pair under the row in `SubagentCard.tsx`. Backend already persists everything needed (the tool call args carry the question + options; the tool result carries the rendered selection string).
+**Plan.** Extract `ask_user` tool calls + their `ToolMessage` results from `subagent_finished.transcript` in `extractToolsFromTranscript` (`activityReducer.ts:395`) or a sibling helper, expose them on `SubagentRow.asks: AskRecord[]` (`activityReducer.ts:137`), render an inline Q&A pair under the row in `SubagentRowView` (`ActivityPanel.tsx`). Backend already persists everything needed (the tool call args carry the question + options; the tool result carries the rendered selection string).
 
 **Schema hooks.** None — purely a frontend projection over data already in `activity_log[*].subagent_finished.transcript`.
 
@@ -175,7 +195,7 @@ Supervisor prompt is updated to "always call `find_agent` first if you're unsure
 
 ## v1.5 — HITL via LangChain `HumanInTheLoopMiddleware`
 
-**Why deferred.** LangChain v1 (released 2026-04-20) ships a built-in `HumanInTheLoopMiddleware` that interrupts on configured tool calls and supports approve / reject / edit-args decisions natively. This overlaps with the custom HITL wrapper currently in `subagent_as_tool.py`. The wrapper works, its interrupt payload (`{type, agent, tool, args, rationale}`) is wired into `frontend/components/chat/HitlApprovalCard.tsx`, and swapping it out now would require either reshaping the frontend payload or writing a translation layer — both bigger than the win. We migrated to `create_agent` for the import + `system_prompt` rename only; the middleware swap is a separate refactor.
+**Why deferred.** LangChain v1 (released 2026-04-20) ships a built-in `HumanInTheLoopMiddleware` that interrupts on configured tool calls and supports approve / reject / edit-args decisions natively. This overlaps with the custom per-tool HITL wrapper currently in `subagent_factory.py`, plus the supervisor-level interrupt bridge in `subagent_dispatch.py` that surfaces and resumes it (ADR-0012). The wrapper works, its interrupt payload (`{type, agent, tool, args, rationale}`) is wired into `frontend/components/chat/HitlApprovalCard.tsx`, and swapping it out now would require either reshaping the frontend payload or writing a translation layer — both bigger than the win. We migrated to `create_agent` for the import + `system_prompt` rename only; the middleware swap is a separate refactor.
 
 **Trigger.** Any of: we want richer HITL semantics that the wrapper doesn't cover (e.g. `allowed_decisions`, structured `HITLRequest` types from `langchain.agents.middleware.human_in_the_loop`); the wrapper drifts from the underlying `interrupt()` contract as LangGraph evolves; we're touching `HitlApprovalCard.tsx` for unrelated reasons and the cost of co-evolving the payload disappears.
 

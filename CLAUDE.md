@@ -1,9 +1,25 @@
-# Project: Personal Agent Harness
+# Project: Manix — Personal Agent Harness
 
-A self-hosted multi-agent platform built on LangGraph + deepagents. Single user (solo mode) for v1, designed so that flipping it to a multi-tenant subscription model later is additive, not a rebuild.
+A self-hosted multi-agent platform built on LangGraph + deepagents. Single user
+(solo mode) for v1, designed so that flipping it to a multi-tenant subscription
+model later is additive, not a rebuild.
 
-**Status:** Design locked at **v1.0**. Implementation pending.
-**Source of truth:** Read `ARCHITECTURE.md` for the full design with rationale and diagrams. Read `DEFERRED.md` before touching anything that smells like it might be in scope — many things are intentionally postponed.
+**Status:** **v1.11 shipped.** This is a working system, not a design document —
+running under Docker Compose.
+
+**Sources of truth, in priority order:**
+1. `ARCHITECTURE.md` — the full design *and* the **Design changelog** at the
+   bottom, which is the authoritative dated diff log. When this file and the
+   changelog disagree, the changelog wins.
+2. `docs/adr/` — the decisions with rationale. ADR-0009 through ADR-0012 are
+   the ones most likely to bite you.
+3. `CONTEXT.md` — the domain glossary. Use its canonical terms.
+4. `DEFERRED.md` — postponed scope. **Read it before building anything** —
+   many things are intentionally deferred, with the reasoning recorded.
+
+> **Versioning rule:** version numbers mark *capability* milestones only.
+> Tweaks and fixes ride along unnumbered. Never infer the head state from a
+> version number — read the changelog.
 
 ---
 
@@ -15,150 +31,205 @@ A self-hosted multi-agent platform built on LangGraph + deepagents. Single user 
 - **Frontend:** NextJS App Router
 - **Workflow:** system design before code. Produce **What / Why / How** structured docs with the right balance of detail. Mermaid diagrams over prose for non-trivial systems.
 - **Deliverables:** full files only, no partial diffs or "fill in this section" stubs. If a file is generated, it must be complete and runnable.
+- **Git:** local-first. After commit + merge, stop. Do not push to origin unless explicitly told to.
 
 ---
 
-## Stack (locked)
+## Stack
 
 **Backend (Python 3.12+, managed with `uv`):**
 - `langgraph` + `deepagents` for orchestration
 - `langchain-mcp-adapters` (`MultiServerMCPClient`) for per-agent MCP tools
-- `init_chat_model` for unified provider access (OpenAI, Anthropic, Google, Ollama)
-- `langgraph.checkpoint.postgres.PostgresSaver` for checkpointing — gives time travel and persistence for free
-- LangGraph Server (`langgraph build` → Docker image) as runtime
-- Custom HTTP routes mounted via `langgraph.json`'s `http` field for the control plane (no separate FastAPI service)
-- `langsmith` tracing wired from day one
+- `harness.model_registry` for provider access — a **DB lookup** against the
+  `models` table, never `init_chat_model` on a bare name and never a
+  name-prefix heuristic
+- `langgraph.checkpoint.postgres.AsyncPostgresSaver` for checkpointing — gives
+  time travel and persistence for free
+- LangGraph Server (production runtime image `langchain/langgraph-api:3.12`) as
+  the runtime — *not* `langgraph dev`, which is in-memory by design and ignores
+  the `PostgresSaver`
+- Control plane mounted via `langgraph.json`'s `http` field
+  (`control_plane/app.py:app`) — no separate FastAPI service
+- `langsmith` tracing wired from day one; `structlog` for JSON logs
 
 **Frontend (Node 20+, managed with `pnpm`):**
-- NextJS App Router
-- `agent-chat-ui` (forked) as the chat surface
+- NextJS App Router, PWA-enabled, mobile-responsive
 - `@langchain/langgraph-sdk/react` (`useStream`, `useThreads`)
 
 **Data:**
-- PostgreSQL 16 — single instance holds checkpoints + control-plane tables
+- PostgreSQL 16 — `harness` DB holds checkpoints + control-plane tables;
+  a separate `memory` DB on the same instance is owned by the memory server
+- Redis 7 — run streaming for the production runtime (internal only)
 
-**Deploy:**
-- Docker Compose, local-only for v1
-- Ollama reachable from backend via `host.docker.internal:11434`
-- Containers are cloud-ready (no local-only assumptions baked in)
+**Deploy:** Docker Compose, local-only for v1, five containers. Ollama reachable
+via `host.docker.internal:11434`. Containers are cloud-ready.
 
 ---
 
-## v1.0 locked decisions (rationale in `ARCHITECTURE.md`)
+## How it actually works
 
-### Topology
-- **Supervisor** (plain `langchain.agents.create_agent`) sits above **N user-created subagents** (each a `create_deep_agent`)
-- Subagents are wrapped as `transfer_to_<name>(task: str)` tools on the supervisor
-- Supervisor and all subagents share the same `PostgresSaver` so HITL interrupts unwind cleanly across the boundary
+### Supervisor — a 6-node router-plan-dispatch graph
 
-### Supervisor
-- **Model resolution (2026-07-16, DB-first — ADR-0009):** the supervisor model is `user_supervisor_settings.supervisor_model`, chosen in **Settings → Models & keys** from the enabled `models` catalog. Its provider + API key are resolved from the `models` table via `harness.model_registry` — a DB lookup, never a name-prefix heuristic. There is no `HARNESS_SUPERVISOR_MODEL` env var. **The catalog is hard-enforced** (`model_registry.is_enabled`): creating/editing an agent, the test panel, and the supervisor model all reject any model not present + enabled in `models`. `setup.sh` no longer configures models — the catalog is managed entirely in the frontend (add model id + key → Test live-ping → Save). First boot has an empty catalog; add a model before agents/supervisor work. Ollama models carry a `deployment` (`local`|`cloud`) + optional `base_url` (migration 006).
-- Routing prompt includes explicit examples of parallel-vs-sequential delegation
+Not a tool-calling agent. `supervisor.py` builds an explicit `StateGraph`:
+
+```
+START → router → chitchat → END
+              ↘ stage_runner → run_subagent (×N via Send) → collect_stage ─┐
+                     ↑______________________________________________________│
+                                                              → emit_final → END
+```
+
+- **`router`** produces a structured `PlanLLM { stages: list[list[TaskSpec]] }`
+  — outer list is sequential, inner list is parallel. It can also route to
+  `chitchat` for anything that needs no specialist.
+- **`stage_runner`** fans out one stage via LangGraph `Send` edges, splicing
+  upstream stage outputs into downstream task bodies (`depends_on_stages` on
+  `TaskSpecLLM`, `stage_outputs` reducer on state).
+- **`run_subagent`** calls `subagent_dispatch.invoke_subagent` directly. There
+  is **no `transfer_to_<name>` tool indirection** — that was the v1.0 design and
+  was replaced in v1.1. Each run is isolated under
+  `checkpoint_ns = sub:<name>:<call_id>`.
+- **`emit_final`** is the only path by which answer text reaches the user.
 
 ### Subagents
-- Each user-created agent is a `create_deep_agent(...)` instance — gets planning (`write_todos`), virtual filesystem (`ls`/`read_file`/`write_file`/`edit_file`), and sub-sub-agent delegation built in
-- Each subagent has its own configured: provider + model, system prompt, attached skills, attached MCP servers, attached builtin tools
-- **Sub-sub-agents** are FIXED defaults for v1: `research-agent`, `summarizer`. Baked into the deepagent factory. User-configurable in v1.5 (see `DEFERRED.md`).
 
-### Parallel / sequential subagent invocation
-- Native — `create_agent` + LangGraph `ToolNode` execute parallel tool calls in parallel, sequential tool calls across react loop turns
-- The supervisor model just needs to be smart enough to decide; that's why we picked Haiku 4.5 over a nano-class model
+Each user-created agent is a `create_deep_agent(...)` instance built by
+`subagent_factory.build_subagent` — planning (`write_todos`), virtual filesystem,
+and sub-sub-agent delegation come for free. Per agent: model, system prompt,
+skills, MCP servers, builtin tools, sub-sub-agents, `require_tool_approval`,
+`ask_user_enabled`.
+
+**Sub-sub-agents** are user-configurable (`agent_sub_subagents` table, shipped
+v1.5). `tools/defaults.py` supplies `research-agent` + `summarizer` as a
+baseline; `_merge_sub_subagents` layers the user's on top.
+
+### Activity Panel
+
+`activity_log` channel on `SupervisorState` carries `router_decided`,
+`stage_started`, `subagent_started/finished` (transcript capped 120 msgs / 4 KB
+each), `final_emitted`, `chitchat_replied`. Frontend renders it in
+`ActivityPanel.tsx` + `activityReducer.ts` + `useActivityStream.ts`.
+
+**The panel narrates the *how*, never the *what*.** Subagent answer tokens never
+appear in it — subagent chat models are tagged `nostream` so LangGraph's
+`messages` stream mode omits them. Re-introducing answer text requires an ADR.
+See `CONTEXT.md` and ADR-0001 (subagent panel).
+
+### HITL
+
+Two interrupt types, one mechanism:
+- **`tool_approval`** — per-tool wrapper in `subagent_factory.py` calls
+  `interrupt({type: "tool_approval", …})` when `require_tool_approval` is set.
+- **`ask_user`** — builtin tool (`tools/ask_user.py`), 1–3 chip-shaped questions
+  per batch, `ASK_USER_BATCH_CAP = 1` batch per dispatch.
+
+Both bubble up through the **interrupt bridge** in `subagent_dispatch.py`
+(ADR-0012): the dispatch node reads the subagent's persisted state to tell
+fresh-vs-resume, re-raises the pending `Interrupt` at supervisor level, then
+resume-drives the subagent with `Command(resume=…)` under its own namespace.
+
+**Parallel stages included** (ADR-0013, v1.11). A subagent in a parallel stage
+pauses and asks normally; siblings keep running to completion in the same
+superstep. Several simultaneous asks queue and drain one card at a time, keyed
+by LangGraph's `Interrupt.id` — the runtime's own pending list is the queue, so
+don't add one. Every interrupt payload is stamped with the dispatching agent's
+`call_id`/`agent`/`agent_id` (overwritten, not defaulted).
 
 ### Skills
-- **Anthropic-style markdown packs:** a folder containing `SKILL.md` (YAML frontmatter with `name` + `description` + `version`, then markdown body) plus optional asset files (`references/`, `scripts/`, etc.)
-- **Storage (DB-only — ADR-0011):** the `SKILL.md` body lives in `skills.body` and asset files in the `skill_assets` table (text-only). No filesystem, no `folder_path`, no volume mount. `harness.skill_loader` reads them; `build_skill_bundle` is a pure function over loaded skills.
-- **Two load modes per agent assignment** (column on `agent_skills`):
-  - `always` — body appended to deepagent instructions; assets preloaded into virtual filesystem
-  - `discoverable` — registered as a `load_skill_<name>` tool; body + assets fetched into context only on tool invocation
 
-### MCP integration
-- Per agent: a list of MCP server URLs + auth secret refs (`agent_mcp_servers` table)
-- At subagent build time, `MultiServerMCPClient` is constructed from the agent's MCP list, tools are loaded
-- **Secrets are encrypted in the DB (ADR-0009).** MCP auth tokens live in `agent_mcp_servers.auth_token_encrypted`, encrypted with Fernet (`harness.crypto`) keyed by `HARNESS_ENCRYPTION_KEY`. Never returned by the API (write-only; responses carry `has_auth_token`). Provider API keys are the same story in the `models` table.
+Anthropic-style markdown packs: `SKILL.md` (YAML frontmatter `name` +
+`description` + `version`, then a markdown body) plus optional text assets.
+**DB-only** (ADR-0011) — body in `skills.body`, assets in `skill_assets`. No
+filesystem, no `folder_path`, no volume mount.
 
-### Auth & multi-tenancy
-- **v1 = solo mode.** No login UI. `user_id = 'me'` baked in. Add NextAuth in the future.
-- **Schema is multi-tenant from day one.** Every business-data table carries `owner_id`. `agent_configs` has a `visibility` enum (`private | unlisted | public`). `subscriptions` table exists but is empty in v1. Flipping to multi-user is additive — no migrations on existing tables.
+Two load modes per agent assignment (`agent_skills.load_mode`):
+- `always` — body appended to deepagent instructions; assets preloaded into the
+  virtual filesystem
+- `discoverable` — registered as a `load_skill_<name>` tool; fetched into
+  context only on invocation
 
-### Time travel
-- v1: **fork at supervisor message-boundary granularity only**
-- Implementation: list with `graph.aget_state_history(thread_config)`, fork by invoking with `config={"configurable": {"thread_id": new_uuid, "checkpoint_id": old_id}}`
-- Per-step subagent drill-down deferred to v2 (see `DEFERRED.md`)
+### Configuration & secrets
 
-### HITL (human-in-the-loop)
-- Subagents call `interrupt({"tool_calls": [...]})` inside their graph when `agent_config.require_tool_approval = true`
-- Interrupt bubbles up through the subagent-as-tool wrapper → supervisor's tool call → frontend stream
-- Frontend renders inline approve / reject / edit-args UI under the supervisor's `transfer_to_*` call
-- Resume via `Command(resume="approve")` etc. — interrupt unwinds in reverse order
-- Works because supervisor and subagents share the same `PostgresSaver`
+**DB-first, zero-dotenv** (ADR-0009, ADR-0010). The `models` table is the
+catalog and is **hard-enforced** (`model_registry.is_enabled`) — agent
+create/edit, the test panel, and the supervisor model all reject a model that
+isn't present and enabled. Managed entirely from **Settings → Models & keys**.
+First boot has an empty catalog; add a model before agents work.
 
-### Lock-config-per-thread
-- Editing an agent config does **not** retroactively change in-flight threads
-- Each thread snapshots `agent_config_version` at first message
-- This protects time travel (the past actually stayed the past) and avoids surprising mid-conversation behavior changes
+Provider API keys and MCP auth tokens are Fernet-encrypted (`harness.crypto`,
+keyed by `HARNESS_ENCRYPTION_KEY`) and never returned by the API — responses
+carry `has_auth_token` / `has_api_key` booleans.
 
-### Subagent registry build
-- v1: **naive list-all** — load every owned/subscribed agent as a `transfer_to_*` tool on the supervisor
-- Will swap to `find_agent` + `transfer_to_agent` semantic-search pattern in v1.5 when subagent count or system-prompt size justifies it (see `DEFERRED.md`)
+Only boot-only values live outside the DB (`DATABASE_*`, `LANGSMITH_*`,
+`HARNESS_ENCRYPTION_KEY`, memory boot vars), in a `setup.sh`-generated,
+gitignored `docker-compose.override.yml`.
 
-### Observability
-- **LangSmith from day one.** Every supervisor run + subagent invocation traces. Per-agent project naming so traces are filterable.
-- Structured logs via `structlog` in the backend
-- One LangSmith eval dataset stub per agent kind (movie, fitness, etc.) — populated as you use them, used for routing-quality and answer-quality evals later
+### Memory
+
+`apps/memory-server` is a **standalone MCP service** (ADR-0001) with its own
+database, episodic + semantic stores, and embeddings. Writes flow through the
+harness, not direct from the model (ADR-0002). Extraction runs **in the
+harness** (`memory_extract.py` via `model_registry`) on the user's default
+catalog model — any provider — between the server's `prepare_extraction` and
+`apply_extraction` calls, so no provider key crosses the MCP wire. Embeddings
+still require OpenAI.
+
+### Time travel & config locking
+
+Fork at **supervisor message-boundary granularity only**. Per-step subagent
+drill-down is v2.
+
+Threads snapshot `agent_config_version` at first dispatch and warn on drift.
+`agent_configs.version` bumps on PATCH *and* on sub-resource attach/detach
+(`_bump_agent_version_if_exists`). Full historical replay via an
+`agent_config_versions` table is still deferred.
+
+### Multi-tenancy
+
+**v1 = solo mode.** No login UI, `user_id = 'me'`. But the schema is
+multi-tenant from day one: every business table carries `owner_id`,
+`agent_configs` has a `visibility` enum, and an empty `subscriptions` table
+exists. Flipping to multi-user is additive.
 
 ---
 
-## Project structure (target — to be generated)
+## Layout
 
 ```
 .
-├─ backend/                       # Python via uv
-│  ├─ pyproject.toml
-│  ├─ langgraph.json              # registers supervisor graph + custom HTTP routes
-│  ├─ src/harness/
-│  │  ├─ supervisor.py            # build_supervisor(user_id) — dynamic registry
-│  │  ├─ subagent_factory.py      # build_subagent(config) — create_deep_agent
-│  │  ├─ subagent_as_tool.py      # wraps compiled subagent as supervisor tool
-│  │  ├─ skill_loader.py          # SKILL.md folder reader + load-mode dispatch
-│  │  ├─ models.py                # Pydantic schemas
-│  │  ├─ db.py                    # SQLAlchemy + asyncpg
-│  │  ├─ checkpoint.py            # PostgresSaver setup
-│  │  ├─ control_plane/
-│  │  │  ├─ agents.py             # CRUD on agents
-│  │  │  ├─ skills.py             # CRUD on skills + filesystem sync
-│  │  │  ├─ mcp.py                # CRUD on MCP server configs
-│  │  │  └─ threads.py            # list / fork / delete threads
-│  │  └─ tools/
-│  │     ├─ builtin.py            # web_search, code_exec, etc.
-│  │     └─ defaults.py           # fixed sub-sub-agents
-│  ├─ migrations/
-│  │  └─ 001_init.sql
-│  ├─ data/skills/me/             # solo user's skill folders
-│  ├─ tests/
-│  └─ Dockerfile
-├─ frontend/                      # NextJS via pnpm
-│  ├─ package.json
-│  ├─ app/
-│  │  ├─ page.tsx                 # → /chat
-│  │  ├─ chat/[threadId]/page.tsx # main chat (forked agent-chat-ui)
-│  │  ├─ agents/                  # list, new, [id]
-│  │  ├─ skills/                  # list, [id]
-│  │  └─ settings/page.tsx
-│  ├─ components/
-│  │  ├─ chat/                    # forked agent-chat-ui pieces with inline HITL
-│  │  ├─ time-travel-rail.tsx
-│  │  ├─ agent-form/
-│  │  ├─ skill-form/              # SKILL.md editor (monaco)
-│  │  └─ engagement/              # skeletons, optimistic UI, streaming
-│  ├─ lib/
-│  │  ├─ langgraph-client.ts
-│  │  └─ control-plane.ts
-│  └─ Dockerfile
+├─ ARCHITECTURE.md        # design + authoritative Design changelog
+├─ CONTEXT.md             # domain glossary
+├─ CLAUDE.md              # this file (AGENTS.md symlinks here)
+├─ DEFERRED.md            # postponed scope — READ BEFORE BUILDING
+├─ docs/adr/              # decision records
+├─ docs/agents/           # issue tracker, triage labels, domain conventions
 ├─ docker-compose.yml
-├─ ARCHITECTURE.md
-├─ CLAUDE.md
-├─ DEFERRED.md
-└─ README.md
+├─ docker-compose.override.yml   # generated by setup.sh, gitignored
+├─ scripts/setup.sh
+├─ apps/memory-server/    # standalone memory MCP service, own DB + migrations
+├─ backend/               # Python via uv
+│  ├─ langgraph.json      # supervisor graph + control-plane http app
+│  ├─ migrations/         # 001_init … 006_model_deployment
+│  ├─ src/harness/
+│  │  ├─ supervisor.py            # the 6-node graph
+│  │  ├─ router_prompt.py         # PlanLLM routing prompt
+│  │  ├─ subagent_factory.py      # build_subagent → create_deep_agent
+│  │  ├─ subagent_dispatch.py     # invoke_subagent + HITL interrupt bridge
+│  │  ├─ model_registry.py        # models table → provider, key, transport
+│  │  ├─ crypto.py                # Fernet
+│  │  ├─ skill_loader.py          # DB skill reader + load-mode dispatch
+│  │  ├─ memory_client.py         # memory-server MCP client
+│  │  ├─ memory_extract.py        # per-turn extraction on the default model
+│  │  ├─ app_config.py            # app_settings loader (no .env)
+│  │  ├─ bootstrap.py             # lifespan: migrations, saver setup, wiring
+│  │  ├─ control_plane/           # /agents /skills /models /mcps /threads /settings
+│  │  └─ tools/                   # builtin catalog, ask_user, sub-subagent defaults
+│  └─ tests/
+└─ frontend/              # NextJS via pnpm
+   ├─ app/{chat,agents,skills,settings}/
+   ├─ components/chat/    # ActivityPanel, activityReducer, AskUserCard, HitlApprovalCard
+   ├─ components/{admin,agent-form,skill-form,settings,ui}/
+   └─ lib/{env,langgraph-client,control-plane}.ts
 ```
 
 ---
@@ -168,32 +239,35 @@ A self-hosted multi-agent platform built on LangGraph + deepagents. Single user 
 - **Python:** type hints on every function. Pydantic for external schemas, TypedDict for LangGraph state. Async by default for I/O. Structured logging via `structlog`. `ruff` for lint, `pyright` strict for type-check.
 - **TypeScript:** strict mode. `zod` for runtime validation. React Server Components where reasonable. `eslint` + `prettier`.
 - **Tests:** at least one happy-path test per node / route. `pytest` + `pytest-asyncio` backend, `vitest` frontend.
-- **Migrations:** raw SQL files numbered `NNN_description.sql`. Applied via a tiny migration runner on backend container start.
-- **Commits (when in git):** conventional commits (`feat:`, `fix:`, `chore:`, `docs:`).
+- **Migrations:** raw SQL files numbered `NNN_description.sql`. Applied by the migration runner on backend container start.
+- **Commits:** conventional commits (`feat:`, `fix:`, `chore:`, `docs:`). No exceptions — a fix that lands as "fixed couple of bugs" is unfindable later.
 
 ---
 
 ## Common commands
 
 ```bash
+# First-time setup (Docker, DB-first — asks for LangSmith key only)
+./scripts/setup.sh
+
+# Full stack
+docker compose up --build        # postgres, redis, backend, frontend, memory-server
+docker compose down -v           # nuke volumes (resets DB)
+
 # Backend
 cd backend
-uv sync                          # install deps
-uv run langgraph dev             # local dev server with hot reload (LangGraph Studio attached)
-uv run pytest                    # run tests
-uv run ruff check .              # lint
-uv run pyright                   # typecheck
+uv sync
+uv run pytest
+uv run ruff check .
+uv run pyright
+uv run langgraph dev             # fast graph iteration ONLY — in-memory, ignores PostgresSaver
 
 # Frontend
 cd frontend
 pnpm install
-pnpm dev                         # NextJS dev server on :3000
+pnpm dev                         # :3000
 pnpm test                        # vitest
 pnpm typecheck
-
-# Full stack
-docker compose up                # starts postgres, backend, frontend
-docker compose down -v           # nuke volumes (resets DB)
 ```
 
 ---
@@ -203,28 +277,38 @@ docker compose down -v           # nuke volumes (resets DB)
 - **Do not** implement anything in `DEFERRED.md` without explicit user request. The deferral is intentional, the rationale is documented, do not "be helpful" by sneaking it in.
 - **Do not** swap `uv` for `pip`, or `pnpm` for `npm`/`yarn`, for convenience.
 - **Do not** bypass the lock-config-per-thread rule. Threads snapshot agent config at first message, period.
-- **Do not** store secrets in the DB in plaintext. Always encrypt via `harness.crypto` (Fernet, `HARNESS_ENCRYPTION_KEY`) — see ADR-0009. Never return a key/token in an API response.
-- **Do not** reintroduce a `.env` file or `load_dotenv()`. Application config comes from the DB (`app_settings`, `models`); only boot-only values (`DATABASE_*`, `LANGSMITH_*`, `HARNESS_ENCRYPTION_KEY`, memory boot vars) come from the compose override — ADR-0010.
-- **Do not** infer a model's provider from its name prefix. Resolve it through `harness.model_registry` (the `models` table) — ADR-0009.
+- **Do not** store secrets in the DB in plaintext. Always encrypt via `harness.crypto` (Fernet, `HARNESS_ENCRYPTION_KEY`) — ADR-0009. Never return a key/token in an API response.
+- **Do not** reintroduce a `.env` file or `load_dotenv()`. Application config comes from the DB (`app_settings`, `models`); only boot-only values come from the compose override — ADR-0010.
+- **Do not** infer a model's provider from its name prefix. Resolve it through `harness.model_registry` (the `models` table) — ADR-0009. (The OpenAI *transport* prefix list is a known, documented exception and is on the list to become a catalog column.)
+- **Do not** let subagent answer text into the Activity Panel. The panel narrates the *how* — ADR-0001.
 - **Do not** skip LangSmith tracing — it's wired from day one, not bolted on.
 - **Do not** use `MemorySaver` anywhere, even in dev. Always `PostgresSaver` against a Postgres container.
 - **Do not** add a separate FastAPI service for the control plane. It's mounted as custom HTTP routes inside LangGraph Server.
-- **Do not** rewrite or re-question locked decisions without the user explicitly asking. The architecture is locked at v1.0.
+- **Do not** rewrite or re-question locked decisions without the user explicitly asking.
+- **Do not** push to origin unless explicitly told to.
 
 ---
 
 ## Architectural workflow expectations
 
-The owner uses skill-based design discipline (e.g., `/langchain-architect`, `/production-architect`, `/ui-craft`). When asked architectural questions:
+The owner uses skill-based design discipline (e.g. `/langchain-architect`,
+`/production-architect`, `/ui-craft`, `/grill-with-docs`). When asked
+architectural questions:
 
 - Restate intent before designing
 - Use **What / Why / How** structure
 - Diagram with Mermaid
 - Get sign-off before implementation
-- Classify changes as **tweak / refactor / rebuild** (see `production-architect` skill conventions)
-- Maintain a design changelog when accepting changes post-lock
-
-This applies to any future change to the v1.0 design.
+- Classify every change as **tweak / refactor / rebuild**:
+  - **Tweak** (≤2 components, no schema change) — apply, then append a one-line entry to the Design changelog
+  - **Refactor** (3–5 components, additive schema change) — pause, plan with What/Why/How + Mermaid, get sign-off, update the affected `ARCHITECTURE.md` sections and the changelog
+  - **Rebuild** (architectural style flip or non-additive schema change) — say "this is a rebuild" explicitly, restart from design, archive the old version
+- **Always append to the `ARCHITECTURE.md` Design changelog when done.** It is
+  the only place the head state is recorded correctly.
+- When implementing a deferred item, update `DEFERRED.md` too (strike it
+  through and mark "shipped vX.Y", don't silently delete it).
+- When reordering locked plans, produce ADR + plan + `DEFERRED.md` update in one
+  pass, before writing new code.
 
 ---
 

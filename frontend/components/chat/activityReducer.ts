@@ -29,7 +29,10 @@ export type RouterDecidedEntry = {
   ts: string;
   mode: "chitchat" | "delegate";
   rationale: string;
-  stages: { agent_name: string; task: string; call_id: string }[][];
+  /** Older backends copied the whole plan in here. Never read — each task is
+   *  already carried per-agent in `subagent_started.task`. Optional so
+   *  pre-existing checkpoints still type-check. */
+  stages?: { agent_name: string; task: string; call_id: string }[][];
 };
 
 export type StageStartedEntry = {
@@ -61,7 +64,11 @@ export type SubagentFinishedEntry = {
   call_id: string;
   agent_name: string;
   agent_id: string;
-  content: string;
+  /** The subagent's answer text. No longer sent (ADR-0001: the panel narrates
+   *  *how*, not *what* — the answer reaches the user via emit_final's
+   *  AIMessage). Optional so pre-existing checkpoints still type-check; the
+   *  reducer must never read it. */
+  content?: string;
   transcript: unknown[];
   transcript_truncated: boolean;
   duration_ms: number;
@@ -387,7 +394,15 @@ function previewArgs(args: unknown): string {
   return s.slice(0, ARGS_PREVIEW_MAX - 1) + "…";
 }
 
+/**
+ * One projected message from `subagent_finished.transcript`.
+ *
+ * The backend (`subagent_dispatch._project_message`) emits the message kind
+ * under **`role`** — `{"role": "ai", "content": ..., "tool_calls": [...]}`.
+ * `type` is accepted too so a raw LangChain-shaped message still projects.
+ */
 interface TranscriptMessage {
+  role?: string;
   type?: string;
   tool_calls?: Array<{ id?: string; name?: string; args?: unknown }>;
 }
@@ -398,7 +413,8 @@ function extractToolsFromTranscript(transcript: unknown[]): ToolChip[] {
   for (const raw of transcript) {
     if (!raw || typeof raw !== "object") continue;
     const m = raw as TranscriptMessage;
-    if (m.type !== "ai" && m.type !== "AIMessage") continue;
+    const kind = m.role ?? m.type;
+    if (kind !== "ai" && kind !== "AIMessage") continue;
     const calls = Array.isArray(m.tool_calls) ? m.tool_calls : [];
     for (const c of calls) {
       const id = typeof c?.id === "string" ? c.id : null;

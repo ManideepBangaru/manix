@@ -39,7 +39,7 @@ Designed so that flipping to a multi-tenant subscription model later is additive
 
 ## Why LangGraph + deepagents
 
-The four hardest requirements — multi-turn state, HITL interrupts, conversation forking, durable persistence — reduce to four LangGraph primitives: `StateGraph`, `interrupt()`, `aget_state_history` + checkpoint-id replay, and `PostgresSaver`. Building any one of these on top of raw provider SDKs is months of work and a permanent maintenance cost. `init_chat_model` covers all four target providers with one API, which means provider switching is a DB column rather than a switch statement.
+The four hardest requirements — multi-turn state, HITL interrupts, conversation forking, durable persistence — reduce to four LangGraph primitives: `StateGraph`, `interrupt()`, `aget_state_history` + checkpoint-id replay, and `PostgresSaver`. Building any one of these on top of raw provider SDKs is months of work and a permanent maintenance cost. `init_chat_model` covers all four target providers with one API — wrapped by `harness.model_registry`, which resolves provider, decrypted key, and transport from the `models` table (ADR-0009) — so provider switching really is a DB column rather than a switch statement.
 
 For each user-created agent we want **planning, scratch space, and sub-task delegation** — that's exactly what `deepagents` adds on top of LangChain's agent runtime: `write_todos` planning, virtual filesystem (`ls`/`read`/`write`/`edit`), and `task` for spawning sub-sub-agents. Building any of those independently is non-trivial.
 
@@ -93,12 +93,24 @@ graph TB
 
 ## Topology — supervisor over deep-agent subagents
 
+> **History.** v1.0 built the supervisor as a plain `create_agent` ReAct loop
+> with subagents wrapped as `transfer_to_<name>(task)` tools. **v1.1 replaced
+> this** with the explicit router-plan-dispatch graph below and direct
+> `invoke_subagent` dispatch — see the [Design changelog](#2026-05-12--supervisor-v11-router-plan-dispatch)
+> for why (the ReAct loop re-polished specialist answers, and the plan wasn't
+> inspectable). `subagent_as_tool.py` no longer exists.
+
 ```mermaid
 graph TB
     User([User])
 
-    subgraph "User's Supervisor (one per user; per-user in DB)"
-        SUP["create_agent<br/>model: claude-haiku-4-5 (default)<br/>system_prompt: routing instructions + parallel/sequential examples<br/>tools: dynamically generated transfer_to_*"]
+    subgraph SUPG["User's Supervisor — explicit StateGraph (one per user)"]
+        R["router<br/>structured PlanLLM<br/>stages: list[list[TaskSpec]]"]
+        CC["chitchat<br/>(no specialist needed)"]
+        SR["stage_runner<br/>fan out one stage via Send<br/>splice upstream stage_outputs"]
+        RS["run_subagent ×N<br/>invoke_subagent()<br/>checkpoint_ns = sub:name:call_id"]
+        CS["collect_stage"]
+        EF["emit_final<br/>NON-LLM — verbatim<br/>the only path to the user"]
     end
 
     subgraph "User-created subagents (deep-agents)"
@@ -107,44 +119,74 @@ graph TB
         DA3["..."]
     end
 
-    subgraph "Sub-sub-agents (FIXED defaults in v1)"
+    subgraph "Sub-sub-agents (defaults + user-configured since v1.5)"
         SSA1["research-agent"]
         SSA2["summarizer"]
+        SSA3["user-defined ..."]
     end
 
     subgraph "External"
-        LLMs["OpenAI / Anthropic /<br/>Google / Ollama"]
+        LLMs["OpenAI / Anthropic /<br/>Google / Ollama<br/>(resolved via model_registry)"]
         MCPs["MCP servers<br/>(per subagent)"]
+        MEM["memory-server<br/>(MCP, own DB)"]
     end
 
-    PG[("Postgres<br/>SHARED PostgresSaver<br/>+ control-plane tables")]
+    PG[("Postgres<br/>SHARED AsyncPostgresSaver<br/>+ control-plane tables")]
 
-    User -->|"chat message via agent-chat-ui"| SUP
-    SUP -->|"transfer_to_movie-recommender(task)"| DA1
-    SUP -->|"transfer_to_fitness-coach(task)"| DA2
-    SUP -->|"..."| DA3
+    User -->|"chat message"| R
+    R -->|"no specialist"| CC
+    R -->|"plan"| SR
+    SR -->|"Send ×N (parallel within stage)"| RS
+    RS --> CS
+    CS -->|"next stage"| SR
+    CS -->|"plan exhausted"| EF
+    CC --> User
+    EF -->|"answer"| User
+
+    RS --> DA1
+    RS --> DA2
+    RS --> DA3
 
     DA1 -->|"task('research X')"| SSA1
     DA1 -->|"task('summarize Y')"| SSA2
     DA2 -.-> SSA1
-    DA2 -.-> SSA2
+    DA2 -.-> SSA3
 
     DA1 --> LLMs
     DA2 --> LLMs
     DA1 --> MCPs
     DA2 --> MCPs
+    R -.->|"reads user facts"| MEM
 
-    SUP -.->|checkpoint| PG
-    DA1 -.->|checkpoint| PG
-    DA2 -.->|checkpoint| PG
+    R -.->|checkpoint| PG
+    RS -.->|checkpoint| PG
+    DA1 -.->|"checkpoint (sub: ns)"| PG
+    DA2 -.->|"checkpoint (sub: ns)"| PG
 
-    style SUP fill:#fef3c7,stroke:#d97706,color:#000
+    style R fill:#fef3c7,stroke:#d97706,color:#000
+    style CC fill:#fef3c7,stroke:#d97706,color:#000
+    style SR fill:#fef3c7,stroke:#d97706,color:#000
+    style RS fill:#fef3c7,stroke:#d97706,color:#000
+    style CS fill:#fef3c7,stroke:#d97706,color:#000
+    style EF fill:#fef3c7,stroke:#d97706,color:#000
     style DA1 fill:#dbeafe,stroke:#2563eb,color:#000
     style DA2 fill:#dbeafe,stroke:#2563eb,color:#000
     style DA3 fill:#dbeafe,stroke:#2563eb,color:#000
 ```
 
-Yellow = supervisor (plain react). Blue = user-created deep-agents. **Crucially, supervisor and all subagents share one `PostgresSaver` instance** — that's what makes HITL interrupts unwind cleanly across the boundary.
+Yellow = supervisor graph nodes. Blue = user-created deep-agents.
+
+Three properties carry most of the design weight:
+
+- **Supervisor and all subagents share one `AsyncPostgresSaver`** — that's what
+  lets HITL interrupts unwind cleanly across the boundary, and what the
+  interrupt bridge (ADR-0012) relies on to find a paused subagent again.
+- **Each subagent run is isolated under `checkpoint_ns = sub:<name>:<call_id>`**,
+  where `call_id` is sealed deterministically into the plan. Two parallel runs of
+  the same agent never collide.
+- **`emit_final` is non-LLM and the sole path to the user.** Single subagent →
+  passthrough; multiple → `## <name>` sections, no paraphrasing. The supervisor
+  never rewrites a specialist's answer.
 
 ---
 
@@ -156,23 +198,28 @@ graph TB
         DA["deepagent core<br/>(react loop wrapping create_agent)"]
         Plan["write_todos<br/>(planning tool — built in)"]
         FS["virtual filesystem<br/>ls / read_file / write_file / edit_file<br/>(state-backed — survives across turns within thread)"]
-        SubAg["task tool<br/>(spawn sub-sub-agents from the FIXED v1 defaults)"]
-        UserCfg["per-agent user config:<br/>system prompt<br/>skills (always-loaded + discoverable)<br/>MCP servers<br/>builtin tools<br/>provider + model"]
-        Model["LLM via init_chat_model<br/>(Anthropic / OpenAI / Google / Ollama)"]
+        SubAg["task tool<br/>(spawn sub-sub-agents:<br/>defaults + user-configured)"]
+        Ask["ask_user tool<br/>(1–3 chip questions, interrupt-backed)"]
+        UserCfg["per-agent user config:<br/>system prompt<br/>skills (always-loaded + discoverable)<br/>MCP servers<br/>builtin tools<br/>sub-sub-agents<br/>provider + model"]
+        Model["LLM via model_registry<br/>(models table → provider + decrypted key)"]
     end
 
     DA --- Plan
     DA --- FS
     DA --- SubAg
+    DA --- Ask
     DA --- UserCfg
     DA --- Model
 
     style Plan fill:#dbeafe,stroke:#2563eb,color:#000
     style FS fill:#dbeafe,stroke:#2563eb,color:#000
     style SubAg fill:#dbeafe,stroke:#2563eb,color:#000
+    style Ask fill:#dcfce7,stroke:#16a34a,color:#000
 ```
 
-Blue = comes free with `deepagents`. White = user-defined config.
+Blue = comes free with `deepagents`. Green = injected by the harness. White =
+user-defined config. If `require_tool_approval` is set, every tool above is
+additionally wrapped so it `interrupt()`s before executing.
 
 ---
 
@@ -180,16 +227,21 @@ Blue = comes free with `deepagents`. White = user-defined config.
 
 | Subsystem | Choice | Why this | Rejected | Why not |
 |---|---|---|---|---|
-| Top-level orchestration | Supervisor (`langchain.agents.create_agent`) over N subagents | Multi-agent routing with native parallel/sequential tool calls | Single configurable graph | Doesn't compose; each agent isolated and weaker |
+| Top-level orchestration | Explicit `StateGraph` router-plan-dispatch (6 nodes) over N subagents | Plan is structured + inspectable; no extra LLM turn re-polishing specialist answers | Supervisor as `create_agent` ReAct loop (v1.0) | Rewrote specialist answers, plan not inspectable — replaced in v1.1 |
 | User-agent runtime | `create_deep_agent` | Planning + VFS + sub-agent delegation built-in | bare `create_agent` | No planning, no scratch space — too weak for project-shaped tasks |
-| LLM abstraction | `init_chat_model` | Unified API for all four providers | Direct SDKs | 4× the code, 4× the divergent APIs |
-| Subagent invocation | Compiled subagent graph wrapped as `transfer_to_*` tool | Cleanest LangGraph pattern; both ends share checkpointer; HITL bubbles correctly | `langgraph-supervisor` library | Younger API, deepagent worker support uncertain — wrap manually |
-| Checkpointer | `PostgresSaver` | Production-grade, gives time-travel and persistence for free | `MemorySaver` | Loses everything on restart |
+| LLM abstraction | `harness.model_registry` over the `models` table | Provider + key + transport resolved from the catalog, never a name heuristic (ADR-0009) | bare `init_chat_model` on a model name | Can't carry encrypted keys, custom base URLs, or per-model transport |
+| Subagent invocation | Direct `invoke_subagent` from the `run_subagent` node, isolated by `checkpoint_ns` | No tool-call indirection; parallelism controlled by the plan, not the model | Compiled subagent wrapped as a `transfer_to_*` tool (v1.0) | Forced a ReAct supervisor; replaced in v1.1 |
+| | | | `langgraph-supervisor` library | Younger API, deepagent worker support uncertain |
+| Checkpointer | `AsyncPostgresSaver`, shared by supervisor + every subagent | Production-grade; gives time-travel and persistence free; shared instance is what makes the HITL bridge work | `MemorySaver` | Loses everything on restart |
 | Cross-thread memory (deferred) | LangGraph `Store` (Postgres-backed) | Future hook for the real persistence layer | Bolt-on now | Premature for v1 |
 | Tools — MCP | `MultiServerMCPClient` from `langchain-mcp-adapters` | Per-agent MCP server list, one client | Custom MCP plumbing | Reinventing |
 | Tools — builtin | LangChain community tools registered by name | Frontend toggles by name, backend resolves to instance | Hard-coded list per agent | Doesn't scale |
-| Subagent registry build | Naive list-all (all owned/subscribed agents become tools) | Fine for ≤10 agents, simplest path to v1 | Semantic-search-then-delegate | Overkill for v1 (deferred to v1.5) |
-| Sub-sub-agents | Fixed defaults (`research-agent`, `summarizer`) | Simple, useful, no UX rabbit hole | User-configurable | Deferred to v1.5 |
+| Subagent registry build | Naive list-all (every owned/subscribed agent goes into the router prompt) | Fine for ≤10 agents, simplest path to v1 | Semantic-search-then-delegate | Overkill for v1 (still deferred) |
+| Sub-sub-agents | Defaults (`research-agent`, `summarizer`) merged with per-agent user config | Useful out of the box, configurable when it matters (shipped v1.5) | Fixed defaults only (v1.0) | Too rigid once agents specialised |
+| Elicitation | Builtin `ask_user` tool, 1–3 chip questions per batch (ADR-0007/0008) | Structured, resumable, keeps questionnaires out of final answers | Free-text questions in the answer | Wall-of-questions UX; not machine-readable |
+| Config + secrets | `models` / `app_settings` tables, Fernet-encrypted keys (ADR-0009/0010) | Single source of truth, editable from the UI, no secrets on disk | `.env` files | Drifts from the DB; secrets in plaintext on disk |
+| Skills storage | DB-only — `skills.body` + `skill_assets` (ADR-0011) | No volume mounts, no filesystem/DB sync problem, works multi-replica | Folder on a mounted volume | Two sources of truth; blocks horizontal scale |
+| Memory | Standalone MCP server, own DB; extraction runs in the harness (ADR-0001/0002) | Reusable by non-harness MCP clients; no provider key crosses the MCP wire | In-process memory module | Couples memory lifecycle to the harness; OpenAI-only extraction |
 | Backend runtime | Self-hosted LangGraph Server (`langgraph build` → Docker) | `useStream`/`useThreads`/agent-chat-ui work unchanged; thread/run/checkpoint REST surface is free | Custom FastAPI | Loses SDK hooks |
 | | | | LangGraph Platform managed | Vendor lock for a personal harness |
 | Control plane | Custom HTTP routes inside LangGraph Server | One service, one Postgres pool | Separate FastAPI app | Needless second service |
@@ -268,23 +320,66 @@ In v1 only the first clause matches (`owner_id = 'me'`). When multi-user flips o
 
 ## Wiring pattern (prose)
 
-**Supervisor build at the start of each chat turn.** The supervisor for user `me` is built lazily from `agent_configs WHERE owner_id = 'me' OR id IN (active_subscriptions) OR visibility = 'public'`. For each row, we build the deepagent (memoized per `(agent_config_id, version)` with TTL) and wrap it as a `transfer_to_<name>(task: str)` tool. The tool body invokes the deepagent's compiled graph with the parent thread's `RunnableConfig` (so they share a checkpointer and inherit the parent thread context), passing the `task` argument as the initial human message, and returns the deepagent's final AI message content as the tool result. The supervisor itself is then `create_agent(model=init_chat_model(supervisor_model), tools=transfer_tools, system_prompt=routing_prompt, checkpointer=checkpointer)`, also memoized per user with a short TTL.
+**Supervisor build.** `build_supervisor(user_id)` compiles the 6-node
+`StateGraph` lazily and memoises it per `(user_id, supervisor_settings.updated_at)`
+with a 60-second TTL. The agent registry it routes over comes from
+`agent_configs WHERE owner_id = :u OR id IN (SELECT agent_id FROM subscriptions …)
+OR visibility = 'public'` — in v1 only the first clause ever matches. Registry
+rows become **name + description entries in the router prompt**, not tools; the
+router picks agents by name inside its structured `PlanLLM` output.
 
-**The supervisor's compiled graph is what `agent-chat-ui` chats with via `useStream`.** From the frontend's perspective, nothing exotic: one thread, one stream, messages come in, tool calls come in (which happen to be `transfer_to_*` calls), tool results come in. The deepagent's internal steps stream too — they appear as nested events under the tool call, which agent-chat-ui already renders sensibly.
+**Subagent dispatch.** The `run_subagent` node calls
+`subagent_dispatch.invoke_subagent`, which builds (or reuses) the deepagent —
+memoised per `(agent_config_id, version)` — and drives its compiled graph under
+`config = {"configurable": {"thread_id": <parent>, "checkpoint_ns": "sub:<name>:<call_id>"}}`.
+Same checkpointer as the supervisor, isolated namespace per call. The final AI
+message content is extracted (`_message_text`, block-list aware) and written
+into `stage_outputs`, where `stage_runner` can splice it into a later stage's
+task body.
 
-**Cache busting.** When you edit a subagent's config (POST/PATCH `/agents/:id`), we increment `agent_configs.version` and bust the memoized entry for the old version. The next turn picks up the new config. Existing in-flight threads keep using the version they snapshotted (the lock-config-per-thread rule).
+**What the frontend streams.** The supervisor's compiled graph is what the chat
+UI talks to via `useStream` — one thread, one stream. Progress arrives as
+`activity_log` entries on state (`router_decided`, `stage_started`,
+`subagent_started/finished`, `final_emitted`), which the Activity Panel renders.
+Subagent chat models are tagged `nostream`, so their answer tokens are
+deliberately *omitted* from the `messages` stream — the answer reaches the user
+only through `emit_final`. See ADR-0001.
+
+**Cache busting.** Editing an agent (`PATCH /agents/:id`, or attaching/detaching
+a skill, MCP, tool, or sub-sub-agent) increments `agent_configs.version` via
+`_bump_agent_version_if_exists`, which busts the memoised entry for the old
+version. The next turn picks up the new config. In-flight threads keep the
+version they snapshotted — the lock-config-per-thread rule.
 
 ---
 
 ## Parallel and sequential subagent invocation
 
-Both come from native LangGraph behavior — no custom logic.
+Both are **explicit in the plan**, not emergent from tool-calling. The router
+emits `PlanLLM { stages: list[list[TaskSpec]] }` — the **outer list is
+sequential, the inner list is parallel**.
 
-**Parallel.** Modern LLMs natively emit multiple tool calls in a single assistant message when the user query has independent subtasks ("recommend a movie AND tell me my workout for today"). LangGraph's `ToolNode` executes them in parallel by default. Our supervisor inherits this for free.
+**Parallel.** Every `TaskSpec` inside one stage is dispatched simultaneously via
+LangGraph `Send` edges into `run_subagent`, and `collect_stage` waits for all of
+them. "Recommend a movie AND tell me my workout for today" → one stage, two
+tasks.
 
-**Sequential.** When subtasks have dependencies ("based on my fitness goal, recommend a movie I can do cardio to"), the supervisor's react loop calls the first subagent, gets the result, then calls the second with the first's output baked into the next prompt. This is the default react agent loop — also free.
+**Sequential.** Stages run in order, and a `TaskSpec` can declare
+`depends_on_stages: list[int]`. Before dispatch, `stage_runner` splices the named
+upstream stages' real outputs (from the `stage_outputs` reducer) into the task
+body — so stage B receives stage A's *actual reply*, not a description of its
+expected shape. "Plan my workout based on the diet you suggested" → two stages,
+the second depending on the first.
 
-**The catch:** the supervisor model has to be smart enough to *decide* parallel vs. sequential. Nano-class models flake on this. That's why the v1 default is `claude-haiku-4-5-20251001` (mini-class), and why the routing prompt includes explicit examples like:
+> This replaced v1.1's original behaviour, where a downstream stage only ever
+> saw the expected output shape. Shipped as the typed inter-stage data channel
+> in v1.5.
+
+**The catch:** the supervisor model still has to be smart enough to *decide*
+parallel vs. sequential, and to get `depends_on_stages` right. Nano-class models
+flake on this. That's why the default is mini-class
+(`claude-haiku-4-5-20251001`), and why the routing prompt includes explicit
+examples like:
 
 ```
 - "Recommend a movie and what should I eat for dinner" → call movie-rec and meal-planner in parallel
@@ -318,11 +413,42 @@ LangGraph copies the state up to `old_checkpoint_id`, applies the new input, run
 
 ## HITL — how it works
 
-A `require_tool_approval` flag lives on each agent config. When a subagent is built, its tool nodes are wrapped to consult this flag.
+Two interrupt types share one mechanism:
 
-**Flow.** Subagent emits a tool call. The wrapper checks `require_tool_approval`. If true, it calls `interrupt({"tool_calls": [...], "agent_id": "...", "rationale": "..."})`. LangGraph pauses the subagent run, returns control upward through the `transfer_to_*` tool wrapper, which surfaces the interrupt to the supervisor. The supervisor's tool call is now in a paused state; the frontend's `useStream` sees the interrupt event. UI renders inline approve / reject / edit-args under the supervisor's `transfer_to_*` call. User clicks approve → frontend calls resume with `Command(resume="approve")` — the interrupt unwinds in reverse order, subagent picks up its tool call, completes, returns, supervisor continues.
+- **`tool_approval`** — a `require_tool_approval` flag on each agent config. When
+  a subagent is built, every tool is wrapped to `interrupt({"type": "tool_approval",
+  "agent": …, "tool": …, "args": …, "rationale": …})` before executing
+  (`subagent_factory.py`).
+- **`ask_user`** — a builtin tool injected into every subagent
+  (`tools/ask_user.py`), which interrupts with 1–3 chip-shaped questions. See
+  ADR-0007 / ADR-0008.
 
-**Key requirement that makes this work:** supervisor and all subagents share the same `PostgresSaver` instance. If they didn't, the interrupt couldn't unwind cleanly across the boundary, and resume would not find the right paused state. **This is non-negotiable.**
+**Flow (the interrupt bridge, ADR-0012).** The subagent calls `interrupt(...)`
+and LangGraph pauses it, persisting the pending interrupt under its own
+`sub:<name>:<call_id>` namespace. Because `invoke_subagent` drives the subagent
+*imperatively* from inside a supervisor node, that interrupt does not unwind on
+its own — it would escape the `astream` as a node error. So the dispatch node:
+
+1. reads the subagent's persisted state (`build.graph.aget_state`) to tell
+   fresh-start from resume;
+2. re-raises the pending payload as a **supervisor-level `interrupt(pending.value)`**,
+   which is what reaches the frontend (same payload shape the cards already
+   render — no frontend change was needed);
+3. on resume, drives the subagent with `Command(resume=decision)` under its own
+   namespace, looping while further approvals are pending.
+
+The frontend's `useStream` sees the interrupt event and renders `HitlApprovalCard`
+(approve / reject / edit-args) or `AskUserCard` (chips + Submit) inline.
+
+> ⚠️ **Single-subagent stages only.** If a stage fans out to more than one
+> subagent (`stage_size > 1`), correct resume needs `interrupt_id → decision`
+> mapping plus a frontend interrupt queue. Until then an interrupt inside a
+> parallel stage makes that subagent stop with a graceful note rather than pause,
+> so the stage never dangles. Deferred — see `DEFERRED.md`.
+
+**Key requirement that makes this work:** supervisor and all subagents share the
+same `AsyncPostgresSaver` instance. If they didn't, the bridge could not find the
+paused subagent's state to resume it. **This is non-negotiable.**
 
 ---
 
@@ -532,14 +658,18 @@ GET    /providers                   # list of supported providers + their models
 
 ## Implementation plan
 
+> **Historical — this build order is complete.** It records how v1.0 was
+> assembled, not what to do next. For the current head state read the **Design
+> changelog** below; for what's intentionally unbuilt read `DEFERRED.md`.
+
 **Order:**
 
-1. Postgres + migrations (`001_init.sql` … `005_skills_in_db.sql`)
+1. Postgres + migrations (`001_init.sql` … `006_model_deployment.sql`)
 2. `db.py` + `models.py` (Pydantic schemas) + `crypto.py` / `app_config.py` / `model_registry.py`
-3. `checkpoint.py` (PostgresSaver setup)
+3. `checkpoint.py` (`AsyncPostgresSaver` setup)
 4. `skill_loader.py` (DB reader + frontmatter parser + pure load-mode dispatcher)
 5. `subagent_factory.py` (`build_subagent(config) -> CompiledGraph`)
-6. `subagent_as_tool.py` (wrap subagent as `transfer_to_*` tool)
+6. ~~`subagent_as_tool.py` (wrap subagent as `transfer_to_*` tool)~~ — superseded in v1.1 by `subagent_dispatch.py` (`invoke_subagent` + HITL interrupt bridge)
 7. `supervisor.py` (`build_supervisor(user_id) -> CompiledGraph`)
 8. `tools/builtin.py` + `tools/defaults.py` (sub-sub-agent definitions)
 9. `langgraph.json` (graph registration + custom HTTP routes)
@@ -562,6 +692,387 @@ GET    /providers                   # list of supported providers + their models
 ---
 
 ## Design changelog (post-lock)
+
+### 2026-08-29 — Activity events drop the answer text and the plan copy
+
+**Change.** `subagent_finished` no longer carries `content` (the subagent's
+whole answer) and `router_decided` no longer carries `stages` (the whole plan).
+
+**Why.** Re-measuring after the transcript change below, the run-stream payload
+was still 280 KB. These were the remainder. The reducer consumes exactly
+`call_id`/`ts`/`duration_ms`/`transcript` from `subagent_finished` and
+`mode`/`rationale` from `router_decided` — verified against
+`activityReducer.ts`, `ActivityPanel.tsx` and `useActivityStream.ts`; neither
+dropped field is read anywhere. `stages` also duplicated data already present:
+each task is carried per-agent in `subagent_started.task`, and after dependency
+splicing a task can hold up to `_DEP_SPLICE_CAP` (8 KB) of upstream context — so
+the plan copy multiplied that across the whole fan-out, in cumulative state.
+
+`subagent_finished.content` was also an ADR-0001 violation in substance: the
+panel narrates *how*, not *what*, yet every subagent's full answer was being
+persisted into the panel's own log — a second copy of what `emit_final` already
+puts in the AIMessage.
+
+**Impact.**
+
+- `backend/src/harness/supervisor.py` — `content` dropped from both `subagent_finished` constructions (normal and missing-agent placeholder); `stages` dropped from `router_decided`.
+- `frontend/components/chat/activityReducer.ts` — both fields marked optional with a note that the reducer must not read them, so old checkpoints still type-check.
+- `frontend/components/chat/__tests__/activityReducer.test.ts` — a timeline built with neither field must still be complete (mode, rationale, task, duration, tool chips).
+
+**Classification.** Tweak — two event dicts. No schema change; additive-safe for
+existing checkpoints.
+
+**Measured progression** across this and the two entries below, same two-agent
+turn: `/runs/stream` **655,827 B → 280,543 B** after the transcript change;
+`/history` 656,620 B → 278,784 B; `/harness/threads` 886,889 B → sidebar select
+applied. Re-measure after this entry.
+
+### 2026-08-29 — The sidebar thread list stops shipping every thread's state
+
+**Change.** `GET /harness/threads` now passes an explicit `select` to
+`threads.search` — `thread_id`, `created_at`, `updated_at`, `metadata`. The
+delete-cascade BFS selects `thread_id` alone.
+
+**Why.** Without a `select`, `threads.search` returns **every** column,
+including `values` — each thread's full message history *and* its cumulative
+`activity_log`. At `limit=200` that was an **886 KB response for a sidebar**
+that renders a title and an id, refetched on load, after every new thread, and
+after every title write (observed twice within two seconds in one run). It grows
+with every thread and every turn, forever. The delete cascade was worse in
+principle: `limit=500` with full state, to read `thread_id`.
+
+`frontend/lib/control-plane.ts::ThreadSummary` declares exactly the four fields
+now selected, and the UI reads only `thread_id` and `metadata.title` — so the
+other ~880 KB was never used.
+
+**Measured.** On a fixture carrying 400 KB of `values`: **400,270 B → under
+2,000 B**, with owner scoping (which reads `metadata`) still correct.
+
+**Impact.**
+
+- `backend/src/harness/control_plane/threads.py` — `_LIST_SELECT`; both `threads.search` call sites narrowed.
+- `backend/tests/test_thread_list_payload.py` — new: pins the field set, asserts an absolute response ceiling, and checks owner filtering still works with the narrowed select. Verified to fail if `select` is removed.
+
+**Classification.** Tweak — one query, no schema or contract change (the route's
+JSON shape is unchanged; it simply stops carrying unused keys).
+
+**Context.** Found while re-measuring after the transcript-projection change
+below. Same defect class — cumulative state shipped wholesale to a client that
+reads a fraction of it — and on this evidence the larger of the two.
+
+### 2026-08-29 — Activity transcripts carry no message bodies (69× smaller payload)
+
+**Change.** `subagent_dispatch._project_message` no longer carries message
+`content`, and tool-call `args` are capped at 200 chars. A projected transcript
+is now `role` + optional `name` / `tool_calls` / `tool_call_id`.
+
+**Why.** `transcript` lands in `activity_log`, which is cumulative for the life
+of a thread (ADR-0001, so the panel rehydrates on reload and time-travel). Every
+`values` stream event ships the whole state, and the browser re-parses and
+re-reduces it on each update — so anything carried there is paid for on every
+update of every later turn. We were carrying up to 4 KB × 120 messages per
+subagent (~480 KB a turn, ~1 MB for a two-agent stage) that **nothing read**:
+the frontend's only consumer, `extractToolsFromTranscript`, uses exactly `role`
+and `tool_calls`. Observed on a 41-second-old thread: a 656 KB run-stream
+response plus an immediate 656 KB `/history` fetch.
+
+Tool-call args needed bounding for the same reason — deepagents' `write_file` /
+`edit_file` put whole file bodies in `args`, unbounded. The panel renders at
+most 80 chars (`ARGS_PREVIEW_MAX`), so 200 is headroom, not a limit worth paying
+for forever.
+
+This also resolves an ADR-0001 tension: the panel narrates *how*, not *what*,
+yet subagent answer text was being carried into the panel's own data structure
+and persisted in the checkpoint. LangSmith retains the full record.
+
+**Measured.** A worst-case 80-message transcript with large file writes:
+**1,000,004 B of message bodies → 14,420 B projected (69×)**, with all 40 tool
+calls still surfaced.
+
+**Impact.**
+
+- `backend/src/harness/subagent_dispatch.py` — `_project_message` drops `content`; new `_cap_args`; `_TRANSCRIPT_MAX_CHARS_PER_MSG` → `_TRANSCRIPT_MAX_ARG_CHARS = 200`.
+- `backend/tests/test_transcript_projection.py` — new: pins the no-body contract, arg capping, and an absolute byte ceiling (the ratio matters less than the fact that cumulative state stays small).
+- `frontend/components/chat/__tests__/activityReducer.test.ts` — fixtures updated to the real shape.
+
+**Classification.** Tweak — one projection function. No schema change; the
+reducer never read the dropped fields, so old checkpoints still render.
+
+**Context.** Found while chasing a ~30s stall after answering a HITL question.
+The run log showed the backend leg was **6.2 s** (`ttfb_ms=7.0`), which ruled out
+the supervisor-rebuild / MCP-timeout / cache-TTL theories and pointed at
+client-side work instead. Re-measure before pursuing those.
+
+### 2026-08-29 — HITL cards show a pending state on submit (they looked frozen)
+
+**Change.** `AskUserCard` and `HitlApprovalCard` now latch their `busy` state on
+submit and say what is happening (*"Sending your answer — <agent> is picking up
+where it left off…"*, button → *"Sending…"*).
+
+**Why.** Both did `setBusy(true); try { onResume(...) } finally { setBusy(false) }`.
+`onResume` is synchronous — it calls `stream.submit` without awaiting — so React
+batched `true → false` within one tick and **no frame ever rendered the busy
+state**. The card stayed fully interactive, and because the typing indicator is
+deliberately suppressed while `interruptPending`, nothing on screen changed for
+the whole resume round-trip. That round-trip restarts the paused subagent, which
+normally means another model call: seconds of apparent freeze, and nothing to
+stop the user clicking submit twice.
+
+Reported after the first live parallel-HITL turn — the mechanism worked, the
+feedback did not.
+
+**Impact.**
+
+- `frontend/components/chat/AskUserCard.tsx` — latched `busy` (cleared only if the submit itself throws), reset on `payload.request_id` change so the *next* queued question isn't born disabled; pending hint + button label.
+- `frontend/components/chat/HitlApprovalCard.tsx` — same latch, re-entrancy guard, pending hint + button labels.
+- `backend/tests/test_hitl_dispatch.py` — asserts the completed sibling is not re-run on resume (a duplicated `stage_results` entry would render the same agent twice in `emit_final`). Confirmed it is not.
+
+**Classification.** Tweak — two components, no contract change.
+
+### 2026-08-29 — Config-drift snapshot repaired (it had never worked in production)
+
+**Change.** `subagent_dispatch._ensure_version_snapshot` now reads and patches
+thread metadata through the LangGraph SDK client (`harness.lg_client`) instead of
+`langgraph_runtime.ops.Threads`, and serialises the read-modify-write with a
+per-thread `asyncio.Lock`.
+
+**Why.** The import never resolved in the licensed runtime image — `dir()` on
+that module at runtime returns `['TYPE_CHECKING']`, nothing else. Every call
+therefore fell into the function's `except` and returned `current_version`
+without writing anything, so **`thread.metadata.agent_versions` was never
+populated and the config-drift banner was permanently dark.** Production logs
+show `agent.version_snapshot_failed: cannot import name 'Threads' from
+'langgraph_runtime.ops'` on every dispatch, and every `/agent_versions` response
+at exactly 33 bytes — `{"stale":false,"stale_agents":[]}` — including right
+after an agent was edited twice.
+
+This also means the two drift fixes earlier today were inert: the version bumps
+were landing in `agent_configs`, but nothing was ever recorded on the thread to
+compare them against.
+
+`control_plane/threads.py` already knew this — its module docstring says the
+licensed runtime *"does not expose a Python `Threads` ops class"* and it has used
+the SDK over HTTP loopback all along. The dispatch simply never got the memo, so
+this change moves the shared client into `harness.lg_client` and points both at it.
+
+**The lock is not incidental.** `threads.update` replaces metadata wholesale, so
+two dispatches snapshotting one thread concurrently lose an entry: both read the
+old metadata, both merge their own agent, the second write clobbers the first.
+Parallel stages make that the common case — in the thread that motivated
+ADR-0013 both subagents called this within the same millisecond. Verified by
+disabling the lock and watching the regression test report
+`{'agent-b': 7} == {'agent-a': 1, 'agent-b': 7}`.
+
+**Impact.**
+
+- `backend/src/harness/lg_client.py` — new: the shared `@lru_cache`d SDK client.
+- `backend/src/harness/control_plane/threads.py` — its private `_client` now aliases the shared one.
+- `backend/src/harness/subagent_dispatch.py` — SDK-based snapshot; `_thread_locks` + `_thread_lock`; double-checked memo under the lock.
+- `backend/tests/test_version_snapshot.py` — 4 new tests: first dispatch writes and preserves existing metadata, an existing snapshot is read back without writing, concurrent dispatches keep both entries, and a client failure is non-fatal.
+
+**Classification.** Tweak — one new module, one substituted call path. No schema change.
+
+**Verification.** Backend 102 passed / 42 skipped; ruff clean on changed files.
+The SDK call path itself is exercised against a fake client — end-to-end
+confirmation is one real two-agent turn showing `agent_versions` populated and
+`/agent_versions` returning more than 33 bytes.
+
+### 2026-08-29 — v1.11: Parallel-stage HITL (ask while siblings keep working)
+
+**Change.** A subagent in a parallel stage can now pause and ask the user. Its
+siblings are not cancelled — they run to completion in the same superstep. When
+several ask at once the questions queue and drain one card at a time. Full
+rationale in [ADR-0013](docs/adr/0013-parallel-stage-hitl.md).
+
+**Why.** ADR-0012 deferred this and substituted a canned note
+(`_PARALLEL_HITL_NOTE`) whenever `stage_size > 1`. That silently dropped half of
+a two-part request in thread `01a04477-42c8-77a3-80dd-886e1e068dcb` while the
+run reported `status=success`. It was not a router error: `router_prompt.py`
+rule 5 tells the router to leave ambiguity for the specialist's `ask_user`, and
+rule 3 tells it to parallelize independent specialists — the prompt steers
+directly into a plan the runtime refused to execute.
+
+**What made it small.** Three probes against a real `StateGraph` overturned the
+assumption behind the deferral: (1) an interrupting branch does not cancel its
+siblings — a slow sibling's write was present in state *at the pause*; (2) a
+partial `Command(resume={id: value})` resolves one branch and leaves the rest
+cleanly pending, so `__interrupt__` is itself the queue; (3) the SDK already
+exposes `interrupts` (plural), documented for `Send()` fan-out. The change is
+therefore mostly a deletion.
+
+**Impact.**
+
+- `backend/src/harness/subagent_dispatch.py` — `stage_size` guard and `_PARALLEL_HITL_NOTE` removed; new `_tag_payload` stamps `call_id`/`agent`/`agent_id` (overwrite, not `setdefault` — dispatch identity is fact, payload identity is claim); `subagent.hitl_pause` log replaces `subagent.hitl_in_parallel_stage_skipped`.
+- `backend/src/harness/supervisor.py` — `_stage_size` dropped from the `Send` payload and `stage_size` from `run_subagent_node` / `invoke_subagent`.
+- `frontend/components/chat/Chat.tsx` — reads `stream.interrupts`; resume keyed by `Interrupt.id` (bare-value fallback retained); new `InterruptQueueBanner` when >1 pending.
+- `backend/tests/test_hitl_dispatch.py` — the parallel-skip test is replaced by three `Send`-fan-out tests: sibling completes during the pause, two asks queue and drain by id, and concurrent asks keep their own identity (adversarial: both interrupt with the *same* payload, so only dispatch-side stamping can tell them apart).
+
+Locked invariants preserved: ADR-0001 unaffected (the panel still narrates *how*); the ADR-0012 interrupt bridge is unchanged — only its parallel guard is gone; no schema change; `checkpoint_ns = sub:<name>:<call_id>` isolation unchanged.
+
+**Classification.** Refactor — 2 backend + 1 frontend source files, no migration, no topology change.
+
+**Verification.** Backend 98 passed / 42 skipped; frontend 11 passed; `tsc` clean; ruff clean on changed files.
+
+**Deferred (still relevant).** Answers remain sequential — simultaneous cards
+would need cross-resume client state and invite contradictory answers.
+`ASK_USER_BATCH_CAP` stays per dispatch, so an N-subagent stage can ask up to N
+batches in a turn. Strict lock-config-per-thread replay is still deferred. (The
+`agent.version_snapshot_failed` import bug noted here originally was fixed the
+same day — see the entry above.)
+
+### 2026-08-29 — Four bug fixes: drift detection, cold-load tool chips, HITL timing
+
+**Change.** Four defects found in a bug hunt over the supervisor / dispatch /
+activity path, fixed with regression tests.
+
+1. **`agent_configs.version` now bumps on every sub-resource mutation.** Six
+   routes — `attach_skill`, `detach_skill`, `add_agent_mcp`, `remove_agent_mcp`,
+   `attach_tool`, `detach_tool` — dropped the subagent cache
+   (`invalidate_subagent`) without bumping `version`. A running thread therefore
+   picked up new skills/MCPs/tools on its next dispatch while
+   `thread_agent_versions` still saw no drift, so `ConfigDriftBanner` never
+   rendered. All nine sub-resource routes now call
+   `_bump_agent_version_if_exists`.
+2. **`_ensure_version_snapshot` returns the locked version, not the current
+   one.** Its memo was a `set`, and the hit path returned `current_version` — so
+   every dispatch after the first reported the *current* version into
+   `agent_config_version`, the LangSmith `version:` tag and trace metadata, and
+   skipped the drift check entirely (`agent.version_drift` could fire at most
+   once per thread per process). The memo is now `dict[(thread, agent) → int]`,
+   bounded and oldest-first evicting (thread metadata in Postgres remains the
+   source of truth, so eviction is safe), and drift is re-checked on every hit.
+3. **Cold-load tool chips render again.** `subagent_dispatch._project_message`
+   emits each transcript message under **`role`**; `activityReducer`'s
+   `extractToolsFromTranscript` read `type`, so it matched nothing and always
+   returned `[]`. Live chips (custom-event channel) were unaffected, but after a
+   reload, thread switch, or time-travel every subagent row showed zero tools.
+   The reducer now reads `role` (tolerating `type`). The existing test fixture
+   used `type` too, which is why the suite stayed green — corrected.
+4. **`duration_ms` survives a HITL pause.** `run_subagent_node` re-runs from the
+   top on resume, so its local `t0` restarted and the panel reported only the
+   leg after the user's last answer. Start time is now keyed by the plan's
+   deterministic `call_id` in `_dispatch_started_at` (bounded), created once and
+   dropped on completion — an interrupt deliberately leaves it in place.
+
+**Why.** (1) and (2) are the two halves of drift detection; both were dark, so
+the shipped guarantee DEFERRED.md states as *"we know when drift happens"* did
+not hold, and the `agent.version_drift` log it names as the trigger for building
+strict replay was effectively unreachable. (3) and (4) are user-visible wrong
+output in the Activity Panel.
+
+**Impact.**
+
+- `backend/src/harness/control_plane/agents.py` — six `_bump_agent_version_if_exists` calls; helper docstring now states the rule for all sub-resources.
+- `backend/src/harness/subagent_dispatch.py` — `_snapshotted` set → bounded dict; new `_memoise_snapshot` / `_warn_if_drifted`.
+- `backend/src/harness/supervisor.py` — new `_dispatch_started_at` / `_dispatch_start`; `run_subagent_node` uses and clears it.
+- `frontend/components/chat/activityReducer.ts` — `extractToolsFromTranscript` reads `role`.
+- Tests: new `backend/tests/test_version_snapshot.py` (5); `test_supervisor_query.py` +3 timer tests; `test_routes.py` + `test_sub_resource_attach_detach_bumps_version`; `activityReducer.test.ts` fixture corrected + 3 cold-load tests.
+
+Locked invariants preserved: no schema change; ADR-0001 still holds (the reducer
+projects tool *calls* only, never answer text); lock-config-per-thread strict
+replay stays deferred — this restores the drift *warning*, not historical replay.
+DEFERRED.md's "Schema hooks (already present)" claim is now actually true.
+
+**Classification.** Tweak — four localised fixes, no migration, no topology change.
+
+**Verification.** Backend 96 passed / 42 skipped; frontend 11 passed; `tsc`
+clean; ruff clean on changed files. The frontend regressions were confirmed to
+fail against pre-fix source. **The six version-bump route assertions are
+Postgres-gated and remain unrun** — Docker was unavailable and a local
+Postgres could not start in the sandbox — so that fix is verified by inspection
+only.
+
+### 2026-08-28 — Documentation reconciled to v1.10 (no code change)
+
+**Change.** A doc-only pass. The body of this file still described the **v1.0**
+topology — supervisor as a `create_agent` ReAct loop with `transfer_to_<name>`
+tools — which its own changelog had recorded as replaced back in v1.1. The
+Topology diagram, "Inside one subagent", the component-selection table, "Wiring
+pattern", "Parallel and sequential", and "HITL — how it works" were rewritten to
+the shipped system; the Implementation plan is now explicitly marked historical.
+Alongside: `README.md`'s status block moved v1.5 → v1.10 (v1.6–v1.10 and the
+memory server were entirely missing), `DEFERRED.md`'s baseline was reordered and
+its v1.9 entry added, `CLAUDE.md` was rewritten (it still read "Design locked at
+v1.0, implementation pending"), `AGENTS.md` became a symlink to it, and
+`HOW_TO_RESUME.md` was deleted.
+
+**Why.** Version state had been duplicated across five files and four had
+drifted. The failure was concrete, not cosmetic: `DEFERRED.md`'s plans cited
+`subagent_as_tool._ensure_version_snapshot`, `make_transfer_tool`, and
+`SubagentCard.tsx` — all deleted — so three deferred items would have started
+from a false premise, and `HOW_TO_RESUME.md`'s setup instructions
+(`cp .env.example .env`) could not work at all after ADR-0010.
+
+**Impact.** No code change beyond one stale docstring in `tools/defaults.py`
+(it claimed user-configurable sub-sub-agents were "deferred to v1.5"; they
+shipped in v1.5). Structurally, single-sourcing is now enforced by convention:
+this changelog is declared authoritative, `README.md` and `CLAUDE.md` say so and
+carry summaries only, and the deleted resume doc is replaced by a pointer-only
+section in `README.md`.
+
+**Classification.** Tweak — documentation only.
+
+### 2026-08-27 — OpenAI reasoning models routed to the Responses API
+
+**Change.** `model_registry.build_chat_model` now `setdefault`s
+`use_responses_api=True` for OpenAI models matching
+`_OPENAI_RESPONSES_ONLY_PREFIXES` (`gpt-5.` dotted point releases, plus any
+`codex` model). A per-agent `model_params` value still overrides it. Alongside
+it, message-content extraction was hardened for block-list content: a shared
+`_message_text()` in `subagent_dispatch.py` (used by both the subagent's final
+answer and the transcript projection) and a reorder of the flatten-before-strip
+in `threads.py`'s title generation.
+
+**Why.** OpenAI rejects function tools on `/v1/chat/completions` for these
+models unless reasoning is switched off entirely — *"Function tools with
+reasoning_effort are not supported for gpt-5.6-luna in /v1/chat/completions"*
+(observed live, 400 on every subagent dispatch). Every model the harness builds
+is tool-bound — the supervisor to its router schema, subagents to the deepagent
+toolset — so Chat Completions is simply unusable for them, and disabling
+reasoning would throw away the reason to pick the model. langchain-openai
+carries its own narrower prefix list and auto-routes only the `*-pro` variants,
+so anything newer than the installed version lands on Chat Completions and
+400s.
+
+The Responses path returns `AIMessage.content` as a list of typed blocks rather
+than a string (`output_version="responses/v1"`; even `v0` keeps a list). The old
+`str(content)` fallback would have spliced a Python repr into the user-facing
+answer and into downstream stage tasks via `_splice_dependencies` — a silent
+corruption, worse than the 400 it replaced. Hence the extraction hardening
+lands in the same change.
+
+**Follow-on: structured output is now pinned to a non-streaming call.** New
+`model_registry.structured_output(model, schema)` wraps
+`with_structured_output` after `model_copy(update={"disable_streaming": True})`;
+the router, memory extraction, and the generate route all go through it.
+LangGraph attaches a streaming callback handler to every node, so `ainvoke`
+silently took the streaming path — and on the Responses API that branch is
+broken for nested Pydantic schemas. langchain-openai hands the class to the
+SDK when not streaming (`to_strict_json_schema` recurses correctly), but when
+streaming it converts `model_json_schema()` itself and force-sets
+`strict=True` without adding `additionalProperties: false` to `$defs` entries
+or filling their `required`. OpenAI rejects it: *"Invalid schema for
+response_format 'PlanLLM': In context=(), 'additionalProperties' is required to
+be supplied and to be false."* Verified locally by diffing the constructed
+request payload with streaming on and off. Streaming a structured result buys
+nothing — every caller awaits the fully-parsed object — so this is disabled for
+all providers rather than special-cased for OpenAI. The supervisor's own
+`model` stays streaming; only the router's copy is pinned.
+
+**Impact.** No schema change. Non-dotted `gpt-5` / `-mini` / `-nano` and the
+o-series stay on Chat Completions, where they already work with tools.
+Reasoning blocks are dropped from extracted text, consistent with ADR-0001.
+Under strict mode every schema field becomes `required`, so the router now
+always emits `depends_on_stages` (as `[]` when unused) instead of omitting it.
+
+**Known limitation.** The prefix tuple is a name heuristic and will go stale the
+same way langchain's did. This is *transport*, not provider resolution, so
+ADR-0009 is not violated — but the durable fix is a catalog column on `models`
+(precedent: migration 006's `deployment` / `base_url` for Ollama) letting the
+user pick the transport when adding the model. Follow-up, not v1.10.
+
+**Classification.** Tweak — one overridable default in the model registry, plus
+defensive content extraction.
 
 ### 2026-07-18 — Ollama context window default (`num_ctx` = 16384)
 

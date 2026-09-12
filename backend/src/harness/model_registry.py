@@ -14,10 +14,11 @@ env mutation is global, racy under async, and leaks into subprocesses/traces).
 from __future__ import annotations
 
 import time
-from typing import Any
+from typing import Any, cast
 
 from langchain.chat_models import init_chat_model
 from langchain_core.language_models import BaseChatModel
+from langchain_core.runnables import Runnable
 from pydantic import BaseModel, SecretStr
 from sqlalchemy import text
 
@@ -53,6 +54,35 @@ _DEFAULT_KEY_KWARG = "api_key"
 # fits the prompt with room for a real answer while staying modest on VRAM. A
 # per-agent ``model_params`` value overrides this (``setdefault`` below).
 _OLLAMA_DEFAULT_NUM_CTX = 16384
+
+# OpenAI reasoning-model families that must talk to ``/v1/responses`` rather
+# than ``/v1/chat/completions``. Chat Completions rejects function tools on
+# these unless reasoning is switched off entirely
+# ("Function tools with reasoning_effort are not supported for <model> in
+# /v1/chat/completions"), and *every* harness model is bound to tools — the
+# supervisor to its router schema, subagents to the deepagent toolset. So the
+# Chat Completions path is simply unusable for them.
+#
+# langchain-openai carries its own (narrower) prefix list and auto-routes only
+# the ``*-pro`` variants; anything newer than the installed version lands on
+# Chat Completions and 400s. Hence our own list.
+#
+# NOTE: this is a name-prefix heuristic and will go stale the same way
+# langchain's did. It is *transport*, not provider resolution, so ADR-0009 is
+# not violated — but the durable fix is a catalog column on ``models`` (the
+# precedent is migration 006's ``deployment``/``base_url`` for Ollama), letting
+# the user pick the transport when adding the model. Follow-up, not v1.10.
+#
+# Scoped to the evidenced family: dotted gpt-5.x point releases (gpt-5.6-luna
+# is the one that 400s in the wild) plus codex. Plain ``gpt-5`` / ``-mini`` /
+# ``-nano`` and the o-series still accept tools on Chat Completions, so they
+# stay on the path they already work on rather than being moved on a hunch.
+_OPENAI_RESPONSES_ONLY_PREFIXES = ("gpt-5.",)
+
+
+def _prefers_responses_api(model: str) -> bool:
+    name = model.lower()
+    return name.startswith(_OPENAI_RESPONSES_ONLY_PREFIXES) or "codex" in name
 
 
 class ModelEntry(BaseModel):
@@ -247,8 +277,45 @@ async def build_chat_model(
         key = SecretStr(decrypt(enc)) if enc else await provider_api_key(owner_id, provider)
         if key is not None:
             kwargs.setdefault(_KEY_KWARG.get(provider, _DEFAULT_KEY_KWARG), key.get_secret_value())
+        # Reasoning models that reject function tools on Chat Completions.
+        # Every model we build is tool-bound, so route them to /v1/responses.
+        # `setdefault` keeps a per-agent model_params override authoritative.
+        if provider == "openai" and _prefers_responses_api(model):
+            kwargs.setdefault("use_responses_api", True)
 
     return init_chat_model(model=model, model_provider=lc_provider, **kwargs)
+
+
+def structured_output(model: BaseChatModel, schema: type[BaseModel]) -> Runnable[Any, Any]:
+    """``with_structured_output``, pinned to a non-streaming call.
+
+    Always route structured output through this helper rather than calling
+    ``model.with_structured_output`` directly.
+
+    Why: LangGraph attaches a streaming callback handler to every node, so
+    ``ainvoke`` silently takes the streaming path (``_should_stream`` returns
+    True on an attached handler). On the OpenAI Responses API that path is
+    broken for Pydantic schemas — langchain-openai hands the class straight to
+    the SDK when not streaming (valid strict schema), but when streaming it
+    converts ``model_json_schema()`` itself and force-sets ``strict=True``
+    without adding ``additionalProperties: false`` or filling ``required``,
+    which OpenAI rejects:
+
+        Invalid schema for response_format 'PlanLLM': In context=(),
+        'additionalProperties' is required to be supplied and to be false.
+
+    Streaming a structured result buys nothing anyway — every caller awaits the
+    fully-parsed object. Disabling it sidesteps the broken branch on all
+    providers rather than special-casing OpenAI.
+    """
+    # Every real LangChain chat model is a Pydantic model, but `init_chat_model`
+    # can hand back a proxy (and tests pass doubles). Degrade to a plain bind
+    # rather than crashing — worst case is the streaming path above.
+    copy = getattr(model, "model_copy", None)
+    pinned: BaseChatModel = (
+        cast(BaseChatModel, copy(update={"disable_streaming": True})) if callable(copy) else model
+    )
+    return pinned.with_structured_output(schema)
 
 
 async def build_model_for(owner_id: str, model: str, params: dict[str, Any] | None = None) -> BaseChatModel:

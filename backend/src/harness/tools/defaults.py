@@ -1,8 +1,10 @@
-"""Fixed sub-sub-agent defaults for v1 (per ARCHITECTURE.md).
+"""Baseline sub-sub-agent defaults (per ARCHITECTURE.md).
 
-User-configurable sub-sub-agents are deferred to v1.5 (see DEFERRED.md). For
-now every deepagent gets the same two helpers: ``research-agent`` and
-``summarizer``. They're passed to ``create_deep_agent(subagents=...)``.
+Every deepagent starts with the same two helpers: ``research-agent`` and
+``summarizer``. Since v1.5, user-configured sub-sub-agents (the
+``agent_sub_subagents`` table) are layered on top of these by
+``subagent_factory._merge_sub_subagents``; the merged list is passed to
+``create_deep_agent(subagents=...)``.
 """
 
 from __future__ import annotations

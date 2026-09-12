@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { Icons } from "@/components/icons";
 
 export interface AskUserOption {
@@ -22,6 +22,10 @@ export interface AskUserPayload {
   request_id: string;
   agent: string;
   agent_id: string;
+  /** Dispatch that raised this ask, stamped by `subagent_dispatch._tag_payload`.
+   *  `request_id` hashes only the questions, so two agents asking the same
+   *  thing collide; `call_id` is unique per dispatch. */
+  call_id?: string;
   questions: AskUserQuestion[];
   rationale?: string;
 }
@@ -91,6 +95,15 @@ export function AskUserCard({ payload, onResume, preview }: Props) {
   );
   const [busy, setBusy] = useState(false);
 
+  // The queue drains one card at a time and React reuses this component for
+  // the next question, so a latched `busy` has to clear when a different ask
+  // arrives — otherwise question 2 renders permanently disabled. Keyed on
+  // `call_id` as well as `request_id`: the latter hashes only the questions, so
+  // two specialists asking the same thing would collide.
+  useEffect(() => {
+    setBusy(false);
+  }, [payload.request_id, payload.call_id]);
+
   function patch(qi: number, updater: (s: QState) => QState) {
     setStates((prev) => prev.map((s, i) => (i === qi ? updater(s) : s)));
   }
@@ -100,8 +113,14 @@ export function AskUserCard({ payload, onResume, preview }: Props) {
     setBusy(true);
     try {
       onResume({ answers });
-    } finally {
+    } catch (e) {
+      // Only unfreeze if the submit itself failed. Resolving `busy` in a
+      // `finally` set it back in the same tick — `onResume` is synchronous, so
+      // React batched true→false and no frame ever rendered the busy state.
+      // The card then looked fully interactive for the whole resume round-trip
+      // (which includes the subagent's next LLM call), i.e. frozen.
       setBusy(false);
+      throw e;
     }
   }
 
@@ -347,7 +366,15 @@ export function AskUserCard({ payload, onResume, preview }: Props) {
       })}
 
       <div className="rf-askuser-actions">
-        {single ? (
+        {busy ? (
+          // The resume round-trip restarts the subagent, which usually means
+          // another model call — seconds, not milliseconds. Say so, or the
+          // still-mounted card reads as a frozen UI.
+          <span className="hint" aria-live="polite">
+            Sending your answer — {payload.agent} is picking up where it left
+            off…
+          </span>
+        ) : single ? (
           <span className="hint">
             {questions[0].options.slice(0, 3).map((_, i) => (
               <kbd key={i}>{String.fromCharCode(65 + i)}</kbd>
@@ -373,7 +400,7 @@ export function AskUserCard({ payload, onResume, preview }: Props) {
             disabled={busy || preview || !allValid || touchedCount === 0}
             onClick={() => submitAll()}
           >
-            <Icons.Check size={13} /> Send answer
+            <Icons.Check size={13} /> {busy ? "Sending…" : "Send answer"}
           </button>
         ) : (
           <button
@@ -387,11 +414,13 @@ export function AskUserCard({ payload, onResume, preview }: Props) {
             }
           >
             <Icons.Check size={13} />{" "}
-            {single
-              ? `Submit (${selectedTotal})`
-              : allValid
-                ? "Submit"
-                : `Answer all questions (${touchedCount} of ${questions.length})`}
+            {busy
+              ? "Sending…"
+              : single
+                ? `Submit (${selectedTotal})`
+                : allValid
+                  ? "Submit"
+                  : `Answer all questions (${touchedCount} of ${questions.length})`}
           </button>
         )}
       </div>

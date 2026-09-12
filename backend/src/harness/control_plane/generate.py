@@ -137,7 +137,7 @@ async def _generate[T: BaseModel](
         chat = await model_registry.build_chat_model(
             user_id, provider, model, {"temperature": _TEMPERATURE}
         )
-        structured = chat.with_structured_output(schema)
+        structured = model_registry.structured_output(chat, schema)
         result: Any = await asyncio.wait_for(
             structured.ainvoke(
                 [SystemMessage(content=system_prompt), HumanMessage(content=user_prompt)]

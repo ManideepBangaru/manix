@@ -6,12 +6,18 @@ system prompt, skills, MCP servers, and tools — all from a NextJS frontend.
 A single supervisor agent fronts every conversation and routes to one or more
 of your subagents based on the query.
 
-**Status:** **v1.5 shipped** on `build-v0.3` — router-plan-dispatch
-supervisor with parallel/sequential stage fan-out, persisted subagent
-transcripts, activity-log UI, **typed inter-stage data channel**,
-**user-configurable sub-sub-agents**, and an **inline Test panel** on the
-agent-config page. Single-user (solo mode); multi-tenant schema in place so
-flipping it later is additive.
+**Status:** **v1.11 shipped** — router-plan-dispatch supervisor with
+parallel/sequential stage fan-out, persisted subagent transcripts,
+Activity Panel UI, batched Ask-User HITL that resumes end-to-end *including in
+parallel stages* (siblings keep working while one asks), DB-first
+configuration with encrypted secrets, and a standalone memory server.
+Single-user (solo mode); multi-tenant schema in place so flipping it later
+is additive.
+
+> **Version numbers mark capability milestones only.** Tweaks and fixes ride
+> along unnumbered — the `ARCHITECTURE.md` **Design changelog** is the
+> authoritative, dated diff log and always describes the exact head state.
+> This block is a summary of it, not a second source of truth.
 
 For the full design + design changelog, read `ARCHITECTURE.md`. For
 postponed scope, read `DEFERRED.md`. Don't implement anything in
@@ -19,7 +25,7 @@ postponed scope, read `DEFERRED.md`. Don't implement anything in
 
 ### Current status / next phase
 
-**Shipped (v1.0 → v1.5):**
+**Shipped (v1.0 → v1.10):**
 - v1.0 — initial scaffold, supervisor + deepagent subagents, HITL,
   PostgresSaver, control plane, NextJS admin + chat
 - v1.1 — router-plan supervisor: structured `PlanLLM` (sequential ×
@@ -28,19 +34,53 @@ postponed scope, read `DEFERRED.md`. Don't implement anything in
   `checkpoint_ns = sub:<agent>:<call_id>` per subagent run
 - v1.2 — persisted subagent transcripts in the activity log (transcript
   capped at 120 msgs / 4k chars per msg)
-- v1.3 — activity timeline UI: per-turn grouping (router_decided →
-  final_emitted), in-progress shimmer, expandable SubagentCards with
-  tool-call visibility
+- v1.3 — Activity Panel UI: per-turn grouping (router_decided →
+  final_emitted), ambient liveness during dead air, expandable subagent
+  rows with tool-call visibility. The panel narrates the *how*; the answer
+  lives in the bubble (ADR-0001)
 - v1.5 — sharper orchestration (three PRs): inline Test panel
   (`POST /agents/test`) for unsaved-config one-shot runs; user-configurable
   sub-sub-agents (`agent_sub_subagents` table + `sub-agents` tab); typed
   inter-stage data channel (`stage_outputs` reducer + `depends_on_stages`
   on `TaskSpecLLM`, with server-side splicing of upstream outputs into
   downstream task bodies)
-- Lock-config-per-thread snapshot + drift warning is live (the full
-  historical replay table is still deferred — see `DEFERRED.md`)
+- v1.6 — Ask-User HITL: builtin `ask_user` tool on every subagent, chip-card
+  UI in chat, Skip + Other support ([ADR-0007](docs/adr/0007-ask-user-hitl-via-builtin-tool.md))
+- v1.7 — batched Ask-User: 1–3 chip-shaped questions in one card, one
+  Submit, position-matched resume ([ADR-0008](docs/adr/0008-ask-user-batched-asks.md))
+- v1.8 — DB-first configuration: the `models` table + Fernet-encrypted API
+  keys are the source of truth, `app_settings` holds general config, `.env`
+  is gone, skills move DB-only (`skills.body` + `skill_assets`)
+  ([ADR-0009](docs/adr/0009-models-and-secrets-in-postgres.md),
+  [ADR-0010](docs/adr/0010-zero-dotenv-db-first-setup.md),
+  [ADR-0011](docs/adr/0011-skills-storage-db-only.md))
+- v1.9 — frontend-driven model config (Settings → Models & keys; catalog
+  hard-enforced) + memory extraction moved into the harness so it runs on
+  the user's default catalog model, any provider
+- v1.10 — HITL interrupt bridge: `ask_user` and tool-approval now pause the
+  supervisor thread and resume the exact paused subagent end-to-end, for
+  single-subagent stages ([ADR-0012](docs/adr/0012-hitl-resume-through-imperative-dispatch.md))
+- v1.11 — parallel-stage HITL: a subagent can ask while its siblings keep
+  working, and simultaneous questions queue and drain one at a time
+  ([ADR-0013](docs/adr/0013-parallel-stage-hitl.md))
+- Lock-config-per-thread snapshot + drift warning is live, and sub-resource
+  edits (skills / MCPs / tools / sub-subagents) bump `agent_configs.version`
+  too. The full historical replay table is still deferred — see `DEFERRED.md`
+
+**Also live (not version-numbered):**
+- **Memory server** (`apps/memory-server`) — standalone MCP service with its
+  own database, episodic + semantic stores, and an extractor the harness
+  drives per turn ([ADR-0001](docs/adr/0001-memory-as-standalone-mcp-server.md),
+  [ADR-0002](docs/adr/0002-memory-writes-flow-through-the-harness.md))
+- **PWA + mobile-responsive layout** on the frontend
+- **OpenAI reasoning-model transport** (2026-08-27) — `gpt-5.x` / codex
+  models route to the Responses API, and structured output is pinned to a
+  non-streaming call
 
 **Next phase (deferred — see `DEFERRED.md` for plans + triggers):**
+- Parallel-stage HITL — interrupt-id-keyed resume + a frontend interrupt
+  queue (single-subagent stages already work; parallel stages stop with a
+  graceful note)
 - Reasoning Stream — per-agent opt-in extended-thinking blocks
   surfaced in the Activity Panel (ADR-0001 sanctioned path)
 - Semantic-search-then-delegate routing (`find_agent` + `transfer_to_agent`)
@@ -49,10 +89,22 @@ postponed scope, read `DEFERRED.md`. Don't implement anything in
   + historical replay (snapshot+warn already shipped)
 - HITL via LangChain v1 `HumanInTheLoopMiddleware` (today: custom
   per-tool interrupt wrapper)
+- Transport as a catalog column on `models`, replacing the OpenAI
+  model-name prefix heuristic
 
 **Deferred to v2 / future:** per-step subagent drill-down for time
-travel, real persistence/memory layer (LangGraph `Store`), NextAuth +
-subscriptions, pluggable secret backend, cloud deploy.
+travel, NextAuth + subscriptions, pluggable secret backend, encryption-key
+rotation, cloud deploy.
+
+### Coming back after time away?
+
+1. Read the tail of `ARCHITECTURE.md`'s **Design changelog** — newest entry
+   first. That's the authoritative head state.
+2. Read `DEFERRED.md` for what's intentionally *not* built, and why.
+3. Run `./scripts/setup.sh`, then `docker compose up`.
+
+Then follow the tweak / refactor / rebuild workflow in `CLAUDE.md` before
+changing anything architectural.
 
 ---
 
@@ -77,27 +129,33 @@ subscriptions, pluggable secret backend, cloud deploy.
 
 ```
 .
-├─ ARCHITECTURE.md       # full design, diagrams, rationale
+├─ ARCHITECTURE.md       # full design, diagrams, rationale, design changelog
+├─ CONTEXT.md            # domain glossary (canonical terms)
 ├─ CLAUDE.md             # project memory for Claude Code
 ├─ DEFERRED.md           # postponed scope (DO NOT silently implement)
+├─ docs/adr/             # architecture decision records
 ├─ docker-compose.yml
 ├─ docker-compose.override.yml  # generated by setup.sh (gitignored) — boot secrets
+├─ apps/memory-server/   # standalone memory MCP service (own DB + migrations)
 ├─ backend/              # Python via uv
 │  ├─ pyproject.toml
 │  ├─ langgraph.json     # graph + http app registration
-│  ├─ migrations/*.sql   # 001_init … 005_skills_in_db
+│  ├─ migrations/*.sql   # 001_init … 006_model_deployment
 │  ├─ src/harness/
-│  │  ├─ supervisor.py             # build_supervisor(user_id)
+│  │  ├─ supervisor.py             # build_supervisor(user_id) — 6-node graph
+│  │  ├─ router_prompt.py          # PlanLLM-shaped routing prompt
 │  │  ├─ subagent_factory.py       # build_subagent(id) → deepagent
-│  │  ├─ subagent_as_tool.py       # transfer_to_<name>(task) wrapper
+│  │  ├─ subagent_dispatch.py      # invoke_subagent() + HITL interrupt bridge
 │  │  ├─ skill_loader.py           # DB skill reader + pure load-mode dispatch
 │  │  ├─ crypto.py                 # Fernet encrypt/decrypt for secrets
 │  │  ├─ model_registry.py         # models table → provider + decrypted key
+│  │  ├─ memory_client.py          # memory-server MCP client
+│  │  ├─ memory_extract.py         # per-turn fact extraction (default model)
 │  │  ├─ app_config.py             # app_settings loader (no .env)
 │  │  ├─ setup_cli.py              # `python -m harness.setup_cli apply`
 │  │  ├─ checkpoint.py             # shared AsyncPostgresSaver
 │  │  ├─ control_plane/            # /agents /skills /models /mcps /threads /settings
-│  │  └─ tools/                    # builtin catalog + fixed sub-sub-agents
+│  │  └─ tools/                    # builtin catalog + ask_user + sub-sub-agents
 │  └─ tests/
 └─ frontend/             # NextJS via pnpm
    ├─ app/{chat,agents,skills,settings}/...
