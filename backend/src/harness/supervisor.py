@@ -177,6 +177,32 @@ def _now() -> str:
     return datetime.now(UTC).isoformat()
 
 
+def _settle_builds(
+    agent_ids: list[str],
+    settled: list[Any],
+) -> tuple[list[SubagentBuild], dict[str, str]]:
+    """Split a ``gather(..., return_exceptions=True)`` result into builds + errors.
+
+    A failed agent is represented by **absence**, not by a placeholder: it is
+    simply missing from the registry, so it never reaches the router prompt, the
+    router's own name validation rejects it if the model hallucinates it anyway,
+    and the existing ``build is None`` branch in dispatch is the final backstop.
+    No new state to keep consistent.
+
+    Self-healing: the supervisor cache has a 60 s TTL, so fixing the agent's
+    config brings it back on the next build without a restart.
+    """
+    builds: list[SubagentBuild] = []
+    errors: dict[str, str] = {}
+    for aid, item in zip(agent_ids, settled, strict=True):
+        if isinstance(item, BaseException):
+            errors[aid] = f"{type(item).__name__}: {str(item)[:200]}"
+            log.error("subagent.build_failed", agent_id=aid, error=errors[aid])
+        else:
+            builds.append(item)
+    return builds, errors
+
+
 # ---------------------------------------------------------------------------
 # Cache
 # ---------------------------------------------------------------------------
@@ -336,9 +362,15 @@ async def build_supervisor(
         return cached.graph
 
     agent_ids = await _list_visible_agents(user_id)
-    builds: list[SubagentBuild] = list(
-        await asyncio.gather(*(build_subagent(aid) for aid in agent_ids))
+    # ``return_exceptions=True`` is what keeps one broken agent from taking down
+    # every agent. Without it a single failing build — most realistically an
+    # agent whose model was removed from the catalog, which now raises
+    # ``UnknownModelError`` by design — propagated out of the gather and the
+    # whole supervisor failed to compile, so chat was down for everything.
+    settled = await asyncio.gather(
+        *(build_subagent(aid) for aid in agent_ids), return_exceptions=True
     )
+    builds, build_errors = _settle_builds(agent_ids, settled)
     registry: dict[str, SubagentBuild] = {b.name: b for b in builds}
 
     log.info(
@@ -346,6 +378,7 @@ async def build_supervisor(
         user_id=user_id,
         model=settings["supervisor_model"],
         subagents=[b.name for b in builds],
+        build_errors=sorted(build_errors),
     )
 
     # Provider + decrypted key come from the models catalog (ADR-0009); ollama
@@ -908,6 +941,9 @@ async def build_supervisor(
             "supervisor_version": "1.5",
             "owner_id": user_id,
             "supervisor_model": settings["supervisor_model"],
+            # Surfaced in LangSmith so "why did my agent stop being offered?"
+            # is answerable from a trace rather than only from container logs.
+            "build_errors": build_errors,
         },
     )
 

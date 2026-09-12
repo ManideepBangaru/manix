@@ -699,6 +699,50 @@ GET    /providers                   # list of supported providers + their models
 
 ## Design changelog (post-lock)
 
+### 2026-09-13 — Boot safety, and the control plane gets its missing authorization
+
+**Change.** Both migration runners take a `pg_advisory_lock`. The provider probe validates
+caller-supplied `base_url`s and stops following redirects. `model_params` is filtered through an
+allowlist. `build_chat_model` raises on a model that is not enabled. Ten `/agents/{id}/…` routes
+gain an ownership guard. `PATCH /models` rolls back on a missing row. `X-Harness-User` is only
+honoured behind a flag. `/health` reports fail-soft boot errors.
+
+**Why.** Five of these were latent rather than theoretical:
+
+- **Two runners, no lock.** The API process and the langgraph-api queue worker *both* enter the
+  control plane's lifespan, so `migrate.run()` was already being called concurrently on every boot.
+  Unserialised, the loser dies on a duplicate `CREATE TRIGGER` or the migrations-table primary key.
+- **SSRF with a credential attached.** `POST /providers/{p}/test` fetched a caller-supplied
+  `base_url` with redirects on and echoed the result back, on a route that also accepts a plaintext
+  API key. The guard is deliberately narrow — Ollama's whole point is running on `localhost`,
+  `host.docker.internal` or a LAN box, so a private-range blocklist would break the feature it
+  protects. Link-local is what fronts cloud metadata, and that is what is blocked.
+- **`model_params` could redirect a key.** It was splatted into `init_chat_model(**kwargs)`, and
+  `base_url` is not `setdefault`-ed on non-Ollama providers, so one request body could ship the
+  decrypted key anywhere — via `POST /agents/test`, with no DB write and nothing persisted.
+- **The catalog was enforced at write time only.** `build_chat_model` never re-checked
+  `is_enabled`, and on a miss fell through to the newest *any* keyed model for the provider. So
+  disabling or deleting a model did not stop it: the agent kept running on a sibling's key. ADR-0009
+  calls the catalog "hard-enforced"; it now is. Paired with `return_exceptions=True` on the
+  supervisor's build gather, because a stale agent config must fail its own build without taking
+  every other agent down with it.
+- **Ten routes had no authorization.** Skills, MCP servers, builtin tools and the sub-subagent list
+  never derived a user, while their siblings three lines away did. One helper supplies the missing
+  403 *and* the 404 that `_bump_agent_version_if_exists` was written to enable and that no caller
+  ever used.
+
+**Impact.** `migrate.py` (both), `provider_probe.py`, `model_registry.py`, `control_plane/agents.py`,
+`control_plane/models.py`, `control_plane/_helpers.py`, `control_plane/app.py`, `supervisor.py`,
+`memory_server/{migrate,server}.py`. Suite 116 → 155.
+
+**Classification.** Tweak — no schema change. `/health` gains a `boot_errors` key when degraded;
+it stays 200, because a degraded install is still usable and a 503 would restart-loop the container
+instead of letting the user fix the cause.
+
+**Not done.** Removing the legacy skills mount (`DEFERRED.md`) — `backend/data/skills` still holds
+three real `SKILL.md` files and whether they have been backfilled into the DB is unverifiable
+without a database. Deleting the only path to that data on an assumption is not a tweak.
+
 ### 2026-09-13 — The harness stops owning a checkpointer; the supervisor graph becomes testable
 
 **Change.** `build_supervisor` takes a `checkpointer: Checkpointer = None` kwarg and no longer

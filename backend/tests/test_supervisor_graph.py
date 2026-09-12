@@ -168,3 +168,56 @@ async def test_unknown_agent_in_plan_falls_back_to_chitchat(
     )
 
     assert out["messages"][-1].additional_kwargs["source"] == "supervisor_chitchat"
+
+
+# ---------------------------------------------------------------------------
+# Build isolation
+# ---------------------------------------------------------------------------
+
+
+def test_settle_builds_keeps_the_healthy_agents() -> None:
+    """One broken agent must not remove the others from the registry."""
+    good = _named_build("a", "movie-agent", _answering_subagent("ok"))
+
+    builds, errors = supervisor._settle_builds(
+        ["a", "b"], [good, RuntimeError("model gone from catalog")]
+    )
+
+    assert [b.name for b in builds] == ["movie-agent"]
+    assert errors == {"b": "RuntimeError: model gone from catalog"}
+
+
+async def test_a_failing_agent_build_does_not_break_the_supervisor(
+    supervisor_env: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The realistic trigger: an agent whose model was removed from the catalog.
+
+    ``build_chat_model`` now raises ``UnknownModelError`` for a disabled or
+    deleted model instead of silently falling back to a sibling model's key. That
+    makes a stale agent config fail its own build — which, before the gather was
+    isolated, took the entire supervisor down with it and left chat dead for
+    every agent.
+    """
+    healthy = _named_build("a", "movie-agent", _answering_subagent("here are 3 movies"))
+    supervisor_env(_delegate_plan("movie-agent"), builds=[healthy])
+
+    # Two visible agents; the second one's build blows up.
+    async def _agents(_u: str) -> list[str]:
+        return ["a", "broken"]
+
+    async def _build(aid: Any) -> Any:
+        if str(aid) == "broken":
+            raise LookupError("model 'ghost-model' is not enabled in the catalog")
+        return healthy
+
+    monkeypatch.setattr(supervisor, "_list_visible_agents", _agents)
+    monkeypatch.setattr(supervisor, "build_subagent", _build)
+
+    graph = await supervisor.build_supervisor(user_id="me", checkpointer=InMemorySaver())
+    out = await graph.ainvoke(
+        {"messages": [HumanMessage(content="recommend a movie")]},
+        config={"configurable": {"thread_id": "t-partial-build"}},
+    )
+
+    assert out["messages"][-1].content == "here are 3 movies"

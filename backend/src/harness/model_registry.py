@@ -311,13 +311,29 @@ async def build_chat_model(
     kwargs: dict[str, Any] = sanitize_model_params(params, provider=provider, model=model)
     lc_provider = _LANGCHAIN_PROVIDER.get(provider, provider)
     row = await _enabled_row(owner_id, provider, model)
+    if row is None:
+        # ADR-0009 calls the catalog "hard-enforced", but enforcement was
+        # write-time only: agent create/edit and the test panel checked
+        # `is_enabled`, and nothing checked again at build time. On a miss the
+        # non-ollama branch below fell through to `provider_api_key`, i.e. the
+        # newest *any* keyed model for the provider — so disabling or deleting a
+        # model did not stop it. An agent kept running indefinitely on a sibling
+        # model's key, which is exactly what the catalog exists to prevent.
+        #
+        # Raising here is what makes the claim true. A stale agent config now
+        # fails its own build; `build_supervisor` isolates that per-agent so one
+        # bad config cannot take down the whole supervisor.
+        raise UnknownModelError(
+            f"model {model!r} (provider {provider!r}) is not enabled in the catalog "
+            f"for owner {owner_id!r} — enable it in Settings → Models & keys"
+        )
 
     if provider == "ollama":
         from harness.app_config import load_app_config
         from harness.provider_probe import OLLAMA_CLOUD_DEFAULT_URL
 
-        deployment = (row or {}).get("deployment") or "local"
-        base_url = (row or {}).get("base_url")
+        deployment = row.get("deployment") or "local"
+        base_url = row.get("base_url")
         if not base_url:
             base_url = (
                 OLLAMA_CLOUD_DEFAULT_URL
@@ -331,14 +347,14 @@ async def build_chat_model(
         kwargs.setdefault("num_ctx", _OLLAMA_DEFAULT_NUM_CTX)
         # A cloud endpoint may require a bearer token — pass it as a header
         # (langchain-ollama forwards client_kwargs to the httpx client).
-        enc = (row or {}).get("api_key_encrypted")
+        enc = row.get("api_key_encrypted")
         if enc:
             headers = {"Authorization": f"Bearer {decrypt(enc)}"}
             client_kwargs = dict(kwargs.get("client_kwargs") or {})
             client_kwargs.setdefault("headers", headers)
             kwargs["client_kwargs"] = client_kwargs
     else:
-        enc = (row or {}).get("api_key_encrypted")
+        enc = row.get("api_key_encrypted")
         key = SecretStr(decrypt(enc)) if enc else await provider_api_key(owner_id, provider)
         if key is not None:
             kwargs.setdefault(_KEY_KWARG.get(provider, _DEFAULT_KEY_KWARG), key.get_secret_value())
