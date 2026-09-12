@@ -231,6 +231,71 @@ async def default_provider_and_model(owner_id: str) -> tuple[str, str]:
 # ---------------------------------------------------------------------------
 
 
+# Generation parameters an agent config may set. Everything else is dropped.
+#
+# This is an allowlist, not a blocklist, because the sink is
+# ``init_chat_model(**kwargs)`` and the dangerous keys are the ones that
+# redirect *where the request goes*: ``base_url`` sends the decrypted provider
+# key to an arbitrary host, and ``api_key``/``default_headers``/``http_client``
+# are equally transport-shaping. A blocklist would need updating every time
+# LangChain adds a constructor kwarg; this fails closed instead.
+#
+# Reachable from ``POST /agents/test`` with no DB write, so a request body alone
+# used to be enough to exfiltrate a key.
+_ALLOWED_MODEL_PARAMS = frozenset(
+    {
+        # cross-provider generation controls
+        "temperature",
+        "max_tokens",
+        "max_output_tokens",
+        "top_p",
+        "top_k",
+        "frequency_penalty",
+        "presence_penalty",
+        "seed",
+        "stop",
+        "stop_sequences",
+        "max_retries",
+        "timeout",
+        # anthropic extended thinking
+        "thinking",
+        # openai reasoning + transport-shape the registry itself also sets
+        "reasoning_effort",
+        "use_responses_api",
+        # ollama
+        "num_ctx",
+        "num_predict",
+        "repeat_penalty",
+        "mirostat",
+        "mirostat_eta",
+        "mirostat_tau",
+    }
+)
+
+
+def sanitize_model_params(
+    params: dict[str, Any] | None, *, provider: str, model: str
+) -> dict[str, Any]:
+    """Drop any model_param that is not a known generation control.
+
+    Returns a new dict; logs (without values) whatever it removed so a user
+    whose setting silently stopped applying can find out why.
+    """
+    if not params:
+        return {}
+    kept = {k: v for k, v in params.items() if k in _ALLOWED_MODEL_PARAMS}
+    dropped = sorted(set(params) - set(kept))
+    if dropped:
+        log.warning(
+            "model_params.rejected",
+            provider=provider,
+            model=model,
+            dropped=dropped,
+            note="not a generation parameter; transport keys cannot be set per-agent",
+        )
+    return kept
+
+
 async def build_chat_model(
     owner_id: str,
     provider: str,
@@ -243,7 +308,7 @@ async def build_chat_model(
     local/cloud endpoints (and a cloud bearer key) are honoured. Falls back to
     provider-level defaults when no row matches (e.g. a stale agent config).
     """
-    kwargs: dict[str, Any] = dict(params or {})
+    kwargs: dict[str, Any] = sanitize_model_params(params, provider=provider, model=model)
     lc_provider = _LANGCHAIN_PROVIDER.get(provider, provider)
     row = await _enabled_row(owner_id, provider, model)
 
