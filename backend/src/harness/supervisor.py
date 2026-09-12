@@ -201,6 +201,33 @@ _cache: dict[str, _CacheEntry] = {}
 _extract_tasks: set[asyncio.Task[dict[str, Any]]] = set()
 
 
+# Dispatch wall-clock start, keyed by the plan's deterministic ``call_id``.
+#
+# ``run_subagent_node`` re-runs from the top on every HITL resume, so a plain
+# local ``t0`` restarts and ``duration_ms`` ends up measuring only the leg after
+# the user's last answer — a subagent the user spent two minutes answering
+# reports a few hundred ms. Keying on ``call_id`` (stable across replays,
+# sealed into the plan by the router) makes the timer survive the pause.
+#
+# Entries are dropped when the dispatch completes; the cap bounds abandoned
+# ones (process restart mid-turn, node error). Losing an entry only costs
+# accuracy — the fallback is the old post-resume-only measurement.
+_dispatch_started_at: dict[str, float] = {}
+
+_DISPATCH_TIMER_MAX = 2048
+
+
+def _dispatch_start(call_id: str) -> float:
+    """Wall-clock start for ``call_id``, created once and reused across resumes."""
+    t0 = _dispatch_started_at.get(call_id)
+    if t0 is None:
+        t0 = time.monotonic()
+        _dispatch_started_at[call_id] = t0
+        while len(_dispatch_started_at) > _DISPATCH_TIMER_MAX:
+            _dispatch_started_at.pop(next(iter(_dispatch_started_at)), None)
+    return t0
+
+
 def _trailing_transcript_for_extract(
     messages: list[BaseMessage],
     *,
@@ -405,12 +432,17 @@ async def build_supervisor(user_id: str | None = None) -> Any:
             rationale=plan_dict["rationale"],
         )
 
+        # No ``stages`` here on purpose. The panel reads only ``mode`` and
+        # ``rationale``; the plan's task strings are already carried per-agent
+        # in ``subagent_started.task``, and after dependency splicing each task
+        # can hold up to ``_DEP_SPLICE_CAP`` bytes of upstream context. Copying
+        # the whole plan into the cumulative ``activity_log`` duplicated all of
+        # that, forever, for nothing. The plan lives in ``state["plan"]``.
         activity_evt: dict[str, Any] = {
             "kind": "router_decided",
             "ts": _now(),
             "mode": plan_dict["mode"],
             "rationale": plan_dict["rationale"],
-            "stages": plan_dict["stages"],
         }
         # ``None`` for ``stage_results`` / ``stage_outputs`` is the explicit
         # reset signal handled by ``_reset_or_extend`` and
@@ -570,10 +602,6 @@ async def build_supervisor(user_id: str | None = None) -> Any:
                     {
                         "_task_spec": dispatched_spec,
                         "_stage": idx,
-                        # Stage fan-out width. HITL interrupts are surfaced to the
-                        # user only in single-subagent stages; parallel stages
-                        # auto-resolve them (ADR-0012, DEFERRED.md).
-                        "_stage_size": len(stage),
                     },
                 )
             )
@@ -582,7 +610,6 @@ async def build_supervisor(user_id: str | None = None) -> Any:
     async def run_subagent_node(payload: dict[str, Any]) -> dict[str, Any]:
         spec = payload["_task_spec"]
         stage_idx: int = payload["_stage"]
-        stage_size: int = payload.get("_stage_size", 1)
         agent_name: str = spec["agent_name"]
         task: str = spec["task"]
         call_id: str = spec["call_id"]
@@ -609,7 +636,6 @@ async def build_supervisor(user_id: str | None = None) -> Any:
                 "call_id": call_id,
                 "agent_name": agent_name,
                 "agent_id": "",
-                "content": placeholder,
                 "transcript": [],
                 "transcript_truncated": False,
                 "duration_ms": 0,
@@ -657,17 +683,27 @@ async def build_supervisor(user_id: str | None = None) -> Any:
         except Exception:  # pragma: no cover - not inside a streaming context
             pass
 
-        t0 = time.monotonic()
+        # Survives HITL pauses — this node re-runs from the top on resume, so a
+        # local t0 would only time the leg after the user's last answer.
+        t0 = _dispatch_start(call_id)
         result = await invoke_subagent(
             build=build,
             task=task,
             parent_cfg=parent_cfg,
             call_id=call_id,
-            stage_size=stage_size,
         )
         duration_ms = int((time.monotonic() - t0) * 1000)
+        # Only on completion: an interrupt propagates out of invoke_subagent
+        # above, deliberately leaving the entry in place for the resumed leg.
+        _dispatch_started_at.pop(call_id, None)
         result["stage"] = stage_idx
 
+        # No ``content`` here on purpose — ADR-0001: the panel narrates *how*,
+        # not *what*. The reducer reads only call_id / ts / duration_ms /
+        # transcript; the answer text already reaches the user through
+        # emit_final's AIMessage, and carrying a second copy into the
+        # cumulative activity_log meant re-shipping every subagent's full
+        # answer on every state update for the life of the thread.
         finished_evt = {
             "kind": "subagent_finished",
             "ts": _now(),
@@ -675,7 +711,6 @@ async def build_supervisor(user_id: str | None = None) -> Any:
             "call_id": call_id,
             "agent_name": result["agent_name"],
             "agent_id": result.get("agent_id", ""),
-            "content": result["content"],
             "transcript": result.get("transcript", []),
             "transcript_truncated": bool(result.get("transcript_truncated")),
             "duration_ms": duration_ms,

@@ -15,6 +15,8 @@ back into the paused subagent. No LLM, no DB.
 
 from __future__ import annotations
 
+import asyncio
+import operator
 import uuid
 from typing import Annotated, Any, TypedDict
 
@@ -24,7 +26,7 @@ from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.config import get_config
 from langgraph.graph import END, START, StateGraph
 from langgraph.graph.message import add_messages
-from langgraph.types import Command, interrupt
+from langgraph.types import Command, Send, interrupt
 
 from harness import subagent_dispatch
 from harness.subagent_dispatch import invoke_subagent
@@ -61,15 +63,21 @@ class _SubState(TypedDict):
     messages: Annotated[list[BaseMessage], add_messages]
 
 
-def _make_asking_subagent() -> Any:
+def _make_asking_subagent(payload: dict[str, Any] | None = None) -> Any:
     """A subagent that interrupts once, then answers with the resume value.
 
     Compiled WITHOUT a checkpointer so it inherits the parent's at runtime —
     the same contract real subagents use (``subagent_factory._compile``).
+
+    ``payload`` defaults to the shared ``_ASK_PAYLOAD``; pass a distinct one per
+    agent when the test cares about which specialist is asking (the real
+    ``ask_user`` tool stamps ``agent`` from its own contextvar, so each
+    concurrent ask carries its own).
     """
+    ask_payload = payload if payload is not None else _ASK_PAYLOAD
 
     async def ask_node(state: _SubState) -> dict[str, Any]:
-        answer = interrupt(_ASK_PAYLOAD)
+        answer = interrupt(ask_payload)
         return {"messages": [AIMessage(content=f"picked:{answer}")]}
 
     g: StateGraph = StateGraph(_SubState)
@@ -95,7 +103,7 @@ class _ParentState(TypedDict):
     result: dict[str, Any]
 
 
-def _make_parent(build: SubagentBuild, *, stage_size: int) -> Any:
+def _make_parent(build: SubagentBuild) -> Any:
     """A one-node supervisor stand-in that dispatches via ``invoke_subagent``."""
 
     async def run_node(state: _ParentState) -> dict[str, Any]:
@@ -105,7 +113,6 @@ def _make_parent(build: SubagentBuild, *, stage_size: int) -> Any:
             task="movies for tonight",
             parent_cfg=parent_cfg,
             call_id="call-1",
-            stage_size=stage_size,
         )
         return {"result": result, "messages": [AIMessage(content=result["content"])]}
 
@@ -118,7 +125,7 @@ def _make_parent(build: SubagentBuild, *, stage_size: int) -> Any:
 
 async def test_ask_user_interrupt_pauses_supervisor_then_resumes() -> None:
     """Single-subagent stage: the ask surfaces to the parent thread, then resumes."""
-    parent = _make_parent(_build(_make_asking_subagent()), stage_size=1)
+    parent = _make_parent(_build(_make_asking_subagent()))
     cfg = {"configurable": {"thread_id": str(uuid.uuid4())}}
 
     # First run: the subagent interrupts, and the bridge re-surfaces the SAME
@@ -151,22 +158,158 @@ async def test_no_interrupt_path_is_unchanged() -> None:
     g.add_edge(START, "answer")
     g.add_edge("answer", END)
 
-    parent = _make_parent(_build(g.compile()), stage_size=1)
+    parent = _make_parent(_build(g.compile()))
     cfg = {"configurable": {"thread_id": str(uuid.uuid4())}}
     done = await parent.ainvoke({"messages": [HumanMessage(content="hi")]}, config=cfg)
     assert "__interrupt__" not in done
     assert done["result"]["content"] == "here are 3 movies"
 
 
-async def test_parallel_stage_skips_hitl_with_a_note() -> None:
-    """Parallel stage (stage_size>1): the ask is never surfaced; the subagent
-    stops with a graceful note instead of pausing, dangling, or looping."""
-    from harness.subagent_dispatch import _PARALLEL_HITL_NOTE
+# ---------------------------------------------------------------------------
+# Parallel-stage HITL (ADR-0013)
+#
+# These drive a real ``Send`` fan-out — the supervisor's actual shape — rather
+# than a single node, because the property under test is precisely that each
+# ``run_subagent`` task interrupts independently. Until v1.10 an interrupt in a
+# stage of >1 was replaced with a canned "asking isn't supported here" note,
+# which is what silently dropped half of a two-part request in production.
+# ---------------------------------------------------------------------------
 
-    parent = _make_parent(_build(_make_asking_subagent()), stage_size=2)
+
+class _FanState(TypedDict):
+    messages: Annotated[list[BaseMessage], add_messages]
+    results: Annotated[list[dict[str, Any]], operator.add]
+
+
+def _make_slow_subagent(answer: str, delay: float) -> Any:
+    """A subagent that never asks and takes ``delay`` seconds to answer."""
+
+    async def work_node(state: _SubState) -> dict[str, Any]:
+        await asyncio.sleep(delay)
+        return {"messages": [AIMessage(content=answer)]}
+
+    g: StateGraph = StateGraph(_SubState)
+    g.add_node("work", work_node)
+    g.add_edge(START, "work")
+    g.add_edge("work", END)
+    return g.compile()
+
+
+def _named_build(graph: Any, name: str, agent_id: str) -> SubagentBuild:
+    return SubagentBuild(
+        id=agent_id, owner_id="me", name=name, description="", graph=graph, version=1
+    )
+
+
+def _make_fanout_parent(specs: list[tuple[SubagentBuild, str]]) -> Any:
+    """Supervisor stand-in that fans out one stage via ``Send``, as v1.5+ does."""
+
+    async def run_node(payload: dict[str, Any]) -> dict[str, Any]:
+        build, call_id = specs[payload["_idx"]]
+        result = await invoke_subagent(
+            build=build,
+            task="t",
+            parent_cfg=get_config(),
+            call_id=call_id,
+        )
+        return {"results": [result]}
+
+    def fan_out(_state: _FanState) -> list[Send]:
+        return [Send("run", {"_idx": i}) for i in range(len(specs))]
+
+    g: StateGraph = StateGraph(_FanState)
+    g.add_node("run", run_node)
+    g.add_conditional_edges(START, fan_out, ["run"])
+    g.add_edge("run", END)
+    return g.compile(checkpointer=InMemorySaver())
+
+
+async def test_one_agent_asks_while_its_sibling_keeps_working() -> None:
+    """The headline guarantee: asking does not cancel or stall the other agent.
+
+    The slow sibling must have finished *at the pause* — not on the resume leg —
+    otherwise "ask while the other works in the background" isn't true.
+    """
+    asker = _named_build(_make_asking_subagent(), "movie-recommender", "agent-1")
+    worker = _named_build(_make_slow_subagent("news done", 0.3), "news-fetcher", "agent-2")
+    parent = _make_fanout_parent([(asker, "call-a"), (worker, "call-b")])
     cfg = {"configurable": {"thread_id": str(uuid.uuid4())}}
 
-    done = await parent.ainvoke({"messages": [HumanMessage(content="hi")]}, config=cfg)
-    # No pause — the stage keeps moving, and no infinite loop.
+    paused = await parent.ainvoke({"messages": [HumanMessage(content="hi")]}, config=cfg)
+
+    assert "__interrupt__" in paused
+    assert len(paused["__interrupt__"]) == 1
+    asked = paused["__interrupt__"][0].value
+    assert asked["type"] == "ask_user"
+    # Payload is stamped so the card can name the asking specialist.
+    assert asked["agent"] == "movie-recommender"
+    assert asked["call_id"] == "call-a"
+
+    # The sibling completed during the same superstep.
+    contents = [r["content"] for r in paused.get("results", [])]
+    assert "news done" in contents, f"sibling should have finished; got {contents}"
+
+    done = await parent.ainvoke(Command(resume="action"), config=cfg)
     assert "__interrupt__" not in done
-    assert done["result"]["content"] == _PARALLEL_HITL_NOTE
+    # Exactly one entry each: the completed sibling must NOT re-run and append a
+    # second result on resume. `stage_results` feeds emit_final, so a duplicate
+    # would render the same agent's answer twice in the final message.
+    assert len(done["results"]) == 2, done["results"]
+    assert sorted(r["content"] for r in done["results"]) == [
+        "news done",
+        "picked:action",
+    ]
+
+
+async def test_two_agents_asking_queue_and_drain_one_at_a_time() -> None:
+    """Two simultaneous asks surface together and drain by ``Interrupt.id``.
+
+    LangGraph's own pending-interrupt list *is* the queue — resuming one id
+    leaves the other cleanly pending, which is what lets the UI show one card
+    at a time without tracking state across resumes.
+    """
+    a = _named_build(_make_asking_subagent(), "movie-recommender", "agent-1")
+    b = _named_build(_make_asking_subagent(), "restaurant-picker", "agent-2")
+    parent = _make_fanout_parent([(a, "call-a"), (b, "call-b")])
+    cfg = {"configurable": {"thread_id": str(uuid.uuid4())}}
+
+    paused = await parent.ainvoke({"messages": [HumanMessage(content="hi")]}, config=cfg)
+    pending = list(paused["__interrupt__"])
+    assert len(pending) == 2
+    assert {i.value["call_id"] for i in pending} == {"call-a", "call-b"}
+    assert all(i.id for i in pending), "each interrupt needs an id to key the answer"
+
+    # Drain the first only — the second must remain pending.
+    still = await parent.ainvoke(Command(resume={pending[0].id: "first"}), config=cfg)
+    remaining = list(still.get("__interrupt__") or ())
+    assert len(remaining) == 1
+    assert remaining[0].value["call_id"] != pending[0].value["call_id"]
+
+    done = await parent.ainvoke(
+        Command(resume={remaining[0].id: "second"}), config=cfg
+    )
+    assert "__interrupt__" not in done
+    assert {r["content"] for r in done["results"]} == {"picked:first", "picked:second"}
+
+
+async def test_parallel_asks_keep_their_own_identity() -> None:
+    """Two concurrent asks must not be attributed to the same specialist.
+
+    Both subagents here interrupt with the SAME shared payload — which hardcodes
+    ``agent: movie-recommender`` / ``agent_id: agent-1``. That is the adversarial
+    case: if ``_tag_payload`` trusted the payload, both cards would claim to come
+    from the movie agent and the user would answer the wrong question. Dispatch
+    identity must win.
+    """
+    a = _named_build(_make_asking_subagent(), "movie-recommender", "agent-1")
+    b = _named_build(_make_asking_subagent(), "restaurant-picker", "agent-2")
+    parent = _make_fanout_parent([(a, "call-a"), (b, "call-b")])
+    cfg = {"configurable": {"thread_id": str(uuid.uuid4())}}
+
+    paused = await parent.ainvoke({"messages": [HumanMessage(content="hi")]}, config=cfg)
+    by_call = {i.value["call_id"]: i.value for i in paused["__interrupt__"]}
+    assert set(by_call) == {"call-a", "call-b"}
+    assert by_call["call-a"]["agent"] == "movie-recommender"
+    assert by_call["call-b"]["agent"] == "restaurant-picker"
+    assert by_call["call-a"]["agent_id"] == "agent-1"
+    assert by_call["call-b"]["agent_id"] == "agent-2"

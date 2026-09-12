@@ -6,9 +6,10 @@ system prompt, skills, MCP servers, and tools — all from a NextJS frontend.
 A single supervisor agent fronts every conversation and routes to one or more
 of your subagents based on the query.
 
-**Status:** **v1.10 shipped** — router-plan-dispatch supervisor with
+**Status:** **v1.11 shipped** — router-plan-dispatch supervisor with
 parallel/sequential stage fan-out, persisted subagent transcripts,
-Activity Panel UI, batched Ask-User HITL that resumes end-to-end, DB-first
+Activity Panel UI, batched Ask-User HITL that resumes end-to-end *including in
+parallel stages* (siblings keep working while one asks), DB-first
 configuration with encrypted secrets, and a standalone memory server.
 Single-user (solo mode); multi-tenant schema in place so flipping it later
 is additive.
@@ -59,6 +60,9 @@ postponed scope, read `DEFERRED.md`. Don't implement anything in
 - v1.10 — HITL interrupt bridge: `ask_user` and tool-approval now pause the
   supervisor thread and resume the exact paused subagent end-to-end, for
   single-subagent stages ([ADR-0012](docs/adr/0012-hitl-resume-through-imperative-dispatch.md))
+- v1.11 — parallel-stage HITL: a subagent can ask while its siblings keep
+  working, and simultaneous questions queue and drain one at a time
+  ([ADR-0013](docs/adr/0013-parallel-stage-hitl.md))
 - Lock-config-per-thread snapshot + drift warning is live, and sub-resource
   edits (skills / MCPs / tools / sub-subagents) bump `agent_configs.version`
   too. The full historical replay table is still deferred — see `DEFERRED.md`

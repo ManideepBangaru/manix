@@ -33,9 +33,26 @@ Anything below that does *not* contradict the above is still deferred.
 
 ## HITL — Human-in-the-loop
 
-### Parallel-stage HITL (interrupt-id-keyed resume + frontend queue)
+### ~~Parallel-stage HITL (interrupt-id-keyed resume + frontend queue)~~ — shipped v1.11 (2026-08-29)
 
-**Status.** Deferred by [ADR-0012](docs/adr/0012-hitl-resume-through-imperative-dispatch.md).
+**Shipped** by [ADR-0013](docs/adr/0013-parallel-stage-hitl.md). A subagent in a
+parallel stage now pauses and asks normally; its siblings keep running to
+completion in the same superstep. Several simultaneous asks queue and are
+drained one card at a time, keyed by `Interrupt.id`.
+
+The deferral rested on an assumption that proved false: probing a real
+`StateGraph` showed LangGraph does **not** cancel siblings when one branch
+interrupts, and a *partial* resume map leaves the others cleanly pending — so
+its own `__interrupt__` list is the queue. The SDK already exposed
+`interrupts` (plural) for exactly this. The fix was mostly deleting the guard.
+Trigger, as predicted below, was a real workflow: thread
+`01a04477-42c8-77a3-80dd-886e1e068dcb` lost the movie half of a two-part request.
+
+The original entry is kept below for the record.
+
+---
+
+**Status.** ~~Deferred by [ADR-0012](docs/adr/0012-hitl-resume-through-imperative-dispatch.md).~~ Superseded by ADR-0013.
 
 **Why deferred.** The v1.10 interrupt bridge makes `ask_user` / tool-approval
 work end-to-end for **single-subagent stages**. When a stage fans out to >1

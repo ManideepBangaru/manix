@@ -693,6 +693,295 @@ GET    /providers                   # list of supported providers + their models
 
 ## Design changelog (post-lock)
 
+### 2026-08-29 — Activity events drop the answer text and the plan copy
+
+**Change.** `subagent_finished` no longer carries `content` (the subagent's
+whole answer) and `router_decided` no longer carries `stages` (the whole plan).
+
+**Why.** Re-measuring after the transcript change below, the run-stream payload
+was still 280 KB. These were the remainder. The reducer consumes exactly
+`call_id`/`ts`/`duration_ms`/`transcript` from `subagent_finished` and
+`mode`/`rationale` from `router_decided` — verified against
+`activityReducer.ts`, `ActivityPanel.tsx` and `useActivityStream.ts`; neither
+dropped field is read anywhere. `stages` also duplicated data already present:
+each task is carried per-agent in `subagent_started.task`, and after dependency
+splicing a task can hold up to `_DEP_SPLICE_CAP` (8 KB) of upstream context — so
+the plan copy multiplied that across the whole fan-out, in cumulative state.
+
+`subagent_finished.content` was also an ADR-0001 violation in substance: the
+panel narrates *how*, not *what*, yet every subagent's full answer was being
+persisted into the panel's own log — a second copy of what `emit_final` already
+puts in the AIMessage.
+
+**Impact.**
+
+- `backend/src/harness/supervisor.py` — `content` dropped from both `subagent_finished` constructions (normal and missing-agent placeholder); `stages` dropped from `router_decided`.
+- `frontend/components/chat/activityReducer.ts` — both fields marked optional with a note that the reducer must not read them, so old checkpoints still type-check.
+- `frontend/components/chat/__tests__/activityReducer.test.ts` — a timeline built with neither field must still be complete (mode, rationale, task, duration, tool chips).
+
+**Classification.** Tweak — two event dicts. No schema change; additive-safe for
+existing checkpoints.
+
+**Measured progression** across this and the two entries below, same two-agent
+turn: `/runs/stream` **655,827 B → 280,543 B** after the transcript change;
+`/history` 656,620 B → 278,784 B; `/harness/threads` 886,889 B → sidebar select
+applied. Re-measure after this entry.
+
+### 2026-08-29 — The sidebar thread list stops shipping every thread's state
+
+**Change.** `GET /harness/threads` now passes an explicit `select` to
+`threads.search` — `thread_id`, `created_at`, `updated_at`, `metadata`. The
+delete-cascade BFS selects `thread_id` alone.
+
+**Why.** Without a `select`, `threads.search` returns **every** column,
+including `values` — each thread's full message history *and* its cumulative
+`activity_log`. At `limit=200` that was an **886 KB response for a sidebar**
+that renders a title and an id, refetched on load, after every new thread, and
+after every title write (observed twice within two seconds in one run). It grows
+with every thread and every turn, forever. The delete cascade was worse in
+principle: `limit=500` with full state, to read `thread_id`.
+
+`frontend/lib/control-plane.ts::ThreadSummary` declares exactly the four fields
+now selected, and the UI reads only `thread_id` and `metadata.title` — so the
+other ~880 KB was never used.
+
+**Measured.** On a fixture carrying 400 KB of `values`: **400,270 B → under
+2,000 B**, with owner scoping (which reads `metadata`) still correct.
+
+**Impact.**
+
+- `backend/src/harness/control_plane/threads.py` — `_LIST_SELECT`; both `threads.search` call sites narrowed.
+- `backend/tests/test_thread_list_payload.py` — new: pins the field set, asserts an absolute response ceiling, and checks owner filtering still works with the narrowed select. Verified to fail if `select` is removed.
+
+**Classification.** Tweak — one query, no schema or contract change (the route's
+JSON shape is unchanged; it simply stops carrying unused keys).
+
+**Context.** Found while re-measuring after the transcript-projection change
+below. Same defect class — cumulative state shipped wholesale to a client that
+reads a fraction of it — and on this evidence the larger of the two.
+
+### 2026-08-29 — Activity transcripts carry no message bodies (69× smaller payload)
+
+**Change.** `subagent_dispatch._project_message` no longer carries message
+`content`, and tool-call `args` are capped at 200 chars. A projected transcript
+is now `role` + optional `name` / `tool_calls` / `tool_call_id`.
+
+**Why.** `transcript` lands in `activity_log`, which is cumulative for the life
+of a thread (ADR-0001, so the panel rehydrates on reload and time-travel). Every
+`values` stream event ships the whole state, and the browser re-parses and
+re-reduces it on each update — so anything carried there is paid for on every
+update of every later turn. We were carrying up to 4 KB × 120 messages per
+subagent (~480 KB a turn, ~1 MB for a two-agent stage) that **nothing read**:
+the frontend's only consumer, `extractToolsFromTranscript`, uses exactly `role`
+and `tool_calls`. Observed on a 41-second-old thread: a 656 KB run-stream
+response plus an immediate 656 KB `/history` fetch.
+
+Tool-call args needed bounding for the same reason — deepagents' `write_file` /
+`edit_file` put whole file bodies in `args`, unbounded. The panel renders at
+most 80 chars (`ARGS_PREVIEW_MAX`), so 200 is headroom, not a limit worth paying
+for forever.
+
+This also resolves an ADR-0001 tension: the panel narrates *how*, not *what*,
+yet subagent answer text was being carried into the panel's own data structure
+and persisted in the checkpoint. LangSmith retains the full record.
+
+**Measured.** A worst-case 80-message transcript with large file writes:
+**1,000,004 B of message bodies → 14,420 B projected (69×)**, with all 40 tool
+calls still surfaced.
+
+**Impact.**
+
+- `backend/src/harness/subagent_dispatch.py` — `_project_message` drops `content`; new `_cap_args`; `_TRANSCRIPT_MAX_CHARS_PER_MSG` → `_TRANSCRIPT_MAX_ARG_CHARS = 200`.
+- `backend/tests/test_transcript_projection.py` — new: pins the no-body contract, arg capping, and an absolute byte ceiling (the ratio matters less than the fact that cumulative state stays small).
+- `frontend/components/chat/__tests__/activityReducer.test.ts` — fixtures updated to the real shape.
+
+**Classification.** Tweak — one projection function. No schema change; the
+reducer never read the dropped fields, so old checkpoints still render.
+
+**Context.** Found while chasing a ~30s stall after answering a HITL question.
+The run log showed the backend leg was **6.2 s** (`ttfb_ms=7.0`), which ruled out
+the supervisor-rebuild / MCP-timeout / cache-TTL theories and pointed at
+client-side work instead. Re-measure before pursuing those.
+
+### 2026-08-29 — HITL cards show a pending state on submit (they looked frozen)
+
+**Change.** `AskUserCard` and `HitlApprovalCard` now latch their `busy` state on
+submit and say what is happening (*"Sending your answer — <agent> is picking up
+where it left off…"*, button → *"Sending…"*).
+
+**Why.** Both did `setBusy(true); try { onResume(...) } finally { setBusy(false) }`.
+`onResume` is synchronous — it calls `stream.submit` without awaiting — so React
+batched `true → false` within one tick and **no frame ever rendered the busy
+state**. The card stayed fully interactive, and because the typing indicator is
+deliberately suppressed while `interruptPending`, nothing on screen changed for
+the whole resume round-trip. That round-trip restarts the paused subagent, which
+normally means another model call: seconds of apparent freeze, and nothing to
+stop the user clicking submit twice.
+
+Reported after the first live parallel-HITL turn — the mechanism worked, the
+feedback did not.
+
+**Impact.**
+
+- `frontend/components/chat/AskUserCard.tsx` — latched `busy` (cleared only if the submit itself throws), reset on `payload.request_id` change so the *next* queued question isn't born disabled; pending hint + button label.
+- `frontend/components/chat/HitlApprovalCard.tsx` — same latch, re-entrancy guard, pending hint + button labels.
+- `backend/tests/test_hitl_dispatch.py` — asserts the completed sibling is not re-run on resume (a duplicated `stage_results` entry would render the same agent twice in `emit_final`). Confirmed it is not.
+
+**Classification.** Tweak — two components, no contract change.
+
+### 2026-08-29 — Config-drift snapshot repaired (it had never worked in production)
+
+**Change.** `subagent_dispatch._ensure_version_snapshot` now reads and patches
+thread metadata through the LangGraph SDK client (`harness.lg_client`) instead of
+`langgraph_runtime.ops.Threads`, and serialises the read-modify-write with a
+per-thread `asyncio.Lock`.
+
+**Why.** The import never resolved in the licensed runtime image — `dir()` on
+that module at runtime returns `['TYPE_CHECKING']`, nothing else. Every call
+therefore fell into the function's `except` and returned `current_version`
+without writing anything, so **`thread.metadata.agent_versions` was never
+populated and the config-drift banner was permanently dark.** Production logs
+show `agent.version_snapshot_failed: cannot import name 'Threads' from
+'langgraph_runtime.ops'` on every dispatch, and every `/agent_versions` response
+at exactly 33 bytes — `{"stale":false,"stale_agents":[]}` — including right
+after an agent was edited twice.
+
+This also means the two drift fixes earlier today were inert: the version bumps
+were landing in `agent_configs`, but nothing was ever recorded on the thread to
+compare them against.
+
+`control_plane/threads.py` already knew this — its module docstring says the
+licensed runtime *"does not expose a Python `Threads` ops class"* and it has used
+the SDK over HTTP loopback all along. The dispatch simply never got the memo, so
+this change moves the shared client into `harness.lg_client` and points both at it.
+
+**The lock is not incidental.** `threads.update` replaces metadata wholesale, so
+two dispatches snapshotting one thread concurrently lose an entry: both read the
+old metadata, both merge their own agent, the second write clobbers the first.
+Parallel stages make that the common case — in the thread that motivated
+ADR-0013 both subagents called this within the same millisecond. Verified by
+disabling the lock and watching the regression test report
+`{'agent-b': 7} == {'agent-a': 1, 'agent-b': 7}`.
+
+**Impact.**
+
+- `backend/src/harness/lg_client.py` — new: the shared `@lru_cache`d SDK client.
+- `backend/src/harness/control_plane/threads.py` — its private `_client` now aliases the shared one.
+- `backend/src/harness/subagent_dispatch.py` — SDK-based snapshot; `_thread_locks` + `_thread_lock`; double-checked memo under the lock.
+- `backend/tests/test_version_snapshot.py` — 4 new tests: first dispatch writes and preserves existing metadata, an existing snapshot is read back without writing, concurrent dispatches keep both entries, and a client failure is non-fatal.
+
+**Classification.** Tweak — one new module, one substituted call path. No schema change.
+
+**Verification.** Backend 102 passed / 42 skipped; ruff clean on changed files.
+The SDK call path itself is exercised against a fake client — end-to-end
+confirmation is one real two-agent turn showing `agent_versions` populated and
+`/agent_versions` returning more than 33 bytes.
+
+### 2026-08-29 — v1.11: Parallel-stage HITL (ask while siblings keep working)
+
+**Change.** A subagent in a parallel stage can now pause and ask the user. Its
+siblings are not cancelled — they run to completion in the same superstep. When
+several ask at once the questions queue and drain one card at a time. Full
+rationale in [ADR-0013](docs/adr/0013-parallel-stage-hitl.md).
+
+**Why.** ADR-0012 deferred this and substituted a canned note
+(`_PARALLEL_HITL_NOTE`) whenever `stage_size > 1`. That silently dropped half of
+a two-part request in thread `01a04477-42c8-77a3-80dd-886e1e068dcb` while the
+run reported `status=success`. It was not a router error: `router_prompt.py`
+rule 5 tells the router to leave ambiguity for the specialist's `ask_user`, and
+rule 3 tells it to parallelize independent specialists — the prompt steers
+directly into a plan the runtime refused to execute.
+
+**What made it small.** Three probes against a real `StateGraph` overturned the
+assumption behind the deferral: (1) an interrupting branch does not cancel its
+siblings — a slow sibling's write was present in state *at the pause*; (2) a
+partial `Command(resume={id: value})` resolves one branch and leaves the rest
+cleanly pending, so `__interrupt__` is itself the queue; (3) the SDK already
+exposes `interrupts` (plural), documented for `Send()` fan-out. The change is
+therefore mostly a deletion.
+
+**Impact.**
+
+- `backend/src/harness/subagent_dispatch.py` — `stage_size` guard and `_PARALLEL_HITL_NOTE` removed; new `_tag_payload` stamps `call_id`/`agent`/`agent_id` (overwrite, not `setdefault` — dispatch identity is fact, payload identity is claim); `subagent.hitl_pause` log replaces `subagent.hitl_in_parallel_stage_skipped`.
+- `backend/src/harness/supervisor.py` — `_stage_size` dropped from the `Send` payload and `stage_size` from `run_subagent_node` / `invoke_subagent`.
+- `frontend/components/chat/Chat.tsx` — reads `stream.interrupts`; resume keyed by `Interrupt.id` (bare-value fallback retained); new `InterruptQueueBanner` when >1 pending.
+- `backend/tests/test_hitl_dispatch.py` — the parallel-skip test is replaced by three `Send`-fan-out tests: sibling completes during the pause, two asks queue and drain by id, and concurrent asks keep their own identity (adversarial: both interrupt with the *same* payload, so only dispatch-side stamping can tell them apart).
+
+Locked invariants preserved: ADR-0001 unaffected (the panel still narrates *how*); the ADR-0012 interrupt bridge is unchanged — only its parallel guard is gone; no schema change; `checkpoint_ns = sub:<name>:<call_id>` isolation unchanged.
+
+**Classification.** Refactor — 2 backend + 1 frontend source files, no migration, no topology change.
+
+**Verification.** Backend 98 passed / 42 skipped; frontend 11 passed; `tsc` clean; ruff clean on changed files.
+
+**Deferred (still relevant).** Answers remain sequential — simultaneous cards
+would need cross-resume client state and invite contradictory answers.
+`ASK_USER_BATCH_CAP` stays per dispatch, so an N-subagent stage can ask up to N
+batches in a turn. Strict lock-config-per-thread replay is still deferred. (The
+`agent.version_snapshot_failed` import bug noted here originally was fixed the
+same day — see the entry above.)
+
+### 2026-08-29 — Four bug fixes: drift detection, cold-load tool chips, HITL timing
+
+**Change.** Four defects found in a bug hunt over the supervisor / dispatch /
+activity path, fixed with regression tests.
+
+1. **`agent_configs.version` now bumps on every sub-resource mutation.** Six
+   routes — `attach_skill`, `detach_skill`, `add_agent_mcp`, `remove_agent_mcp`,
+   `attach_tool`, `detach_tool` — dropped the subagent cache
+   (`invalidate_subagent`) without bumping `version`. A running thread therefore
+   picked up new skills/MCPs/tools on its next dispatch while
+   `thread_agent_versions` still saw no drift, so `ConfigDriftBanner` never
+   rendered. All nine sub-resource routes now call
+   `_bump_agent_version_if_exists`.
+2. **`_ensure_version_snapshot` returns the locked version, not the current
+   one.** Its memo was a `set`, and the hit path returned `current_version` — so
+   every dispatch after the first reported the *current* version into
+   `agent_config_version`, the LangSmith `version:` tag and trace metadata, and
+   skipped the drift check entirely (`agent.version_drift` could fire at most
+   once per thread per process). The memo is now `dict[(thread, agent) → int]`,
+   bounded and oldest-first evicting (thread metadata in Postgres remains the
+   source of truth, so eviction is safe), and drift is re-checked on every hit.
+3. **Cold-load tool chips render again.** `subagent_dispatch._project_message`
+   emits each transcript message under **`role`**; `activityReducer`'s
+   `extractToolsFromTranscript` read `type`, so it matched nothing and always
+   returned `[]`. Live chips (custom-event channel) were unaffected, but after a
+   reload, thread switch, or time-travel every subagent row showed zero tools.
+   The reducer now reads `role` (tolerating `type`). The existing test fixture
+   used `type` too, which is why the suite stayed green — corrected.
+4. **`duration_ms` survives a HITL pause.** `run_subagent_node` re-runs from the
+   top on resume, so its local `t0` restarted and the panel reported only the
+   leg after the user's last answer. Start time is now keyed by the plan's
+   deterministic `call_id` in `_dispatch_started_at` (bounded), created once and
+   dropped on completion — an interrupt deliberately leaves it in place.
+
+**Why.** (1) and (2) are the two halves of drift detection; both were dark, so
+the shipped guarantee DEFERRED.md states as *"we know when drift happens"* did
+not hold, and the `agent.version_drift` log it names as the trigger for building
+strict replay was effectively unreachable. (3) and (4) are user-visible wrong
+output in the Activity Panel.
+
+**Impact.**
+
+- `backend/src/harness/control_plane/agents.py` — six `_bump_agent_version_if_exists` calls; helper docstring now states the rule for all sub-resources.
+- `backend/src/harness/subagent_dispatch.py` — `_snapshotted` set → bounded dict; new `_memoise_snapshot` / `_warn_if_drifted`.
+- `backend/src/harness/supervisor.py` — new `_dispatch_started_at` / `_dispatch_start`; `run_subagent_node` uses and clears it.
+- `frontend/components/chat/activityReducer.ts` — `extractToolsFromTranscript` reads `role`.
+- Tests: new `backend/tests/test_version_snapshot.py` (5); `test_supervisor_query.py` +3 timer tests; `test_routes.py` + `test_sub_resource_attach_detach_bumps_version`; `activityReducer.test.ts` fixture corrected + 3 cold-load tests.
+
+Locked invariants preserved: no schema change; ADR-0001 still holds (the reducer
+projects tool *calls* only, never answer text); lock-config-per-thread strict
+replay stays deferred — this restores the drift *warning*, not historical replay.
+DEFERRED.md's "Schema hooks (already present)" claim is now actually true.
+
+**Classification.** Tweak — four localised fixes, no migration, no topology change.
+
+**Verification.** Backend 96 passed / 42 skipped; frontend 11 passed; `tsc`
+clean; ruff clean on changed files. The frontend regressions were confirmed to
+fail against pre-fix source. **The six version-bump route assertions are
+Postgres-gated and remain unrun** — Docker was unavailable and a local
+Postgres could not start in the sandbox — so that fix is verified by inspection
+only.
+
 ### 2026-08-28 — Documentation reconciled to v1.10 (no code change)
 
 **Change.** A doc-only pass. The body of this file still described the **v1.0**

@@ -15,13 +15,9 @@ SDK is the supported surface. Same code works against ``langgraph dev``
 
 from __future__ import annotations
 
-import os
-from functools import lru_cache
 from typing import Any, cast
 from uuid import UUID
 
-from langgraph_sdk import get_client
-from langgraph_sdk.client import LangGraphClient
 from sqlalchemy import bindparam, text
 from starlette.requests import Request
 from starlette.responses import Response
@@ -31,6 +27,7 @@ from harness import model_registry
 from harness.app_config import current_app_config
 from harness.control_plane._helpers import current_user_id, err, ok
 from harness.db import connection
+from harness.lg_client import client as lg_client
 from harness.logging_setup import get_logger
 from harness.model_registry import UnknownModelError
 
@@ -44,16 +41,20 @@ _TITLE_SYSTEM = (
 )
 
 
-@lru_cache(maxsize=1)
-def _client() -> LangGraphClient:
-    """One shared async SDK client, talking to the local LangGraph Server.
+# Moved to ``harness.lg_client`` so the subagent dispatch can share one client
+# (it needs the same thread-metadata API for the lock-config snapshot).
+_client = lg_client
 
-    The base image binds the API on :8000 inside the container; ``langgraph
-    dev`` defaults to :2024. Override via ``LANGGRAPH_API_URL`` if needed.
-    """
-    url = os.environ.get("LANGGRAPH_API_URL", "http://localhost:8000")
-    api_key = os.environ.get("LANGGRAPH_API_KEY") or None
-    return get_client(url=url, api_key=api_key)
+# Fields the sidebar actually consumes (`ThreadSummary` in
+# frontend/lib/control-plane.ts is exactly these four; the UI reads only
+# `thread_id` and `metadata.title`).
+#
+# Without an explicit select, `threads.search` returns every column — including
+# `values`, i.e. the full message history AND the cumulative `activity_log` of
+# every thread it returns. At limit=200 that was an 886 KB response for a
+# *sidebar*, refetched on load, after each new thread, and after each title
+# write. It grows with every thread and every turn, forever.
+_LIST_SELECT = ["thread_id", "created_at", "updated_at", "metadata"]
 
 
 async def _title_model():
@@ -107,6 +108,7 @@ async def list_threads(request: Request) -> Response:
         offset=0,
         sort_by="updated_at",
         sort_order="desc",
+        select=_LIST_SELECT,
     )
     visible = [
         t for t in raw
@@ -199,6 +201,7 @@ async def delete_thread(request: Request) -> Response:
             offset=0,
             sort_by="created_at",
             sort_order="asc",
+            select=["thread_id"],  # BFS only follows ids
         )
         for child in children:
             cid_raw = child.get("thread_id")

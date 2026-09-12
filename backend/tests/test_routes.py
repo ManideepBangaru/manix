@@ -443,6 +443,77 @@ def test_skill_update_bumps_attached_agent_version(client: TestClient) -> None:
         client.delete(f"/agents/{aid}")
 
 
+def test_sub_resource_attach_detach_bumps_version(client: TestClient) -> None:
+    """Attaching/detaching a skill, MCP server, or builtin tool must bump version.
+
+    These six routes change what the agent *is* — its instructions, its tool
+    surface — exactly as much as a PATCH does. ``agent_configs.version`` is the
+    signal ``subagent_dispatch._ensure_version_snapshot`` snapshots per thread
+    and ``thread_agent_versions`` compares against to raise the config-drift
+    banner. They previously dropped the subagent cache (so a running thread
+    silently picked the change up on its next dispatch) without bumping the
+    version, so no drift was ever reported.
+    """
+    r = client.post("/agents", json=_agent_payload(name="route-subresource-bump"))
+    assert r.status_code == 201, r.text
+    aid = r.json()["id"]
+
+    sid: str | None = None
+    try:
+        r = client.post("/skills", json=_skill_payload(name="route-subresource-skill"))
+        assert r.status_code == 201, r.text
+        sid = r.json()["id"]
+
+        def version() -> int:
+            return int(client.get(f"/agents/{aid}").json()["version"])
+
+        # ---- skills ----
+        before = version()
+        r = client.post(
+            f"/agents/{aid}/skills",
+            json={"agent_id": aid, "skill_id": sid, "load_mode": "always"},
+        )
+        assert r.status_code == 200, r.text
+        assert version() == before + 1, "attach_skill must bump version"
+
+        before = version()
+        r = client.delete(f"/agents/{aid}/skills/{sid}")
+        assert r.status_code == 200, r.text
+        assert version() == before + 1, "detach_skill must bump version"
+
+        # ---- MCP servers ----
+        before = version()
+        r = client.post(
+            f"/agents/{aid}/mcps",
+            json={"name": "probe-mcp", "url": "http://example.invalid/mcp"},
+        )
+        assert r.status_code == 201, r.text
+        mcp_id = r.json()["id"]
+        assert version() == before + 1, "add_agent_mcp must bump version"
+
+        before = version()
+        r = client.delete(f"/agents/{aid}/mcps/{mcp_id}")
+        assert r.status_code == 200, r.text
+        assert version() == before + 1, "remove_agent_mcp must bump version"
+
+        # ---- builtin tools ----
+        before = version()
+        r = client.post(
+            f"/agents/{aid}/tools", json={"tool_name": "web_search", "config": {}}
+        )
+        assert r.status_code == 200, r.text
+        assert version() == before + 1, "attach_tool must bump version"
+
+        before = version()
+        r = client.delete(f"/agents/{aid}/tools/web_search")
+        assert r.status_code == 200, r.text
+        assert version() == before + 1, "detach_tool must bump version"
+    finally:
+        if sid is not None:
+            client.delete(f"/skills/{sid}")
+        client.delete(f"/agents/{aid}")
+
+
 # ---------------------------------------------------------------------------
 # /generate — AI-assisted authoring (default model patched; no LLM key needed)
 # ---------------------------------------------------------------------------

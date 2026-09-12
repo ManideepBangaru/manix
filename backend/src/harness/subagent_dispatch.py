@@ -24,9 +24,10 @@ turn" bubble from the UI.
 
 from __future__ import annotations
 
+import asyncio
+import json
 import re
 from typing import Any
-from uuid import UUID
 
 from langchain_core.messages import BaseMessage, HumanMessage
 from langchain_core.runnables import RunnableConfig
@@ -34,6 +35,7 @@ from langgraph.errors import GraphInterrupt
 from langgraph.types import Command, Interrupt, interrupt
 from langsmith import tracing_context
 
+from harness.lg_client import client as lg_client
 from harness.logging_setup import get_logger
 from harness.subagent_factory import SubagentBuild
 from harness.tools.ask_user import ask_user_context
@@ -46,7 +48,12 @@ except Exception:  # pragma: no cover - defensive for older langgraph
 # Per-subagent-call transcript caps. We only need enough for users to see
 # *how* the subagent answered; the full record lives in LangSmith.
 _TRANSCRIPT_MAX_MESSAGES = 120
-_TRANSCRIPT_MAX_CHARS_PER_MSG = 4000
+# Tool-call args are the only variable-size field left in a projected message
+# (see ``_project_message`` — message content is deliberately not carried).
+# The panel renders at most 80 chars of args (`ARGS_PREVIEW_MAX` in
+# activityReducer.ts); 200 leaves headroom for a longer preview without paying
+# for it in state that accumulates for the life of the thread.
+_TRANSCRIPT_MAX_ARG_CHARS = 200
 
 log = get_logger(__name__)
 
@@ -63,58 +70,106 @@ def sanitize(name: str) -> str:
 # ---------------------------------------------------------------------------
 
 
-_snapshotted: set[tuple[str, str]] = set()
+# Process memo: (thread_id, agent_id) → the version this thread is LOCKED to.
+#
+# It must hold the snapshotted *value*, not merely the fact that a snapshot
+# happened. Memoising only the fact and returning ``current_version`` on a hit
+# meant every dispatch after the first reported whatever the version is *now* —
+# so ``agent_config_version``, the LangSmith ``version:`` tag and the trace
+# metadata all drifted to current, and the drift check below was skipped
+# entirely (``agent.version_drift`` could never fire twice for a thread).
+#
+# Bounded: thread metadata in Postgres is the source of truth, so evicting an
+# entry is always safe — the next dispatch just re-reads and re-derives it.
+_snapshotted: dict[tuple[str, str], int] = {}
+
+_SNAPSHOT_MEMO_MAX = 2048
+
+
+def _memoise_snapshot(key: tuple[str, str], version: int) -> None:
+    """Record the locked version, evicting oldest-first past the cap."""
+    _snapshotted[key] = version
+    while len(_snapshotted) > _SNAPSHOT_MEMO_MAX:
+        _snapshotted.pop(next(iter(_snapshotted)), None)
+
+
+def _warn_if_drifted(
+    thread_id: str, agent_id: str, snapshotted: int, current_version: int
+) -> None:
+    if snapshotted != current_version:
+        log.warning(
+            "agent.version_drift",
+            thread_id=thread_id,
+            agent_id=agent_id,
+            snapshotted=snapshotted,
+            current=current_version,
+            note="loading current version; history table needed for strict replay",
+        )
+
+
+# Serialises the read-modify-write of ``thread.metadata`` per thread.
+#
+# ``threads.update`` replaces the metadata column wholesale, so two dispatches
+# snapshotting the same thread concurrently can lose one agent's entry: both
+# read the old metadata, both merge their own agent in, and the second write
+# clobbers the first. Parallel stages make this the common case, not the rare
+# one — in the production thread that motivated ADR-0013, both subagents called
+# this within the same millisecond.
+_thread_locks: dict[str, asyncio.Lock] = {}
+
+
+def _thread_lock(thread_id: str) -> asyncio.Lock:
+    lock = _thread_locks.get(thread_id)
+    if lock is None:
+        lock = asyncio.Lock()
+        _thread_locks[thread_id] = lock
+        while len(_thread_locks) > _SNAPSHOT_MEMO_MAX:
+            oldest = next(iter(_thread_locks))
+            if oldest == thread_id:  # never evict the one we just handed out
+                break
+            _thread_locks.pop(oldest, None)
+    return lock
 
 
 async def _ensure_version_snapshot(
     thread_id: str, agent_id: str, current_version: int
 ) -> int:
     key = (thread_id, agent_id)
-    if key in _snapshotted:
-        return current_version
+    memo = _snapshotted.get(key)
+    if memo is not None:
+        _warn_if_drifted(thread_id, agent_id, memo, current_version)
+        return memo
     try:
-        from langgraph_runtime.database import connect
-        from langgraph_runtime.ops import Threads
+        async with _thread_lock(thread_id):
+            # Re-check under the lock: a sibling dispatch may have snapshotted
+            # this same (thread, agent) while we waited.
+            memo = _snapshotted.get(key)
+            if memo is not None:
+                _warn_if_drifted(thread_id, agent_id, memo, current_version)
+                return memo
 
-        async with connect() as conn:
-            got = await Threads.get(conn, UUID(thread_id))
-            existing = None
-            if hasattr(got, "__aiter__"):
-                async for t in got:
-                    existing = t
-                    break
-            elif isinstance(got, list):
-                existing = got[0] if got else None
-            elif isinstance(got, dict):
-                existing = got
+            api = lg_client()
+            existing = await api.threads.get(thread_id)
             if existing is None:
-                _snapshotted.add(key)
+                # No thread to snapshot into — don't memoise, or we'd pin a
+                # value we never persisted. Retry on the next call.
                 return current_version
-            meta = existing.get("metadata") or {}
+            meta = dict(existing.get("metadata") or {})
             versions = dict(meta.get("agent_versions") or {})
             snapped = versions.get(agent_id)
             if snapped is None:
                 versions[agent_id] = current_version
-                merged_meta = {**meta, "agent_versions": versions}
-                patched = await Threads.patch(
-                    conn, UUID(thread_id), metadata=merged_meta
+                # Merge: ``threads.update`` replaces metadata wholesale, so a
+                # partial patch would wipe owner_id, title and branch pointers.
+                await api.threads.update(
+                    thread_id, metadata={**meta, "agent_versions": versions}
                 )
-                if hasattr(patched, "__aiter__"):
-                    async for _ in patched:
-                        break
-                _snapshotted.add(key)
+                _memoise_snapshot(key, current_version)
                 return current_version
-            _snapshotted.add(key)
-            if int(snapped) != current_version:
-                log.warning(
-                    "agent.version_drift",
-                    thread_id=thread_id,
-                    agent_id=agent_id,
-                    snapshotted=snapped,
-                    current=current_version,
-                    note="loading current version; history table needed for strict replay",
-                )
-            return int(snapped)
+            snapped_int = int(snapped)
+            _memoise_snapshot(key, snapped_int)
+            _warn_if_drifted(thread_id, agent_id, snapped_int, current_version)
+            return snapped_int
     except Exception as e:  # pragma: no cover - best-effort
         log.warning("agent.version_snapshot_failed", thread_id=thread_id, error=str(e))
         return current_version
@@ -157,15 +212,32 @@ def _pending_interrupt(snapshot: Any) -> Interrupt | None:
     return None
 
 
-# Returned as the subagent's answer when it tries to interrupt inside a parallel
-# stage. Parallel-stage HITL is deferred (DEFERRED.md): we can't pause (the
-# frontend resumes a single interrupt) and can't reliably resume a nested
-# subagent mid-run, so we stop the subagent gracefully rather than dangle/loop.
-_PARALLEL_HITL_NOTE = (
-    "(This specialist wanted to check something with you, but asking isn't "
-    "supported inside a parallel step yet, so it stopped here without an "
-    "answer. Re-run it on its own to get the interactive version.)"
-)
+def _tag_payload(payload: Any, build: SubagentBuild, call_id: str) -> Any:
+    """Stamp the asking subagent's identity onto an interrupt payload.
+
+    With parallel-stage HITL (ADR-0013) more than one subagent can be paused at
+    once, so the card must say *which* specialist is asking. The frontend keys
+    answers by LangGraph's own ``Interrupt.id``; these fields are for display
+    and for correlating the card with its Activity Panel row.
+
+    These three fields are **overwritten, not defaulted**: they are facts of the
+    dispatch that is raising the interrupt, not opinions of whatever produced
+    the payload. ``ask_user`` sets them from contextvars this dispatch bound, so
+    overwriting is a no-op there; ``tool_approval`` payloads carry no identity at
+    all. Trusting the payload instead would let a stale or absent value put the
+    wrong agent's name on a card — harmless with one pause, actively misleading
+    with two.
+
+    Non-dict payloads are passed through untouched — we never rewrite a shape
+    we don't own.
+    """
+    if not isinstance(payload, dict):
+        return payload
+    tagged: dict[str, Any] = dict(payload)  # type: ignore[arg-type]
+    tagged["call_id"] = call_id
+    tagged["agent"] = build.name
+    tagged["agent_id"] = build.id
+    return tagged
 
 
 # ---------------------------------------------------------------------------
@@ -178,7 +250,6 @@ async def invoke_subagent(
     task: str,
     parent_cfg: RunnableConfig,
     call_id: str,
-    stage_size: int = 1,
 ) -> dict[str, Any]:
     """Invoke ``build.graph`` under an isolated ``checkpoint_ns``.
 
@@ -305,33 +376,28 @@ async def invoke_subagent(
             # Fresh dispatch — drive the subagent with the task.
             values, pending = await _drive({"messages": [HumanMessage(content=task)]})
 
-        # Interrupt bridge (ADR-0012): surface each subagent interrupt to the
-        # supervisor thread — pausing the whole turn and rendering the card —
-        # then resume the subagent with the decision. Loops for multi-approval.
+        # Interrupt bridge (ADR-0012, extended to parallel stages by ADR-0013):
+        # surface each subagent interrupt to the supervisor thread — pausing the
+        # turn and rendering the card — then resume the subagent with the
+        # decision. Loops for multi-approval.
+        #
+        # This node runs as its own LangGraph task (one ``Send`` per subagent),
+        # so calling ``interrupt()`` here pauses only *this* branch. Siblings in
+        # the same stage are NOT cancelled — they run to completion in the same
+        # superstep, which is what lets one specialist ask while another keeps
+        # working. When several ask at once LangGraph accumulates them and the
+        # frontend drains ``stream.interrupts`` one at a time, keyed by
+        # ``Interrupt.id``; no queue of our own is needed.
         while pending is not None:
-            payload = pending.value
-            if stage_size > 1:
-                # Parallel-stage HITL is deferred (DEFERRED.md). We can't pause
-                # (the frontend resumes a single interrupt) and can't reliably
-                # resume a nested subagent mid-run, so stop here with a graceful
-                # note rather than dangle or loop.
-                log.warning(
-                    "subagent.hitl_in_parallel_stage_skipped",
-                    agent=build.name,
-                    call_id=call_id,
-                    stage_size=stage_size,
-                    interrupt_type=(
-                        payload.get("type") if isinstance(payload, dict) else None
-                    ),
-                )
-                return {
-                    "agent_name": build.name,
-                    "agent_id": build.id,
-                    "content": _PARALLEL_HITL_NOTE,
-                    "call_id": call_id,
-                    "transcript": [],
-                    "transcript_truncated": False,
-                }
+            payload = _tag_payload(pending.value, build, call_id)
+            log.info(
+                "subagent.hitl_pause",
+                agent=build.name,
+                call_id=call_id,
+                interrupt_type=(
+                    payload.get("type") if isinstance(payload, dict) else None
+                ),
+            )
             # Supervisor-level pause: raises GraphInterrupt on the first hit
             # (frontend renders the card); returns the decision on resume.
             decision = interrupt(payload)
@@ -422,8 +488,9 @@ def _serialize_transcript(msgs: list[BaseMessage]) -> tuple[list[dict[str, Any]]
     carrying the task, which the activity card already shows in
     ``subagent_started.task``. Keeps the order of the rest.
 
-    Caps total message count and per-message content size so we don't bloat
-    the supervisor's checkpoint. LangSmith retains the full record.
+    Caps total message count so we don't bloat the supervisor's checkpoint;
+    ``_project_message`` carries no message bodies at all. LangSmith retains
+    the full record.
     """
     if not msgs:
         return [], False
@@ -464,13 +531,42 @@ def _message_text(m: BaseMessage) -> str:
     return str(raw_content) if raw_content is not None else ""
 
 
-def _project_message(m: BaseMessage) -> dict[str, Any]:
-    msg_type = getattr(m, "type", None) or "ai"
-    content = _message_text(m)
-    if len(content) > _TRANSCRIPT_MAX_CHARS_PER_MSG:
-        content = content[:_TRANSCRIPT_MAX_CHARS_PER_MSG] + "\n…(truncated)"
+def _cap_args(args: Any) -> Any:
+    """Bound a tool call's args for transport.
 
-    out: dict[str, Any] = {"role": msg_type, "content": content}
+    The panel only ever renders an 80-char preview, but deepagents' filesystem
+    tools (``write_file`` / ``edit_file``) put whole file bodies in ``args`` —
+    unbounded, and cumulative in ``activity_log`` for the life of the thread.
+    Oversized args degrade to a truncated JSON string, which the frontend's
+    ``previewArgs`` already accepts (it handles both objects and strings).
+    """
+    if args is None:
+        return None
+    try:
+        blob = json.dumps(args, ensure_ascii=False, default=str)
+    except Exception:  # pragma: no cover - exotic arg types
+        blob = str(args)
+    if len(blob) <= _TRANSCRIPT_MAX_ARG_CHARS:
+        return args
+    return blob[:_TRANSCRIPT_MAX_ARG_CHARS] + "…"
+
+
+def _project_message(m: BaseMessage) -> dict[str, Any]:
+    """Project one subagent message down to what the Activity Panel consumes.
+
+    **Carries no message content, by design.** The panel's only consumer of a
+    transcript is ``extractToolsFromTranscript``, which reads exactly ``role``
+    and ``tool_calls``. Shipping message bodies meant up to 4 KB × 120 messages
+    per subagent — ~480 KB a turn, ~1 MB for a two-agent stage — accumulating in
+    the cumulative ``activity_log``, re-sent on every ``values`` stream event,
+    and re-parsed by the browser on every update. None of it was ever read.
+
+    It also sat badly with ADR-0001: the panel narrates *how*, not *what*, yet
+    the subagent's answer text was being carried into the panel's own data
+    structure and persisted in the checkpoint. LangSmith retains the full
+    record; that is where it belongs.
+    """
+    out: dict[str, Any] = {"role": getattr(m, "type", None) or "ai"}
     name = getattr(m, "name", None)
     if name:
         out["name"] = name
@@ -480,7 +576,7 @@ def _project_message(m: BaseMessage) -> dict[str, Any]:
             {
                 "id": tc.get("id"),
                 "name": tc.get("name"),
-                "args": tc.get("args"),
+                "args": _cap_args(tc.get("args")),
             }
             for tc in tool_calls
         ]
