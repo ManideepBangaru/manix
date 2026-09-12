@@ -12,15 +12,28 @@ from __future__ import annotations
 import asyncio
 import os
 import sys
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from pathlib import Path
 from urllib.parse import urlparse, urlunparse
 
 import structlog
-from psycopg import AsyncConnection
+from psycopg import AsyncConnection, errors as pg_errors
 
 from .config import load_settings
 
 log = structlog.get_logger()
+
+# Session-scoped advisory lock serialising bootstrap (create-db + migrate +
+# seed). The server's lifespan runs this on every boot, and `memory-server-migrate`
+# is a published entrypoint, so two runners can race: both read the same
+# `applied` set and the loser dies on the schema_migrations primary key.
+#
+# Deliberately a DIFFERENT constant from the harness runner's
+# (`harness.migrate._MIGRATE_LOCK_ID`). The two target different databases with
+# different bookkeeping tables, and distinct ids sidestep the question of
+# whether advisory locks are per-database or cluster-wide.
+_BOOTSTRAP_LOCK_ID = 0x6D616E78_02  # "manx" + 02
 
 
 async def ensure_database(database_url: str) -> None:
@@ -48,8 +61,18 @@ async def ensure_database(database_url: str) -> None:
                 # Identifier interpolation — `target_db` came from our own
                 # config, not user input. Quoted to handle case-sensitive
                 # names safely.
-                await cur.execute(f'CREATE DATABASE "{target_db}"')
-                log.info("created database", db=target_db)
+                #
+                # CREATE DATABASE cannot run inside a transaction, so it cannot
+                # be covered by the bootstrap advisory lock (which lives on a
+                # connection to the database we are about to create). This
+                # check-then-act therefore stays racy by construction — two
+                # boots can both see "absent" and both try to create. Catching
+                # DuplicateDatabase is the fix: the loser simply proceeds.
+                try:
+                    await cur.execute(f'CREATE DATABASE "{target_db}"')
+                    log.info("created database", db=target_db)
+                except pg_errors.DuplicateDatabase:
+                    log.info("database created concurrently, continuing", db=target_db)
             else:
                 log.debug("database already exists", db=target_db)
 
@@ -118,10 +141,33 @@ async def apply_migrations(database_url: str) -> None:
             log.info("applied migration", file=name)
 
 
+@asynccontextmanager
+async def bootstrap_lock(database_url: str) -> AsyncIterator[None]:
+    """Hold the session-scoped bootstrap lock for the duration of the block.
+
+    Shared by :func:`bootstrap` and by the autoseed, so migrating and seeding
+    cannot interleave between two concurrently-booting processes.
+    """
+    async with await AsyncConnection.connect(database_url, autocommit=True) as conn:
+        async with conn.cursor() as cur:
+            await cur.execute("SELECT pg_advisory_lock(%s)", (_BOOTSTRAP_LOCK_ID,))
+        try:
+            yield
+        finally:
+            async with conn.cursor() as cur:
+                await cur.execute("SELECT pg_advisory_unlock(%s)", (_BOOTSTRAP_LOCK_ID,))
+
+
 async def bootstrap(database_url: str) -> None:
-    """One-shot: create DB if missing, then apply pending migrations."""
+    """One-shot: create DB if missing, then apply pending migrations.
+
+    ``ensure_database`` runs outside the lock because the lock lives on a
+    connection to the database it may still be creating; it guards itself by
+    catching ``DuplicateDatabase`` instead.
+    """
     await ensure_database(database_url)
-    await apply_migrations(database_url)
+    async with bootstrap_lock(database_url):
+        await apply_migrations(database_url)
 
 
 def main() -> None:
