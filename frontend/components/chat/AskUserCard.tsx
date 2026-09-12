@@ -50,8 +50,10 @@ export type AskUserResume = { answers: AskUserAnswer[] };
 
 interface Props {
   payload: AskUserPayload;
-  onResume: (decision: AskUserResume) => void;
+  onResume: (decision: AskUserResume) => void | Promise<void>;
   preview?: boolean;
+  /** True once the stream reports an error — see the release effect below. */
+  resumeFailed?: boolean;
 }
 
 const SKIP_ID = "__skip__";
@@ -87,7 +89,7 @@ function toAnswer(s: QState): AskUserAnswer {
     : { selected: s.selected };
 }
 
-export function AskUserCard({ payload, onResume, preview }: Props) {
+export function AskUserCard({ payload, onResume, preview, resumeFailed }: Props) {
   const questions = payload.questions;
   const single = questions.length === 1;
   const [states, setStates] = useState<QState[]>(() =>
@@ -95,24 +97,36 @@ export function AskUserCard({ payload, onResume, preview }: Props) {
   );
   const [busy, setBusy] = useState(false);
 
-  // The queue drains one card at a time and React reuses this component for
-  // the next question, so a latched `busy` has to clear when a different ask
-  // arrives — otherwise question 2 renders permanently disabled. Keyed on
-  // `call_id` as well as `request_id`: the latter hashes only the questions, so
-  // two specialists asking the same thing would collide.
+  // The queue drains one card at a time. Chat now keys this component by the
+  // interrupt id, so a new ask gets a fresh instance and fresh `states` — which
+  // is what stops question 2's answers being submitted against question 3's
+  // (different question counts produced a wrong-length `answers` array or threw
+  // on a missing index). This effect stays as a belt for any caller that
+  // renders the card unkeyed, e.g. the agent-form Test panel.
   useEffect(() => {
     setBusy(false);
   }, [payload.request_id, payload.call_id]);
+
+  // Release the card when the resume fails.
+  //
+  // `stream.submit` resolves even on failure — the SDK catches everything into
+  // its own `error` state — so neither awaiting it nor a try/catch can tell us
+  // the run died. Without this the card stayed disabled forever on a 5xx or a
+  // dropped connection, and the composer is disabled while an interrupt is
+  // pending, so reloading was the only way out.
+  useEffect(() => {
+    if (resumeFailed) setBusy(false);
+  }, [resumeFailed]);
 
   function patch(qi: number, updater: (s: QState) => QState) {
     setStates((prev) => prev.map((s, i) => (i === qi ? updater(s) : s)));
   }
 
-  function submitAnswers(answers: AskUserAnswer[]) {
+  async function submitAnswers(answers: AskUserAnswer[]) {
     if (preview || busy) return;
     setBusy(true);
     try {
-      onResume({ answers });
+      await onResume({ answers });
     } catch (e) {
       // Only unfreeze if the submit itself failed. Resolving `busy` in a
       // `finally` set it back in the same tick — `onResume` is synchronous, so
@@ -126,7 +140,7 @@ export function AskUserCard({ payload, onResume, preview }: Props) {
 
   function submitAll(overrides?: Map<number, QState>) {
     const finalStates = states.map((s, i) => overrides?.get(i) ?? s);
-    submitAnswers(finalStates.map(toAnswer));
+    void submitAnswers(finalStates.map(toAnswer));
   }
 
   function toggle(qi: number, id: string) {

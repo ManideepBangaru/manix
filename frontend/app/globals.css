@@ -136,6 +136,32 @@ p  { margin: 0; }
 .markdown pre { background: var(--bg-sunken); border: 1px solid var(--line-soft); border-radius: var(--radius); padding: 10px 12px; font-size: 12.5px; overflow-x: auto; }
 .markdown pre code { background: transparent; padding: 0; }
 
+/* Post-completion reveal for a freshly-landed assistant answer.
+ *
+ * Replaces a 16ms JS typewriter that re-parsed the entire markdown document on
+ * every tick. This is a compositor-only animation: markdown is parsed once, the
+ * block-level children stagger in, and nothing re-renders.
+ *
+ * `emit_final` lands the delegate answer atomically, so there is no token
+ * stream to follow — this is the "it arrived" cue, not fake progress. */
+.markdown[data-fresh] > * {
+  animation: rf-reveal 340ms cubic-bezier(.22,.61,.36,1) both;
+}
+.markdown[data-fresh] > *:nth-child(1) { animation-delay: 0ms; }
+.markdown[data-fresh] > *:nth-child(2) { animation-delay: 45ms; }
+.markdown[data-fresh] > *:nth-child(3) { animation-delay: 90ms; }
+.markdown[data-fresh] > *:nth-child(4) { animation-delay: 130ms; }
+.markdown[data-fresh] > *:nth-child(n+5) { animation-delay: 165ms; }
+
+@keyframes rf-reveal {
+  from { opacity: 0; transform: translateY(4px); }
+  to   { opacity: 1; transform: none; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .markdown[data-fresh] > * { animation: none; }
+}
+
 .markdown-streaming > p:last-child::after,
 .markdown-streaming > ul:last-child > li:last-child::after,
 .markdown-streaming > ol:last-child > li:last-child::after,

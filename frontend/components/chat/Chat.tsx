@@ -1,6 +1,7 @@
 "use client";
 
 import { useStream } from "@langchain/langgraph-sdk/react";
+import type { StreamMode } from "@langchain/langgraph-sdk";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { env } from "@/lib/env";
 import { titleThread } from "@/lib/control-plane";
@@ -18,6 +19,19 @@ import { ActivityPanel } from "./ActivityPanel";
 import { ConfigDriftBanner } from "./ConfigDriftBanner";
 import { useActivityStream } from "./useActivityStream";
 import type { ActivityLogEntry, ActivityTimeline } from "./activityReducer";
+import { errorText, normaliseMessages } from "./messages";
+
+/**
+ * Stream modes requested on every submit.
+ *
+ * No "messages" here: it is deprecated in favour of "messages-tuple", and the
+ * SDK's own dispatcher only matches the tuple form — the "messages/partial"
+ * events the old mode emits were dropped on the floor. What actually feeds
+ * `stream.messages` is "messages-tuple", which the SDK adds automatically the
+ * first time the `messages` getter is read. Asking for the deprecated mode as
+ * well just paid for a second copy of every token over the wire.
+ */
+const STREAM_MODE: StreamMode[] = ["values", "updates", "custom"];
 
 interface Props {
   threadId?: string;
@@ -46,8 +60,16 @@ export function Chat({ threadId }: Props) {
     apiUrl: env.apiUrl,
     assistantId: env.assistantId,
     threadId: activeThreadId,
-    fetchStateHistory: { limit: 200 },
+    // 25, not 200. The only consumer of history is `getMessagesMetadata` for
+    // branch navigation, and that walk is O(messages x states) — at 200 it was
+    // the dominant render cost on a long thread. Any numeric limit keeps
+    // `includeImplicitBranch` on, so editing and branch switching still work.
+    fetchStateHistory: { limit: 25 },
     defaultHeaders: { "X-Harness-User": env.ownerId },
+    // Reattach to an in-flight run after a reload or a navigation away.
+    // Without it the run kept going server-side while the UI showed a dead
+    // error box with no way back to it.
+    reconnectOnMount: true,
     onThreadId: (id) => {
       if (!threadId && id && typeof window !== "undefined") {
         window.history.replaceState(null, "", `/chat/${id}`);
@@ -55,7 +77,15 @@ export function Chat({ threadId }: Props) {
       }
       liveThreadIdRef.current = id;
       setActiveThreadId(id);
-      maybeTitle(id);
+    },
+    // Titling moved off `onThreadId` (which fires the instant the run starts)
+    // onto `onFinish`. Both the title write and the dispatch's per-thread
+    // version snapshot do read-merge-write on thread metadata, and
+    // `threads.update` replaces that column wholesale — interleaved, one of
+    // them lost. Declared with no parameters on purpose: the SDK skips an
+    // extra `getHistory` round-trip when the callback doesn't ask for state.
+    onFinish: () => {
+      maybeTitle(liveThreadIdRef.current);
     },
     onCustomEvent: (data) => {
       pushCustomEventRef.current(data);
@@ -63,7 +93,7 @@ export function Chat({ threadId }: Props) {
   });
 
   const activityLog = (stream.values as { activity_log?: ActivityLogEntry[] } | undefined)?.activity_log;
-  const activity = useActivityStream(activityLog, stream.isLoading);
+  const activity = useActivityStream(activityLog, stream.isLoading, activeThreadId);
   // Write the ref inside an effect so we don't mutate during render — keeps
   // React 19 concurrent rendering / strict-mode double-invoke clean.
   useEffect(() => {
@@ -231,7 +261,7 @@ export function Chat({ threadId }: Props) {
       {
         config: { configurable: { owner_id: env.ownerId } },
         metadata: { owner_id: env.ownerId },
-        streamMode: ["values", "messages", "updates", "custom"],
+        streamMode: STREAM_MODE,
         optimisticValues: (prev) => ({
           ...prev,
           messages: [...(prev.messages ?? []), { type: "human", content: text }],
@@ -253,12 +283,12 @@ export function Chat({ threadId }: Props) {
    * with one. Falls back to a bare value if the runtime gave us no id (older
    * backends, static breakpoints), which is the pre-ADR-0013 contract.
    */
-  function resume(decision: unknown) {
+  function resume(decision: unknown): Promise<void> {
     const id = headInterrupt?.id;
-    stream.submit(undefined, {
+    return stream.submit(undefined, {
       command: { resume: id ? { [id]: decision } : decision },
-      streamMode: ["values", "messages", "updates", "custom"],
-    });
+      streamMode: STREAM_MODE,
+    }) as unknown as Promise<void>;
   }
 
   function handleEdit(rawMsg: unknown, newContent: string) {
@@ -277,7 +307,7 @@ export function Chat({ threadId }: Props) {
         checkpoint,
         config: { configurable: { owner_id: env.ownerId } },
         metadata: { owner_id: env.ownerId },
-        streamMode: ["values", "messages", "updates", "custom"],
+        streamMode: STREAM_MODE,
         optimisticValues: (prev) => {
           const list = (prev?.messages ?? []) as Array<{ id?: string; type: string; content: string }>;
           if (!orig.id) return prev;
@@ -292,22 +322,41 @@ export function Chat({ threadId }: Props) {
     );
   }
 
-  function buildSiblingNav(rawMsg: unknown): SiblingNav | undefined {
+  /**
+   * Branch navigation for every message, computed once per stream update.
+   *
+   * This used to be a function called from inside the render loop, once per
+   * user message. `getMessagesMetadata` is an uncached getter that walks the
+   * whole checkpoint history and re-maps every message of every state, so the
+   * cost was O(messages x history) *per render* — and this component re-renders
+   * on every throttled stream tick plus every 100 ms while an Activity Panel is
+   * live. With the old `fetchStateHistory: { limit: 200 }` that was the single
+   * most expensive thing the chat did.
+   */
+  const siblingNavById = useMemo(() => {
     const sdk = stream as unknown as {
       getMessagesMetadata: (m: unknown) => MessageMetadata | undefined;
       setBranch: (branchId: string) => void;
+      history?: unknown;
     };
-    const meta = sdk.getMessagesMetadata(rawMsg);
-    const opts = meta?.branchOptions ?? [];
-    if (opts.length < 2) return undefined;
-    const idx = Math.max(0, opts.indexOf(meta?.branch ?? ""));
-    return {
-      index: idx + 1,
-      total: opts.length,
-      onPrev: idx > 0 ? () => sdk.setBranch(opts[idx - 1]) : undefined,
-      onNext: idx < opts.length - 1 ? () => sdk.setBranch(opts[idx + 1]) : undefined,
-    };
-  }
+    const out = new Map<string, SiblingNav>();
+    for (const raw of (stream.messages ?? []) as Array<{ id?: string }>) {
+      if (!raw.id) continue;
+      const meta = sdk.getMessagesMetadata(raw);
+      const opts = meta?.branchOptions ?? [];
+      if (opts.length < 2) continue;
+      const idx = Math.max(0, opts.indexOf(meta?.branch ?? ""));
+      out.set(raw.id, {
+        index: idx + 1,
+        total: opts.length,
+        onPrev: idx > 0 ? () => sdk.setBranch(opts[idx - 1]) : undefined,
+        onNext:
+          idx < opts.length - 1 ? () => sdk.setBranch(opts[idx + 1]) : undefined,
+      });
+    }
+    return out;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [stream.messages, (stream as unknown as { history?: unknown }).history]);
 
   const skeletonEligible =
     !!threadId && !hasRendered && messages.length === 0 && !stream.error && !interruptPending;
@@ -367,7 +416,7 @@ export function Chat({ threadId }: Props) {
             const isAssistant = m.role === "assistant";
             const isPending = m.id === pendingSlotId;
             const raw = m.id && !isPending ? rawById.get(m.id) : undefined;
-            const siblings = isUser && raw ? buildSiblingNav(raw) : undefined;
+            const siblings = isUser && m.id ? siblingNavById.get(m.id) : undefined;
             const keyedTimeline = isAssistant && !isPending ? activity.getByMessageId(m.id) : undefined;
             const isFreshAsst =
               isAssistant && !isPending && !!m.id && !seenAtLoadRef.current.has(m.id);
@@ -434,8 +483,28 @@ export function Chat({ threadId }: Props) {
           {interruptPending && queueDepth > 1 ? (
             <InterruptQueueBanner depth={queueDepth} />
           ) : null}
-          {approval ? <HitlApprovalCard payload={approval} onResume={resume} /> : null}
-          {askUser ? <AskUserCard payload={askUser} onResume={resume} /> : null}
+          {/* Keyed by the interrupt's own id. The queue drains one card at a
+              time and React would otherwise reuse the instance for the next
+              question — carrying the previous answers' state into a payload
+              with a different question count, which submits a wrong-length
+              `answers` array or throws on a missing index. The key also resets
+              the busy latch for free. */}
+          {approval ? (
+            <HitlApprovalCard
+              key={headInterrupt?.id ?? "approval"}
+              payload={approval}
+              onResume={resume}
+              resumeFailed={!!stream.error}
+            />
+          ) : null}
+          {askUser ? (
+            <AskUserCard
+              key={headInterrupt?.id ?? "ask"}
+              payload={askUser}
+              onResume={resume}
+              resumeFailed={!!stream.error}
+            />
+          ) : null}
           {askUserLegacy ? <AskUserStaleShapeCard payload={askUserLegacy} /> : null}
           {/* Typing dots: shown after every user submit while the supervisor
               is between "received the message" and "has something to render"
@@ -456,8 +525,14 @@ export function Chat({ threadId }: Props) {
 
           {stream.error ? (
             <div className="rf-error-box">
-              <span style={{ flex: 1, wordBreak: "break-word" }}>{String(stream.error)}</span>
-              {lastSentRef.current ? (
+              <span style={{ flex: 1, wordBreak: "break-word" }}>
+                {errorText(stream.error)}
+              </span>
+              {/* Retry re-sends the last user text. Hidden while an interrupt
+                  is pending: the failure there came from a *resume*, so
+                  retrying would append a duplicate human message to a thread
+                  that is paused mid-question. Answer the card again instead. */}
+              {lastSentRef.current && !interruptPending ? (
                 <button onClick={retry} className="rf-ghost-btn" style={{ color: "var(--err)", borderColor: "color-mix(in oklab, var(--err) 40%, var(--line))" }}>Retry</button>
               ) : null}
             </div>
@@ -467,7 +542,12 @@ export function Chat({ threadId }: Props) {
 
       <div className="rf-composer-dock">
         <div className="rf-composer-inner">
-          <Composer onSend={send} disabled={stream.isLoading || interruptPending} />
+          <Composer
+            onSend={send}
+            disabled={stream.isLoading || interruptPending}
+            running={stream.isLoading && !interruptPending}
+            onStop={() => stream.stop()}
+          />
         </div>
       </div>
     </div>
@@ -661,56 +741,4 @@ function isAskUserLegacy(v: unknown): v is AskUserPayloadV1 {
     typeof obj.question === "string" &&
     Array.isArray(obj.options)
   );
-}
-
-interface RawMessage {
-  id?: string;
-  type?: string;
-  content?: string | unknown[];
-}
-
-function normaliseMessages(raw: unknown[] | undefined): DisplayMessage[] {
-  if (!raw) return [];
-  const out: DisplayMessage[] = [];
-  for (const m of raw as RawMessage[]) {
-    const role = roleFor(m.type);
-    if (role === "tool") continue;
-    const content = stringifyContent(m.content);
-    if (role === "assistant") {
-      if (!content.trim()) continue;
-      // Intermediate LLM streams (router structured-output JSON, subagent
-      // tool-call args) surface in stream.messages even though they're never
-      // persisted to supervisor state. The real outputs always start with
-      // markdown text — drop anything that looks like a raw JSON object.
-      if (content.trimStart().startsWith("{")) continue;
-    }
-    out.push({ id: m.id, role, content });
-  }
-  return out;
-}
-
-function roleFor(type: string | undefined): DisplayMessage["role"] {
-  switch (type) {
-    case "human": return "user";
-    case "ai": return "assistant";
-    case "tool": return "tool";
-    case "system": return "system";
-    default: return "assistant";
-  }
-}
-
-function stringifyContent(content: unknown): string {
-  if (typeof content === "string") return content;
-  if (Array.isArray(content)) {
-    return content
-      .map((part) => {
-        if (typeof part === "string") return part;
-        if (part && typeof part === "object" && "text" in part) {
-          return (part as { text?: string }).text ?? "";
-        }
-        return "";
-      })
-      .join("");
-  }
-  return "";
 }

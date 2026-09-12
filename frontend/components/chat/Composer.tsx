@@ -6,9 +6,13 @@ import { Icons } from "@/components/icons";
 interface Props {
   onSend: (text: string) => void;
   disabled?: boolean;
+  /** Cancel the in-flight run. When supplied, the send button becomes Stop. */
+  onStop?: () => void;
+  /** True while a run is streaming — drives the Stop affordance. */
+  running?: boolean;
 }
 
-export function Composer({ onSend, disabled }: Props) {
+export function Composer({ onSend, disabled, onStop, running }: Props) {
   const [value, setValue] = useState("");
   const ref = useRef<HTMLTextAreaElement>(null);
 
@@ -60,14 +64,29 @@ export function Composer({ onSend, disabled }: Props) {
           <span className="rf-kbd-row">
             <kbd>⏎</kbd> send <span style={{ opacity: .5 }}>·</span> <kbd>⇧⏎</kbd> newline
           </span>
-          <button
-            type="submit"
-            className="rf-send-btn"
-            disabled={disabled || !value.trim()}
-            aria-disabled={disabled || !value.trim()}
-          >
-            <Icons.Send size={14} /> Send
-          </button>
+          {/* While a run streams, the primary action is Stop, not Send. There
+              was previously no way to cancel: the composer simply went dead
+              for the duration, so a wedged run could only be escaped by
+              reloading. */}
+          {running && onStop ? (
+            <button
+              type="button"
+              className="rf-send-btn"
+              onClick={onStop}
+              title="Stop generating"
+            >
+              <Icons.Square size={12} /> Stop
+            </button>
+          ) : (
+            <button
+              type="submit"
+              className="rf-send-btn"
+              disabled={disabled || !value.trim()}
+              aria-disabled={disabled || !value.trim()}
+            >
+              <Icons.Send size={14} /> Send
+            </button>
+          )}
         </div>
       </div>
     </form>

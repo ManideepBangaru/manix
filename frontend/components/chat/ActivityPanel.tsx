@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useMemo, useState } from "react";
+import { memo, useEffect, useMemo, useState } from "react";
 import { Icons } from "@/components/icons";
 import type { ActivityTimeline, SubagentRow, ToolChip } from "./activityReducer";
 
@@ -10,7 +10,7 @@ interface Props {
   defaultOpen?: boolean;
 }
 
-export function ActivityPanel({ timeline, forceActive, defaultOpen }: Props) {
+function ActivityPanelImpl({ timeline, forceActive, defaultOpen }: Props) {
   const isLive = forceActive || timeline.status === "active";
   const [userToggled, setUserToggled] = useState<boolean | null>(null);
 
@@ -166,3 +166,7 @@ function formatElapsed(ms: number): string {
   const rs = Math.round(s - m * 60);
   return `${m}m ${rs}s`;
 }
+
+/** Memoised — see MessageBubble. The panel drives a 100ms interval while live,
+ *  so without this every tick re-rendered every other panel in the thread. */
+export const ActivityPanel = memo(ActivityPanelImpl);

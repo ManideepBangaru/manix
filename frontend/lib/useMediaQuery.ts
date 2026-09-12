@@ -10,6 +10,17 @@ import { useCallback, useSyncExternalStore } from "react";
 
 const MOBILE_QUERY = "(max-width: 767px)";
 
+const _mqlCache = new Map<string, MediaQueryList>();
+
+function mediaQueryList(query: string): MediaQueryList {
+  let mql = _mqlCache.get(query);
+  if (!mql) {
+    mql = window.matchMedia(query);
+    _mqlCache.set(query, mql);
+  }
+  return mql;
+}
+
 export function useMediaQuery(query: string): boolean {
   // Stable per-query subscribe/getSnapshot so useSyncExternalStore doesn't tear
   // down and re-add the matchMedia listener on every render (this hook runs in
@@ -17,14 +28,17 @@ export function useMediaQuery(query: string): boolean {
   const subscribe = useCallback(
     (onChange: () => void) => {
       if (typeof window === "undefined") return () => {};
-      const mql = window.matchMedia(query);
+      const mql = mediaQueryList(query);
       mql.addEventListener("change", onChange);
       return () => mql.removeEventListener("change", onChange);
     },
     [query],
   );
 
-  const getSnapshot = useCallback(() => window.matchMedia(query).matches, [query]);
+  // Reuse one MediaQueryList per query. `getSnapshot` is called on every
+  // render of every consumer — allocating a fresh matchMedia each time meant N
+  // allocations per stream tick on a long thread.
+  const getSnapshot = useCallback(() => mediaQueryList(query).matches, [query]);
 
   return useSyncExternalStore(
     subscribe,

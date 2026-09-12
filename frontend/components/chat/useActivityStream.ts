@@ -58,6 +58,7 @@ const FLUSH_INTERVAL_MS = 50; // ~20fps event batching — enough to feel live, 
 export function useActivityStream(
   activityLog: ActivityLogEntry[] | undefined,
   isLoading: boolean,
+  threadId?: string,
 ): UseActivityStreamResult {
   // Custom events accumulate in a ref to avoid a render per event. The
   // batched flush bumps an integer counter — that's the only setState we
@@ -91,6 +92,20 @@ export function useActivityStream(
   // the reducer drops tool-call events whose row doesn't yet exist, and relies
   // on later reduces (when the log catches up) to replay the buffered events.
   // Memory cost is bounded for v1 session lengths.
+  //
+  // Thread switches are a different matter, and that reasoning did not cover
+  // them. `Chat` is never remounted when you move between threads (the shell
+  // keys every /chat route the same), so without this the buffer accumulated
+  // every event of every thread visited this session — a growing array copied
+  // and re-reduced on each of the ~20/s flushes. Worse, thread A's events were
+  // still live while thread B rendered; only the reducer's `knownCallIds` guard
+  // kept them from drawing ghost rows, and that depends on call_ids never
+  // colliding rather than on the events being gone.
+  const lastThreadRef = useRef<string | undefined>(threadId);
+  if (lastThreadRef.current !== threadId) {
+    lastThreadRef.current = threadId;
+    eventsRef.current = [];
+  }
 
   // Coerce log entries defensively — stream.values.activity_log is typed
   // as unknown[] in practice because the supervisor state schema isn't
