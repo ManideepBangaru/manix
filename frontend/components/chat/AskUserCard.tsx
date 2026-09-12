@@ -81,6 +81,16 @@ function isValid(s: QState): boolean {
   return isTouched(s) && !(s.otherMode && !s.otherText.trim());
 }
 
+/** Human-readable echo of one answer, for the answered summary. */
+function answerLabel(q: AskUserQuestion, s: QState): string {
+  if (s.skipped || s.selected.length === 0) return "skipped";
+  const labels = s.selected.map((id) => {
+    if (id === OTHER_ID) return s.otherText.trim() || "Other";
+    return q.options.find((o) => o.id === id)?.label ?? id;
+  });
+  return labels.join(", ");
+}
+
 function toAnswer(s: QState): AskUserAnswer {
   if (s.skipped || s.selected.length === 0) return { selected: [SKIP_ID] };
   const text = s.otherText.trim();
@@ -247,7 +257,26 @@ export function AskUserCard({ payload, onResume, preview, resumeFailed }: Props)
         </div>
       </div>
 
-      {questions.map((q, qi) => {
+      {/* Once answered, the card collapses to what you chose.
+       *
+       * The transcript otherwise showed the unchanged question card for the
+       * whole resume round-trip — which restarts the subagent and usually means
+       * another model call. Nothing moved, so it read as a freeze. Echoing the
+       * answer here is honest: it is this card's own state, not a synthetic
+       * message injected into the thread that would vanish when real state
+       * arrived. */}
+      {busy ? (
+        <div className="rf-askuser-answered">
+          {questions.map((q, qi) => (
+            <div key={qi} className="rf-askuser-answered-row">
+              <span className="q">{q.question}</span>
+              <span className="a">{answerLabel(q, states[qi])}</span>
+            </div>
+          ))}
+        </div>
+      ) : null}
+
+      {!busy && questions.map((q, qi) => {
         const s = states[qi];
         const chosen = (id: string) => s.selected.includes(id);
         const needsAnswer = !single && !isTouched(s);

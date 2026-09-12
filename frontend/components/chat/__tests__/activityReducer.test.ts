@@ -359,3 +359,125 @@ describe("reduceActivity", () => {
     });
   });
 });
+
+// ---------------------------------------------------------------------------
+// P6 — the HITL round-trip has to look alive
+// ---------------------------------------------------------------------------
+
+describe("ask/answer row state", () => {
+  const started = {
+    kind: "subagent_started" as const,
+    call_id: "c1",
+    agent_name: "movie-agent",
+    agent_id: "a1",
+    task: "recommend a film",
+    stage: 0,
+    ts: ts(10),
+  };
+
+  function liveLog(): ActivityLogEntry[] {
+    return [
+      { kind: "router_decided", ts: ts(0), mode: "delegate", rationale: "one specialist" },
+    ];
+  }
+
+  it("parks the row on 'awaiting' when the agent asks", () => {
+    const t = reduceActivity(liveLog(), [
+      started,
+      {
+        kind: "subagent_asked_user",
+        call_id: "c1",
+        agent_name: "movie-agent",
+        agent_id: "a1",
+        request_id: "r1",
+        questionCount: 2,
+      },
+    ]).get(IN_FLIGHT)!;
+
+    expect(t.subagents[0].status).toBe("awaiting");
+    expect(t.awaitingCount).toBe(1);
+  });
+
+  it("returns the row to 'running' the moment the answer is submitted", () => {
+    // This is the fix for the freeze: the row used to sit unchanged for the
+    // whole resume round-trip, which includes the subagent's next model call.
+    const t = reduceActivity(liveLog(), [
+      started,
+      {
+        kind: "subagent_asked_user",
+        call_id: "c1",
+        agent_name: "movie-agent",
+        agent_id: "a1",
+        request_id: "r1",
+        questionCount: 1,
+      },
+      {
+        kind: "subagent_user_responded",
+        call_id: "c1",
+        agent_name: "movie-agent",
+        agent_id: "a1",
+        request_id: "r1",
+      },
+    ]).get(IN_FLIGHT)!;
+
+    expect(t.subagents[0].status).toBe("running");
+    expect(t.awaitingCount).toBe(0);
+  });
+
+  it("counts several specialists waiting at once", () => {
+    // Parallel-stage HITL (ADR-0013): two can be parked simultaneously, and the
+    // queue banner needs to say so.
+    const second = { ...started, call_id: "c2", agent_name: "fitness-agent", agent_id: "a2" };
+    const t = reduceActivity(liveLog(), [
+      started,
+      second,
+      { kind: "subagent_asked_user", call_id: "c1", agent_name: "movie-agent", agent_id: "a1", request_id: "r1", questionCount: 1 },
+      { kind: "subagent_asked_user", call_id: "c2", agent_name: "fitness-agent", agent_id: "a2", request_id: "r2", questionCount: 1 },
+    ]).get(IN_FLIGHT)!;
+
+    expect(t.awaitingCount).toBe(2);
+    expect(t.subagents.map((r) => r.agentName)).toEqual(["movie-agent", "fitness-agent"]);
+  });
+
+  it("ignores an ask for a row it has never seen", () => {
+    const t = reduceActivity(liveLog(), [
+      { kind: "subagent_asked_user", call_id: "ghost", agent_name: "x", agent_id: "x", request_id: "r", questionCount: 1 },
+    ]).get(IN_FLIGHT)!;
+
+    expect(t.subagents).toHaveLength(0);
+  });
+
+  it("a completed row is not dragged back to running by a late respond event", () => {
+    const t = reduceActivity(
+      [
+        ...liveLog(),
+        {
+          kind: "subagent_started",
+          ts: ts(10),
+          stage: 0,
+          call_id: "c1",
+          agent_name: "movie-agent",
+          agent_id: "a1",
+          task: "recommend a film",
+        },
+        {
+          kind: "subagent_finished",
+          ts: ts(90),
+          stage: 0,
+          call_id: "c1",
+          agent_name: "movie-agent",
+          agent_id: "a1",
+          transcript: [],
+          transcript_truncated: false,
+          duration_ms: 80,
+        },
+      ],
+      [
+        started,
+        { kind: "subagent_user_responded", call_id: "c1", agent_name: "movie-agent", agent_id: "a1", request_id: "r1" },
+      ],
+    ).get(IN_FLIGHT)!;
+
+    expect(t.subagents[0].status).toBe("complete");
+  });
+});

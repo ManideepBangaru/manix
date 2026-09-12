@@ -97,7 +97,9 @@ function ActivityPanelImpl({ timeline, forceActive, defaultOpen }: Props) {
 function SubagentRowView({ row, live }: { row: SubagentRow; live: boolean }) {
   const elapsedMs = useElapsed(
     row.startedAt,
-    row.status === "running" && live ? null : row.finishedAt,
+    (row.status === "running" || row.status === "awaiting") && live
+      ? null
+      : row.finishedAt,
   );
   const elapsedLabel = formatElapsed(elapsedMs);
 
@@ -107,10 +109,15 @@ function SubagentRowView({ row, live }: { row: SubagentRow; live: boolean }) {
         <span className="rf-sa-dot" data-status={row.status}>
           {row.status === "complete" ? <Icons.Check size={10} /> : null}
           {row.status === "running" ? <span className="inner" /> : null}
+          {row.status === "awaiting" ? <Icons.Sparkle size={10} /> : null}
           {row.status === "error" ? <span style={{ fontSize: 10 }}>✕</span> : null}
         </span>
         <span className="rf-sa-name">{row.agentName}</span>
-        <span className="rf-sa-stage">stage {row.stage + 1}</span>
+        {row.status === "awaiting" ? (
+          <span className="rf-sa-awaiting">waiting on you</span>
+        ) : (
+          <span className="rf-sa-stage">stage {row.stage + 1}</span>
+        )}
         <span style={{ flex: 1 }} />
         <span className="rf-sa-elapsed">{elapsedLabel}</span>
       </div>

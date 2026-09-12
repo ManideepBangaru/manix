@@ -129,7 +129,30 @@ export type SubagentToolCallEvent = {
   args: unknown;
 };
 
-export type CustomEvent = SubagentStartedEvent | SubagentToolCallEvent;
+/** The subagent paused to ask the user (ADR-0007/0008). */
+export type SubagentAskedUserEvent = {
+  kind: "subagent_asked_user";
+  call_id: string;
+  agent_name: string;
+  agent_id: string;
+  request_id: string;
+  questionCount: number;
+};
+
+/** The user answered; the subagent is resuming. */
+export type SubagentUserRespondedEvent = {
+  kind: "subagent_user_responded";
+  call_id: string;
+  agent_name: string;
+  agent_id: string;
+  request_id: string;
+};
+
+export type CustomEvent =
+  | SubagentStartedEvent
+  | SubagentToolCallEvent
+  | SubagentAskedUserEvent
+  | SubagentUserRespondedEvent;
 
 // ---------------------------------------------------------------------------
 // Output shapes (consumed by <ActivityPanel/>).
@@ -147,7 +170,8 @@ export interface SubagentRow {
   agentName: string;
   agentId: string;
   task: string;
-  status: "running" | "complete" | "error";
+  /** "awaiting" = paused on an ask_user card, waiting for the person. */
+  status: "running" | "awaiting" | "complete" | "error";
   startedAt: number; // ms epoch
   finishedAt: number | null;
   durationMs: number | null;
@@ -163,6 +187,9 @@ export interface ActivityTimeline {
   finishedAt: number | null; // final_emitted.ts (or chitchat_replied.ts)
   subagents: SubagentRow[];
   toolCount: number;
+  /** Specialists currently parked on an ask_user card. Drives the queue
+   *  banner's "who else is waiting" copy. */
+  awaitingCount: number;
   agentCount: number;
 }
 
@@ -331,6 +358,24 @@ export function reduceActivity(
         knownCallIds.add(ev.call_id);
         continue;
       }
+      if (ev.kind === "subagent_asked_user") {
+        // The specialist is parked on a question. Without this the row kept
+        // rendering as "running" with a ticking clock while nothing was
+        // happening and the person was the one being waited on.
+        const row = liveTurn.subagentsByCallId.get(ev.call_id);
+        if (!row) continue;
+        row.status = "awaiting";
+        continue;
+      }
+      if (ev.kind === "subagent_user_responded") {
+        // Answered — back to work. This is what makes the panel move again the
+        // instant you submit, instead of staying frozen for the whole resume
+        // round-trip (which includes the subagent's next model call).
+        const row = liveTurn.subagentsByCallId.get(ev.call_id);
+        if (!row) continue;
+        if (row.status === "awaiting") row.status = "running";
+        continue;
+      }
       if (ev.kind === "subagent_tool_call") {
         const row = liveTurn.subagentsByCallId.get(ev.call_id);
         if (!row) continue;
@@ -366,6 +411,7 @@ export function reduceActivity(
       finishedAt: draft.finishedAt,
       subagents,
       toolCount: subagents.reduce((n, r) => n + r.tools.length, 0),
+      awaitingCount: subagents.filter((r) => r.status === "awaiting").length,
       agentCount: subagents.length,
     });
   }

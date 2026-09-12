@@ -796,6 +796,36 @@ kbd {
   background: color-mix(in oklab, var(--line-soft) 70%, transparent);
   text-transform: uppercase;
 }
+/* Answered-state echo inside the ask card, shown during the resume
+ * round-trip so the turn visibly advances instead of sitting on the
+ * unchanged question. */
+.rf-askuser-answered { display: flex; flex-direction: column; gap: 6px; margin: 8px 0 2px; }
+.rf-askuser-answered-row {
+  display: flex; gap: 8px; align-items: baseline;
+  font-size: 12.5px; line-height: 1.45;
+}
+.rf-askuser-answered-row .q { color: var(--fg-faint); flex: 1; min-width: 0; }
+.rf-askuser-answered-row .a { color: var(--accent); font-weight: 550; text-align: right; }
+
+/* "waiting on you" — the row is parked on an ask_user card. Accent-coloured
+ * and gently pulsing so a paused specialist reads as needing attention rather
+ * than as a stalled one. */
+.rf-sa-awaiting {
+  font-size: 10px; font-weight: 600; letter-spacing: 0.05em;
+  padding: 2px 7px; border-radius: 999px;
+  color: var(--accent);
+  background: color-mix(in oklab, var(--accent) 14%, transparent);
+  text-transform: uppercase;
+  animation: rf-await-pulse 2s ease-in-out infinite;
+}
+@keyframes rf-await-pulse {
+  0%, 100% { opacity: 1; }
+  50% { opacity: .58; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .rf-sa-awaiting { animation: none; }
+}
+
 .rf-sa-elapsed { font-size: 11px; color: var(--fg-subtle); font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
 .rf-sa-task { display: flex; gap: 6px; color: var(--fg-muted); font-size: 12.5px; line-height: 1.45; }
 .rf-sa-task .arrow { color: var(--fg-faint); font-family: var(--font-mono); flex-shrink: 0; }

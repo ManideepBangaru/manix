@@ -166,6 +166,41 @@ function coerceCustomEvent(data: unknown): ActivityCustomEvent | null {
     // intentionally not surfaced if a stale stream replays them.
     return null;
   }
+  if (o.kind === "subagent_asked_user") {
+    if (
+      typeof o.call_id === "string" &&
+      typeof o.agent_name === "string" &&
+      typeof o.agent_id === "string" &&
+      typeof o.request_id === "string"
+    ) {
+      return {
+        kind: "subagent_asked_user",
+        call_id: o.call_id,
+        agent_name: o.agent_name,
+        agent_id: o.agent_id,
+        request_id: o.request_id,
+        questionCount: Array.isArray(o.questions) ? o.questions.length : 0,
+      };
+    }
+    return null;
+  }
+  if (o.kind === "subagent_user_responded") {
+    if (
+      typeof o.call_id === "string" &&
+      typeof o.agent_name === "string" &&
+      typeof o.agent_id === "string" &&
+      typeof o.request_id === "string"
+    ) {
+      return {
+        kind: "subagent_user_responded",
+        call_id: o.call_id,
+        agent_name: o.agent_name,
+        agent_id: o.agent_id,
+        request_id: o.request_id,
+      };
+    }
+    return null;
+  }
   if (o.kind === "subagent_tool_call") {
     if (
       typeof o.call_id === "string" &&

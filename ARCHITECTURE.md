@@ -699,6 +699,41 @@ GET    /providers                   # list of supported providers + their models
 
 ## Design changelog (post-lock)
 
+### 2026-09-13 — The HITL round-trip stops looking frozen
+
+**Change.** `SubagentRow.status` gains `"awaiting"`, fed by the `subagent_asked_user` /
+`subagent_user_responded` custom events the backend already emitted and the frontend was throwing
+away. The ask card collapses to an echo of what you chose while the resume is in flight. The typing
+indicator is no longer suppressed once you have answered. The queue banner names the specialists
+still waiting.
+
+**Why.** Answering a question was the deadest moment in the product, and none of it was a routing
+or recompute problem — the router does not re-run on resume (the plan is already checkpointed).
+What actually happens is a real subagent model call with nothing narrating it, and every liveness
+cue was gated on `!interruptPending`, which stays true for that entire window. So the instant you
+submitted: the indicator vanished, the card sat unchanged, and the specialist's row kept rendering
+as "running" with a ticking clock while the thing being waited on was *you*.
+
+Three separate fixes, one feeling:
+- The row is honest about who is blocking — `awaiting` while parked, back to `running` the moment
+  the answer is submitted, with the elapsed clock frozen in between.
+- The card shows the answer back instead of the unchanged question. Deliberately the card's own
+  state, **not** a synthetic human message injected into the transcript: the ask/answer exchange
+  lives in the subagent's messages, never the supervisor's, so a fake bubble would vanish the moment
+  real state arrived.
+- `resuming` is tracked separately from `interruptPending`, because being asked and having answered
+  are different states that were sharing one flag.
+
+`subagent_asked_user` and `subagent_user_responded` were being emitted and silently dropped by
+`coerceCustomEvent`'s allowlist — the same shape of trap that made P1's event design pick an
+existing kind over a new one.
+
+**Impact.** `activityReducer.ts` (new events, `awaiting` status, `awaitingCount`),
+`useActivityStream.ts` (coercion), `ActivityPanel.tsx`, `AskUserCard.tsx`, `Chat.tsx`,
+`globals.css`. Frontend: 33 tests passing, typecheck and `next build` clean.
+
+**Classification.** Tweak — additive status member and two additive event kinds; no schema change.
+
 ### 2026-09-13 — Chat reliability: cards that can't freeze, and the ask memo survives a pause
 
 **Change.** HITL cards release on stream error and are keyed by interrupt id. `reconnectOnMount`

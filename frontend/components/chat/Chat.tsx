@@ -47,6 +47,15 @@ export function Chat({ threadId }: Props) {
   // Deferred skeleton: only show after a short delay so fast thread switches
   // don't flicker through a placeholder.
   const [showDelayedSkeleton, setShowDelayedSkeleton] = useState(false);
+  // True between submitting an answer and the run reporting back.
+  //
+  // `interruptPending` stays true for that whole window (the interrupt only
+  // clears when new state arrives), and every liveness cue was gated on
+  // `!interruptPending` — so the moment you answered, the typing indicator
+  // vanished and nothing moved until the subagent's next model call returned.
+  // That dead air is the thing that reads as "the chat froze". Answering is
+  // not the same state as being asked, so it gets its own flag.
+  const [resuming, setResuming] = useState(false);
 
   // Activity stream — owns its own custom-event accumulator. The hook
   // returns a stable `pushCustomEvent` callback we forward via a ref so the
@@ -249,6 +258,29 @@ export function Chat({ threadId }: Props) {
   // every question behind it forever.
   const interruptPending = pendingInterrupts.length > 0;
 
+  // Clear the resume flag once the run reports back — either it finished, or
+  // the queue advanced to a different question.
+  const headInterruptId = headInterrupt?.id;
+  useEffect(() => {
+    if (!stream.isLoading) setResuming(false);
+  }, [stream.isLoading]);
+  useEffect(() => {
+    setResuming(false);
+  }, [headInterruptId]);
+
+  // Specialists still parked on a question, minus the one on screen. Read from
+  // the live timeline rather than the interrupt list because only the timeline
+  // knows the agent names — the interrupt payloads carry them, but the head is
+  // the only one we render.
+  const waitingNames = useMemo(() => {
+    const rows = activity.inFlight?.subagents ?? [];
+    const shownCallId =
+      (interruptValue as { call_id?: string } | undefined)?.call_id;
+    return rows
+      .filter((r) => r.status === "awaiting" && r.callId !== shownCallId)
+      .map((r) => r.agentName);
+  }, [activity.inFlight, interruptValue]);
+
   function send(text: string) {
     lastSentRef.current = text;
     const isFirstMessage = (stream.messages?.length ?? 0) === 0;
@@ -285,6 +317,7 @@ export function Chat({ threadId }: Props) {
    */
   function resume(decision: unknown): Promise<void> {
     const id = headInterrupt?.id;
+    setResuming(true);
     return stream.submit(undefined, {
       command: { resume: id ? { [id]: decision } : decision },
       streamMode: STREAM_MODE,
@@ -481,7 +514,7 @@ export function Chat({ threadId }: Props) {
           })}
 
           {interruptPending && queueDepth > 1 ? (
-            <InterruptQueueBanner depth={queueDepth} />
+            <InterruptQueueBanner depth={queueDepth} waitingNames={waitingNames} />
           ) : null}
           {/* Keyed by the interrupt's own id. The queue drains one card at a
               time and React would otherwise reuse the instance for the next
@@ -516,7 +549,7 @@ export function Chat({ threadId }: Props) {
             <TypingIndicatorSlot
               active={
                 stream.isLoading &&
-                !interruptPending &&
+                (!interruptPending || resuming) &&
                 messages.length > 0 &&
                 messages[messages.length - 1].role === "user"
               }
@@ -596,14 +629,24 @@ function EmptyHero() {
  * question arrives on the following stream update, so the user is told a queue
  * exists rather than being surprised by a second card appearing.
  */
-function InterruptQueueBanner({ depth }: { depth: number }) {
+function InterruptQueueBanner({
+  depth,
+  waitingNames,
+}: {
+  depth: number;
+  waitingNames: string[];
+}) {
   const others = depth - 1;
+  // Naming them matters: with a parallel stage you cannot otherwise tell
+  // whether the queue is one specialist asking twice or three asking once.
+  const who =
+    waitingNames.length > 0 ? ` Still waiting: ${waitingNames.join(", ")}.` : "";
   return (
     <div className="rf-drift-banner" role="status">
       <span style={{ flex: 1, wordBreak: "break-word" }}>
         {`${depth} specialists need your input. Answering this one keeps the rest running — ${
           others === 1 ? "1 more question" : `${others} more questions`
-        } after this.`}
+        } after this.${who}`}
       </span>
     </div>
   );
