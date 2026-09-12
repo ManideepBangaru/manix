@@ -699,6 +699,48 @@ GET    /providers                   # list of supported providers + their models
 
 ## Design changelog (post-lock)
 
+### 2026-09-13 — Chat reliability: cards that can't freeze, and the ask memo survives a pause
+
+**Change.** HITL cards release on stream error and are keyed by interrupt id. `reconnectOnMount`
+plus a Stop control. Titling moves to `onFinish`. The `startsWith("{")` transcript filter is
+replaced by a router-plan shape check. Branch navigation is memoised and history drops 200 → 25.
+The JS typewriter becomes a CSS reveal. `ask_user_context` no longer clears its dedup memo when the
+dispatch merely pauses.
+
+**Why.** The through-line is that a paused or failed turn had no way back.
+
+- **`stream.submit` resolves even on failure** — the SDK catches everything into its own `error`
+  state — so neither awaiting it nor a `try/catch` could tell a card its resume had died. The card
+  stayed disabled forever, and the composer is disabled while an interrupt is pending, so reload was
+  the only exit. That was the most user-visible bug in the system.
+- **The queue reused one card instance.** With a different question count in the next payload that
+  submitted a wrong-length `answers` array or threw on a missing index. Keying by `Interrupt.id`
+  fixes it and resets the busy latch for free.
+- **`ask_user_context` cleared its seen-set in a `finally`**, and the supervisor-level `interrupt()`
+  raises straight through that block — so the memo was wiped at *every* pause. On resume the
+  replayed batch looked new, firing a second `subagent_asked_user` event (a duplicate question row
+  in the panel, exactly what the "only emit on first-seen" comment was written to prevent) and
+  resetting the one-batch-per-dispatch cap, so an agent could ask again after every answer.
+- **The transcript filter deleted real answers.** Any assistant reply beginning with `{` was dropped
+  while still sitting in thread state. Router output cannot reach persisted state at all —
+  `router_node` returns no `messages` key — so the guard only ever had to catch a live chunk.
+- **Render cost.** `getMessagesMetadata` is an uncached getter that walks the whole checkpoint
+  history and re-maps every message of every state; it was called per user message *inside the
+  render loop*, on a component that re-renders on every stream tick and every 100 ms while a panel
+  is live. The typewriter re-parsed the entire markdown document ~60×/second on top of that.
+
+**Impact.** `Chat.tsx`, `AskUserCard.tsx`, `HitlApprovalCard.tsx`, `Composer.tsx`,
+`MessageBubble.tsx`, `useActivityStream.ts`, `useMediaQuery.ts`, `globals.css`, `icons.tsx`;
+backend `tools/ask_user.py`. New `components/chat/messages.ts` (pure transforms, extracted so they
+are testable without a DOM) and the project's first `vitest.config.ts`.
+
+**Classification.** Tweak. No schema or contract change; `Composer` gains two optional props.
+
+**Verification gap.** Frontend changes are type-checked but **not test-run**: a `pnpm add` for
+jsdom/testing-library failed against the sandboxed global pnpm store and pruned `node_modules`,
+which pnpm could not then rebuild in that environment. Run `pnpm install` in `frontend/` before
+trusting `pnpm typecheck` / `vitest`. Backend: 156 passing.
+
 ### 2026-09-13 — Boot safety, and the control plane gets its missing authorization
 
 **Change.** Both migration runners take a `pg_advisory_lock`. The provider probe validates

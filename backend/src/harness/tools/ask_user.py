@@ -51,6 +51,7 @@ from contextlib import contextmanager
 from typing import Any, cast
 
 from langchain_core.tools import BaseTool, StructuredTool
+from langgraph.errors import GraphBubbleUp
 from langgraph.types import interrupt
 from pydantic import BaseModel, Field
 
@@ -107,17 +108,39 @@ def ask_user_context(
     t_call = _call_id.set(call_id)
     t_name = _agent_name.set(agent_name)
     t_id = _agent_id.set(agent_id)
+    paused = False
     try:
         yield
+    except GraphBubbleUp:
+        # The dispatch PAUSED, it did not finish. Keep the seen-set so the
+        # replayed batch is recognised on resume.
+        #
+        # This used to clear unconditionally in the `finally`, and the
+        # supervisor-level `interrupt()` in `invoke_subagent`'s pause loop
+        # raises straight through this block — so the memo was wiped at every
+        # pause. Two consequences, both live:
+        #
+        #   1. On resume the replayed `_ask` looked brand new, so
+        #      `_emit_asked_event` fired a SECOND time for the same
+        #      request_id, drawing a duplicate question row in the Activity
+        #      Panel. Exactly what the "only emit on first-seen" comment in
+        #      `_ask` was written to prevent.
+        #   2. The one-batch-per-dispatch cap reset on every pause, so an
+        #      agent that asked, got an answer, and asked again was never
+        #      blocked — the prompt promises one batch, the code granted one
+        #      per leg.
+        paused = True
+        raise
     finally:
         _call_id.reset(t_call)
         _agent_name.reset(t_name)
         _agent_id.reset(t_id)
-        # Clear the per-dispatch counter so a future dispatch on the same
-        # call_id (rare; resume always re-enters under the same id) starts
-        # fresh. The seen-set is the safety net, not the source of truth —
-        # see _seen_request_ids docstring.
-        _seen_request_ids.pop(call_id, None)
+        # Clear the per-dispatch counter only when the dispatch is actually
+        # over, so a later dispatch reusing this call_id starts fresh. The
+        # seen-set is the safety net, not the source of truth — see the
+        # _seen_request_ids docstring.
+        if not paused:
+            _seen_request_ids.pop(call_id, None)
 
 
 # ---------------------------------------------------------------------------
