@@ -2400,3 +2400,66 @@ and the delete-active-thread path. `Chat` listens via the same constant.
 `frontend/components/admin/CommandPalette.tsx`.
 
 **Classification.** Tweak — one new two-export module, no schema change.
+
+---
+
+### 2026-09-13 — v1.13 Reasoning in the Activity Panel: capture + rendering (refactor)
+
+The model's own reasoning now appears under the subagent that produced it, per
+[ADR-0015](docs/adr/0015-reasoning-in-the-activity-panel.md). **Off for every
+agent** until switched on.
+
+**The spike that gated this** (`tests/test_nostream_reasoning_reach.py`)
+answered the open question and simplified the design. `nostream` gates only the
+model-level callbacks — `on_chat_model_start` refuses to register the run, so
+`on_llm_new_token` and `on_llm_end` no-op. But `on_chain_end`, which fires when
+the *node* finishes, emits every `BaseMessage` in the state update with **no
+`nostream` check**, so the finished `AIMessage` reaches the dispatch carrying
+its `content_blocks`. Two things follow: the existing tool chips were never
+token-live either (one event per node completion), and reasoning arrives
+already whole — exactly what a store-not-stream design wants.
+
+**Schema.** `008_agent_reasoning.sql` adds `reasoning_enabled BOOLEAN NOT NULL
+DEFAULT FALSE` and `reasoning_budget INTEGER` to `agent_configs`. Additive;
+`version` bumps on PATCH like any other field, so lock-config-per-thread is
+untouched.
+
+**Config is applied to the built model, not through `model_params`.**
+`sanitize_model_params` whitelists generation controls precisely so a per-agent
+setting cannot reach a transport key (ADR-0009 amendment); widening it here
+would reopen what it was narrowed to close. `_apply_reasoning` sets the
+attribute on the instance, the same technique the `nostream` tag already uses.
+Anthropic gets `thinking={"type": "enabled", "budget_tokens": n}` **and a
+`max_tokens` bump** — the budget is spent inside `max_tokens`, so the default
+cap below it is an immediate API error, not a shorter answer. OpenAI gets
+`reasoning={"effort", "summary"}`; without asking for the summary the blocks
+come back empty. Providers with no verified mapping log a warning and do
+nothing rather than guessing at a kwarg and failing the dispatch.
+
+**Capped at 4 KB per dispatch**, head-retained with a `…`. `activity_log` is
+cumulative for the life of the thread and re-sent on every `values` event — the
+same cost `_project_message` was written to eliminate. LangSmith keeps the full
+trace.
+
+**ADR-0001.** Reasoning is a different content-block type from the answer and
+never appears in the `emit_final` bubble, so it duplicates nothing. It renders
+collapsed, scrolling inside its own box. If a future change finds itself putting
+`type: "text"` blocks into `activity_log`, that is answer text and is forbidden.
+
+**Not in this pass: the agent-form UI.** `reasoning_enabled` is settable only
+via `PATCH /agents/<id>`, so the capture path can be proven on one agent before
+the form work lands. `DEFERRED.md` records the remainder.
+
+**Files.** `backend/migrations/008_agent_reasoning.sql` (new),
+`backend/src/harness/models.py`, `backend/src/harness/control_plane/agents.py`,
+`backend/src/harness/subagent_factory.py`,
+`backend/src/harness/subagent_dispatch.py`,
+`backend/src/harness/supervisor.py`,
+`backend/tests/test_nostream_reasoning_reach.py` (7 tests),
+`frontend/components/chat/activityReducer.ts`,
+`frontend/components/chat/useActivityStream.ts`,
+`frontend/components/chat/ActivityPanel.tsx`, `frontend/app/globals.css`,
+`frontend/components/chat/__tests__/activityReducer.test.ts` (+3 tests).
+
+**Classification.** Refactor — additive migration, five backend modules, four
+frontend ones.

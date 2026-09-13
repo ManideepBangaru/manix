@@ -276,6 +276,49 @@ async def _build_model(
     return await model_registry.build_chat_model(owner_id, provider, model, params)
 
 
+#: Anthropic rejects a thinking budget below this, and the budget must leave
+#: room under `max_tokens` for the answer itself.
+_MIN_THINKING_BUDGET = 1024
+_ANSWER_HEADROOM = 4096
+
+
+def _apply_reasoning(model: BaseChatModel, provider: str, budget: int | None) -> bool:
+    """Turn on extended thinking for a model that supports it (ADR-0015).
+
+    Set on the built instance, deliberately — **not** through ``model_params``.
+    That path runs `sanitize_model_params`, whose whitelist exists so a
+    per-agent setting cannot reach a transport key (ADR-0009 amendment), and
+    widening it for this would reopen exactly what it was narrowed to close.
+    Same technique the `nostream` tag already uses two functions down.
+
+    Returns whether anything was applied, so the caller can log a request that
+    silently did nothing rather than leaving the user to wonder.
+    """
+    if provider == "anthropic":
+        want = max(budget or _MIN_THINKING_BUDGET, _MIN_THINKING_BUDGET)
+        if not hasattr(model, "thinking"):
+            return False
+        model.thinking = {"type": "enabled", "budget_tokens": want}  # type: ignore[attr-defined]
+        # The budget is spent *inside* max_tokens, so a default cap below it is
+        # an immediate API error rather than a smaller answer.
+        current = getattr(model, "max_tokens", None)
+        if not isinstance(current, int) or current <= want:
+            model.max_tokens = want + _ANSWER_HEADROOM  # type: ignore[attr-defined]
+        return True
+
+    if provider == "openai":
+        # Reasoning models return a *summary* of their reasoning, not the raw
+        # chain; without asking for it the blocks come back empty.
+        if not hasattr(model, "reasoning"):
+            return False
+        model.reasoning = {"effort": "medium", "summary": "auto"}  # type: ignore[attr-defined]
+        return True
+
+    # Everything else (Ollama, Google) — no verified mapping, so do nothing
+    # rather than guess at a kwarg and fail the whole dispatch.
+    return False
+
+
 def seed_files(files: dict[str, str]) -> dict[str, Any]:
     """Graph-input fragment that preloads the virtual filesystem.
 
@@ -455,6 +498,22 @@ async def _compile(cfg: dict[str, Any]) -> tuple[Any, dict[str, str]]:
     if "nostream" not in existing_tags:
         existing_tags.append("nostream")
     model.tags = existing_tags  # type: ignore[assignment]
+
+    # Extended thinking, per agent and off by default (ADR-0015). Applied after
+    # the tag for readability only — they are independent: `nostream` gates the
+    # model-level callbacks, while reasoning rides the node-end emission, which
+    # has no such gate. See `tests/test_nostream_reasoning_reach.py`.
+    if cfg.get("reasoning_enabled"):
+        raw_budget = cfg.get("reasoning_budget")
+        budget = raw_budget if isinstance(raw_budget, int) else None
+        if not _apply_reasoning(model, cfg["provider"], budget):
+            log.warning(
+                "subagent.reasoning_unsupported",
+                agent=cfg["name"],
+                provider=cfg["provider"],
+                model=cfg["model"],
+                note="reasoning_enabled is set but this provider/model has no mapping",
+            )
 
     # Per-invocation persistence (LangChain default for tool-wrapped subagents):
     # omit the checkpointer so the subagent inherits the supervisor's at runtime.

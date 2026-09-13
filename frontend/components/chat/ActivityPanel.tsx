@@ -169,6 +169,7 @@ function SubagentRowView({
           </summary>
         </details>
       ) : null}
+      {row.reasoning.length > 0 ? <ReasoningView blocks={row.reasoning} /> : null}
       {row.asks.map((ask) => (
         <AskRowView key={`ask-${ask.requestId}`} ask={ask} />
       ))}
@@ -232,6 +233,39 @@ export function isEchoOfRequest(task: string, requestText?: string): boolean {
   const norm = (s: string) => s.toLowerCase().replace(/[^a-z0-9]+/g, "");
   const t = norm(task);
   return t.length > 0 && t === norm(requestText);
+}
+
+/**
+ * The model's own reasoning, collapsed.
+ *
+ * The one sanctioned exception to ADR-0001's rule that the panel narrates the
+ * *how* and never the *what*: reasoning is a different content-block type from
+ * the answer, is never in the `emit_final` bubble, and so duplicates nothing.
+ * Collapsed by default all the same — it is long, and it is not the answer.
+ *
+ * Whole thoughts rather than a live ticker: nothing streams out of a subagent
+ * token by token (`nostream`), so these arrive already finished.
+ */
+function ReasoningView({ blocks }: { blocks: string[] }) {
+  const words = useMemo(
+    () => blocks.reduce((n, b) => n + b.split(/\s+/).filter(Boolean).length, 0),
+    [blocks],
+  );
+  return (
+    <details className="rf-reasoning">
+      <summary>
+        <span className="arrow" aria-hidden>›</span>
+        <Icons.Sparkle size={10} />
+        <span className="label">Reasoning</span>
+        <span className="count">{words} words</span>
+      </summary>
+      <div className="rf-reasoning-body">
+        {blocks.map((b, i) => (
+          <p key={i}>{b}</p>
+        ))}
+      </div>
+    </details>
+  );
 }
 
 /**

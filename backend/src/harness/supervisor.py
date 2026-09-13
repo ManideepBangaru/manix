@@ -392,6 +392,24 @@ def _dispatch_return(
         }
         for ask in raw_asks
     ]
+    # Extended thinking, when the agent opted in (ADR-0015). Durable for the
+    # same reason the asks are: the panel's whole value is being readable
+    # tomorrow, and the transcript strips message content.
+    raw_reasoning: list[str] = result.get("reasoning") or []
+    reasoning_evts: list[dict[str, Any]] = (
+        [
+            {
+                "kind": "subagent_reasoning",
+                "ts": _now(),
+                "call_id": result["call_id"],
+                "agent_name": result["agent_name"],
+                "agent_id": result["agent_id"],
+                "blocks": raw_reasoning,
+            }
+        ]
+        if raw_reasoning
+        else []
+    )
     return {
         "stage_results": [result],
         "stage_outputs": {
@@ -405,7 +423,7 @@ def _dispatch_return(
                 }
             ]
         },
-        "activity_log": [started_evt, *asked_evts, finished_evt],
+        "activity_log": [started_evt, *asked_evts, *reasoning_evts, finished_evt],
     }
 
 

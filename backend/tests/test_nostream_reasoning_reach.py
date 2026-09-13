@@ -108,3 +108,71 @@ async def test_the_tag_still_suppresses_token_streaming() -> None:
     # FakeMessagesListChatModel does not stream, so both see one node-end event;
     # the guarantee under test is that the tag never ADDS emissions.
     assert len(tagged) <= len(untagged)
+
+
+# ---------------------------------------------------------------------------
+# Capture: what the dispatch keeps, and what it refuses to keep
+# ---------------------------------------------------------------------------
+
+
+def _block(text: str) -> dict[str, Any]:
+    return {"type": "reasoning", "reasoning": text}
+
+
+def _payload(*blocks: dict[str, Any]) -> tuple[Any, dict[str, Any]]:
+    """Shape `_collect_reasoning` receives: (message, metadata)."""
+
+    class _Msg:
+        content_blocks = list(blocks)
+
+    return (_Msg(), {})
+
+
+def test_collect_keeps_reasoning_blocks_in_order() -> None:
+    from harness.subagent_dispatch import _collect_reasoning
+
+    out: list[str] = []
+    _collect_reasoning(out, _payload(_block("First thought."), {"type": "text", "text": "hi"}))
+    _collect_reasoning(out, _payload(_block("Second thought.")))
+    assert out == ["First thought.", "Second thought."]
+
+
+def test_collect_caps_at_the_budget_and_marks_the_cut() -> None:
+    """`activity_log` is cumulative and re-sent on every values event, so an
+    unbounded thought would be paid for on every stream update for the life of
+    the thread."""
+    from harness.subagent_dispatch import _REASONING_CAP_CHARS, _collect_reasoning
+
+    out: list[str] = []
+    _collect_reasoning(out, _payload(_block("x" * (_REASONING_CAP_CHARS * 2))))
+    assert len("".join(out)) <= _REASONING_CAP_CHARS + 1
+    assert out[0].endswith("…")
+
+    # Anything after the cap is dropped, not appended past it.
+    _collect_reasoning(out, _payload(_block("later thought")))
+    assert "later thought" not in "".join(out)
+
+
+def test_collect_ignores_everything_that_is_not_reasoning() -> None:
+    from harness.subagent_dispatch import _collect_reasoning
+
+    out: list[str] = []
+    _collect_reasoning(out, _payload({"type": "text", "text": "the answer"}))
+    _collect_reasoning(out, _payload(_block("   ")))
+    _collect_reasoning(out, "not a payload tuple")
+    assert out == []
+
+
+def test_collect_survives_a_message_whose_blocks_will_not_parse() -> None:
+    """`content_blocks` parses lazily; a malformed block must not fail the
+    dispatch it was only narrating."""
+    from harness.subagent_dispatch import _collect_reasoning
+
+    class _Exploding:
+        @property
+        def content_blocks(self) -> Any:
+            raise ValueError("unparseable content")
+
+    out: list[str] = []
+    _collect_reasoning(out, (_Exploding(), {}))
+    assert out == []

@@ -354,6 +354,9 @@ async def invoke_subagent(
     # node can persist them: the live custom events are the only other record
     # and they die with the browser session.
     asks: list[dict[str, Any]] = []
+    # Reasoning blocks this dispatch produced, in order, capped. Same shape as
+    # `asks`: collected here, returned, persisted by the node (ADR-0015).
+    reasoning: list[str] = []
 
     async def _drive(drive_input: Any) -> tuple[dict[str, Any], Interrupt | None]:
         """Stream one leg of the subagent; return (values, pending_interrupt).
@@ -375,6 +378,7 @@ async def invoke_subagent(
                 mode, payload = event
                 if mode == "messages":
                     _emit_message_chunk(writer, payload, build, call_id, seen_tool_call_ids)
+                    _collect_reasoning(reasoning, payload)
                 elif mode == "values" and isinstance(payload, dict):
                     final_state = payload
         except GraphInterrupt:
@@ -481,7 +485,64 @@ async def invoke_subagent(
         "transcript": transcript,
         "transcript_truncated": truncated,
         "asks": asks,
+        "reasoning": reasoning,
     }
+
+
+#: Reasoning is verbose — a 5k-token thinking budget is roughly 20 KB per model
+#: call, and a dispatch makes several. `activity_log` is cumulative for the life
+#: of the thread and re-sent on every `values` event, so this is the same cost
+#: `_project_message` was written to eliminate. Head-retained: the opening of a
+#: thought says what it is about; the tail is where it repeats itself.
+_REASONING_CAP_CHARS = 4000
+
+
+def _collect_reasoning(out: list[str], payload: Any) -> None:
+    """Pull `reasoning` content blocks off a node-end message.
+
+    Reachable *because* of how `nostream` works, which is not obvious: the tag
+    gates the model-level callbacks, so no token deltas arrive — but the
+    node-end emission that carries the finished `AIMessage` has no such gate,
+    and its `content_blocks` include reasoning. Proven in
+    `tests/test_nostream_reasoning_reach.py`; if that test ever fails, this
+    silently collects nothing.
+
+    So there are no deltas to stitch: each message contributes whole blocks.
+    """
+    if not isinstance(payload, tuple):
+        return
+    parts = cast("tuple[Any, ...]", payload)
+    if len(parts) < 1:
+        return
+    chunk: Any = parts[0]
+    try:
+        # `content_blocks` parses `content` lazily, so this can raise on a
+        # shape LangChain does not recognise. A malformed block must not fail
+        # the dispatch it was narrating.
+        blocks: Any = getattr(chunk, "content_blocks", None)
+    except Exception:  # pragma: no cover - lazy parse on exotic content
+        return
+    if not isinstance(blocks, list):
+        return
+    used = sum(len(t) for t in out)
+    for block_any in cast("list[Any]", blocks):
+        if not isinstance(block_any, dict):
+            continue
+        block = cast("dict[str, Any]", block_any)
+        if block.get("type") != "reasoning":
+            continue
+        text_any: Any = block.get("reasoning")
+        if not isinstance(text_any, str) or not text_any.strip():
+            continue
+        text_val: str = text_any.strip()
+        if used >= _REASONING_CAP_CHARS:
+            return
+        room = _REASONING_CAP_CHARS - used
+        if len(text_val) > room:
+            out.append(text_val[:room] + "…")
+            return
+        out.append(text_val)
+        used += len(text_val)
 
 
 def _record_ask(

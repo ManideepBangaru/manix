@@ -91,11 +91,13 @@ async def create_agent(request: Request) -> Response:
                     INSERT INTO agent_configs
                       (owner_id, name, description, provider, model, model_params,
                        system_prompt, visibility, require_tool_approval,
-                       ask_user_enabled, subagent_enabled)
+                       ask_user_enabled, subagent_enabled,
+                       reasoning_enabled, reasoning_budget)
                     VALUES (:owner_id, :name, :description, :provider, :model,
                             CAST(:model_params AS jsonb), :system_prompt, :visibility,
                             :require_tool_approval, :ask_user_enabled,
-                            :subagent_enabled)
+                            :subagent_enabled, :reasoning_enabled,
+                            :reasoning_budget)
                     RETURNING *
                     """
                 ),
@@ -111,6 +113,8 @@ async def create_agent(request: Request) -> Response:
                     "require_tool_approval": body.require_tool_approval,
                     "ask_user_enabled": body.ask_user_enabled,
                     "subagent_enabled": body.subagent_enabled,
+                    "reasoning_enabled": body.reasoning_enabled,
+                    "reasoning_budget": body.reasoning_budget,
                 },
             )
         ).mappings().first()

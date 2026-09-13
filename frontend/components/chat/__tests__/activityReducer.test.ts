@@ -1017,3 +1017,63 @@ describe("durable asks", () => {
     expect(row.asks).toHaveLength(1);
   });
 });
+
+describe("reasoning", () => {
+  const base: ActivityLogEntry[] = [
+    { kind: "router_decided", ts: ts(0), mode: "delegate", rationale: "r" },
+    {
+      kind: "subagent_started",
+      ts: ts(10),
+      call_id: "c1",
+      agent_name: "movie-agent",
+      agent_id: "a1",
+      task: "recommend films",
+      stage: 0,
+    },
+  ];
+
+  it("is empty for an agent that never opted in", () => {
+    // Off by default, so this is every agent until someone turns it on.
+    const t = reduceActivity(base, []).get(IN_FLIGHT)!;
+    expect(t.subagents[0].reasoning).toEqual([]);
+  });
+
+  it("renders on a past turn, from the durable log alone", () => {
+    const t = reduceActivity(
+      [
+        ...base,
+        {
+          kind: "subagent_reasoning",
+          ts: ts(15),
+          call_id: "c1",
+          agent_name: "movie-agent",
+          agent_id: "a1",
+          blocks: ["Comedy, under 2h.", "Palm Springs fits both."],
+        },
+        { kind: "final_emitted", ts: ts(30), message_id: "m1", mode: "delegate", source_agents: ["movie-agent"] },
+      ],
+      [],
+    ).get("m1")!;
+    expect(t.subagents[0].reasoning).toEqual([
+      "Comedy, under 2h.",
+      "Palm Springs fits both.",
+    ]);
+  });
+
+  it("replaces rather than appends, so a re-reduce cannot double it", () => {
+    // The entry is written once per dispatch and already holds every block.
+    const log: ActivityLogEntry[] = [
+      ...base,
+      {
+        kind: "subagent_reasoning",
+        ts: ts(15),
+        call_id: "c1",
+        agent_name: "movie-agent",
+        agent_id: "a1",
+        blocks: ["One thought."],
+      },
+    ];
+    expect(reduceActivity(log, []).get(IN_FLIGHT)!.subagents[0].reasoning).toHaveLength(1);
+    expect(reduceActivity(log, []).get(IN_FLIGHT)!.subagents[0].reasoning).toHaveLength(1);
+  });
+});

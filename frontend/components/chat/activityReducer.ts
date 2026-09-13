@@ -125,6 +125,24 @@ export type SubagentAskedUserEntry = {
   answers: AskUserAnswer[] | null;
 };
 
+/**
+ * A subagent's extended-thinking blocks for one dispatch, durable in
+ * `activity_log` (ADR-0015).
+ *
+ * Whole thoughts, not deltas: `nostream` gates the model-level callbacks, so
+ * nothing streams out of a subagent token by token. What the dispatch captures
+ * is the finished message emitted when the node ends. Capped at 4 KB per
+ * dispatch backend-side, head-retained with a `…`.
+ */
+export type SubagentReasoningEntry = {
+  kind: "subagent_reasoning";
+  ts: string;
+  call_id: string;
+  agent_name: string;
+  agent_id: string;
+  blocks: string[];
+};
+
 export type ActivityLogEntry =
   | RouterDecidedEntry
   | StageStartedEntry
@@ -132,6 +150,7 @@ export type ActivityLogEntry =
   | SubagentStartedEntry
   | SubagentFinishedEntry
   | SubagentAskedUserEntry
+  | SubagentReasoningEntry
   | ChitchatRepliedEntry
   | FinalEmittedEntry;
 
@@ -268,6 +287,9 @@ export interface SubagentRow {
   children: ChildRow[];
   /** ask_user batches raised by this dispatch, in the order they were asked. */
   asks: AskRow[];
+  /** Extended-thinking blocks, when the agent has `reasoning_enabled`. Empty
+   *  for every agent that has not opted in, which is all of them by default. */
+  reasoning: string[];
 }
 
 export interface ActivityTimeline {
@@ -362,6 +384,7 @@ export function reduceActivity(
           tools: [],
           children: [],
           asks: [],
+          reasoning: [],
         };
         if (!current.subagentsByCallId.has(entry.call_id)) {
           current.subagentOrder.push(entry.call_id);
@@ -382,6 +405,13 @@ export function reduceActivity(
             answered: true,
           });
         }
+        break;
+      }
+      case "subagent_reasoning": {
+        const row = current.subagentsByCallId.get(entry.call_id);
+        // Replace rather than append: the entry is written once per dispatch
+        // and already holds every block, so a re-reduce must not double it.
+        if (row) row.reasoning = entry.blocks ?? [];
         break;
       }
       case "subagent_finished": {
@@ -478,6 +508,7 @@ export function reduceActivity(
           tools: [],
           children: [],
           asks: [],
+          reasoning: [],
         };
         liveTurn.subagentOrder.push(ev.call_id);
         liveTurn.subagentsByCallId.set(ev.call_id, row);

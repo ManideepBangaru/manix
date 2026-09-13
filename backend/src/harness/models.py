@@ -73,6 +73,12 @@ class AgentConfigCreate(BaseModel):
     require_tool_approval: bool = False
     ask_user_enabled: bool = True
     subagent_enabled: bool = True
+    #: Extended thinking (ADR-0015). Off unless asked for: most catalog models
+    #: cannot produce reasoning, and those that can pay latency and tokens for
+    #: it on every call. `reasoning_budget` is the provider's thinking-token
+    #: budget; None means "enabled, provider default".
+    reasoning_enabled: bool = False
+    reasoning_budget: int | None = Field(default=None, ge=1024)
 
 
 class AgentConfigUpdate(BaseModel):
@@ -86,6 +92,8 @@ class AgentConfigUpdate(BaseModel):
     require_tool_approval: bool | None = None
     ask_user_enabled: bool | None = None
     subagent_enabled: bool | None = None
+    reasoning_enabled: bool | None = None
+    reasoning_budget: int | None = Field(default=None, ge=1024)
 
 
 class Skill(BaseModel):
@@ -417,6 +425,31 @@ class ActivityEventAskedUser(TypedDict, total=False):
     questions: list[AskedQuestion]
     rationale: str
     answers: list[AnswerEntry] | None
+
+
+class ActivityEventReasoning(TypedDict, total=False):
+    """A subagent's extended-thinking blocks for one dispatch (ADR-0015).
+
+    Written once per dispatch by ``_dispatch_return``, only when the agent has
+    ``reasoning_enabled`` and the provider actually returned reasoning.
+
+    **Not a live stream.** ``nostream`` gates the model-level callbacks, so no
+    token deltas leave a subagent; what reaches the dispatch is the finished
+    ``AIMessage`` emitted when the node ends, and its ``content_blocks``. So
+    these are whole thoughts, captured after the fact — which is the shape the
+    panel renders anyway. See ``tests/test_nostream_reasoning_reach.py``.
+
+    ``blocks`` is capped at 4 KB per dispatch, head-retained with a ``…``
+    marker: ``activity_log`` is cumulative for the life of the thread and
+    re-sent on every ``values`` event. LangSmith keeps the unabridged trace.
+    """
+
+    kind: Literal["subagent_reasoning"]
+    ts: str
+    call_id: str
+    agent_name: str
+    agent_id: str
+    blocks: list[str]
 
 
 class SupervisorConfigurable(TypedDict, total=False):
