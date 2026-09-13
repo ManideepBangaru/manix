@@ -699,6 +699,53 @@ GET    /providers                   # list of supported providers + their models
 
 ## Design changelog (post-lock)
 
+### 2026-09-13 — One failing specialist no longer takes the whole turn down
+
+**Change.** `run_subagent` dispatches through a module-level `_run_guarded`: `asyncio.wait_for` with
+a 600 s per-leg budget, `GraphBubbleUp` re-raised first, everything else converted into a failure
+*result*. `subagent_finished` gains an optional `error`. A `RetryPolicy` on the router only. MCP,
+memory, loopback-SDK and OpenAI calls all get deadlines. Always-mode skill assets finally reach the
+agent. The HITL tool gate fails closed.
+
+**Why.**
+
+- **Sibling loss.** LangGraph cancels every in-flight `Send` sibling when one raises a
+  non-`GraphBubbleUp` exception (`pregel/_runner.py`). So one provider hiccup in one specialist
+  discarded the *completed* answers of every other specialist in the same parallel stage. Now a
+  failure is a result, not a raise, and `emit_final` renders it as that agent's section.
+- **Two strings, not one.** `content` is rendered verbatim into the chat bubble, spliced into
+  downstream stage tasks and persisted forever; a provider's `APIStatusError.__str__` carries the
+  raw response body. The user-facing note and the technical `error` are deliberately separate, and a
+  test asserts a secret in the error never reaches the bubble.
+- **The masquerade.** A leg cancelled by the deadline leaves its namespace with messages, no pending
+  interrupt, and `next != ()`. Re-entering would take the "already complete" path and return the
+  last message as the answer — for an early abort, the *task text echoed back* as if the specialist
+  wrote it. No path re-enters today; the dispatch now raises loudly if one ever does.
+- **Nothing had a deadline.** The MCP SDK's default read timeout is **300 s**, so a stalled MCP or
+  memory server held a turn for five minutes and looked exactly like a dead one. Memory recall runs
+  *before the first token* of a chitchat reply, so it gets 3 s. The loopback SDK client talks to the
+  server it runs inside — unbounded, a wedged server hung on itself.
+- **Skill assets were broken three ways**, not one: monkeypatched onto `ainvoke` while dispatch
+  streams, written as `dict[str, str]` where deepagents reads `dict[str, FileData]`, and keyed
+  relatively where the backend treats the VFS as absolute. The Test panel only *looked* like it
+  worked.
+- **`None` was approval.** The HITL wrapper treated a malformed or empty resume as approve, silently
+  executing the very tool the user asked to gate.
+
+**Not retried, deliberately:** `run_subagent` (after the guard it raises nothing but
+`GraphBubbleUp`, it is non-idempotent, and a retry *is* the aborted-leg path) and `chitchat` (it
+streams before a failure could occur, so a retry double-emits). The predicate is bespoke because
+langgraph's `default_retry_on` is an everything-except-a-blocklist and would retry a 400 or a 401.
+
+**Impact.** `supervisor.py`, `subagent_dispatch.py`, `subagent_factory.py`, `skill_loader.py`,
+`memory_client.py`, `lg_client.py`, new `mcp_connection.py` (centralises the per-transport timeout
+typing trap — `streamable_http` wants `timedelta`, `sse` wants `float`); memory-server
+`embeddings.py`, `extractor/llm.py`. Backend 165 → 180 passing.
+
+**Classification.** Tweak — no schema change. `subagent_finished.error` is additive on an existing
+kind, chosen over a new kind because the frontend's event allowlist would drop an unknown one
+silently.
+
 ### 2026-09-13 — The HITL round-trip stops looking frozen
 
 **Change.** `SubagentRow.status` gains `"awaiting"`, fed by the `subagent_asked_user` /

@@ -25,6 +25,8 @@ from functools import lru_cache
 from langgraph_sdk import get_client
 from langgraph_sdk.client import LangGraphClient
 
+_LOOPBACK_TIMEOUT_S = 10.0
+
 
 @lru_cache(maxsize=1)
 def client() -> LangGraphClient:
@@ -35,4 +37,7 @@ def client() -> LangGraphClient:
     """
     url = os.environ.get("LANGGRAPH_API_URL", "http://localhost:8000")
     api_key = os.environ.get("LANGGRAPH_API_KEY") or None
-    return get_client(url=url, api_key=api_key)
+    # Explicit timeout: this client talks to the server it is running inside,
+    # so a wedged server would otherwise turn thread titling and the dispatch's
+    # version snapshot into an indefinite in-process hang against itself.
+    return get_client(url=url, api_key=api_key, timeout=_LOOPBACK_TIMEOUT_S)

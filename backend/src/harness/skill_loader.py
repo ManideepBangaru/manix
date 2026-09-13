@@ -152,6 +152,11 @@ class SkillBundle:
     discoverable_tools: list[StructuredTool]
 
 
+#: Root of the skills namespace inside the deepagent virtual filesystem.
+#: Absolute — see the note in ``build_skill_bundle``.
+SKILLS_VFS_ROOT = "/skills"
+
+
 class _LoadSkillArgs(BaseModel):
     pass  # discoverable load takes no args — invoking the tool is the trigger
 
@@ -166,8 +171,11 @@ def build_skill_bundle(assignments: list[tuple[LoadedSkill, str]]) -> SkillBundl
         if load_mode == "always":
             appendix_parts.append(_render_always(skill))
             for rel, content in skill.assets.items():
-                # Namespace VFS paths so multiple skills don't collide.
-                initial_files[f"skills/{skill.name}/{rel}"] = content
+                # Namespaced AND absolute. deepagents' state backend treats the
+                # virtual filesystem as absolute paths — `ls("/")` prefix-matches
+                # on "/" — so the old relative `skills/<name>/<rel>` keys were
+                # invisible to the agent even when they did load.
+                initial_files[f"{SKILLS_VFS_ROOT}/{skill.name}/{rel}"] = content
         elif load_mode == "discoverable":
             tools.append(_make_discoverable_tool(skill))
         else:

@@ -36,6 +36,7 @@ from harness.subagent_factory import (
     build_transient,
     hydrate_for_test,
     invalidate_subagent,
+    seed_files,
 )
 from harness.supervisor import invalidate_supervisor
 from harness.tools.builtin import REGISTRY
@@ -709,10 +710,17 @@ async def test_agent(request: Request) -> Response:
 
     started = time.monotonic()
     try:
-        graph = await asyncio.wait_for(build_transient(cfg), timeout=_TEST_TIMEOUT_SECONDS)
+        graph, initial_files = await asyncio.wait_for(
+            build_transient(cfg), timeout=_TEST_TIMEOUT_SECONDS
+        )
         result = await asyncio.wait_for(
             graph.ainvoke(
-                {"messages": [HumanMessage(content=body.message)]},
+                {
+                    "messages": [HumanMessage(content=body.message)],
+                    # Same seed the real dispatch uses, so the Test panel
+                    # exercises the agent the chat surface will actually build.
+                    **seed_files(initial_files),
+                },
                 config={"configurable": {"thread_id": f"test-{uuid4()}"}},
             ),
             timeout=_TEST_TIMEOUT_SECONDS,
