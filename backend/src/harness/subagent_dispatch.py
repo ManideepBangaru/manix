@@ -469,18 +469,19 @@ async def invoke_subagent(
 
     # Reasoning is read off the FINAL messages, not off the stream.
     #
-    # The first cut hooked `_drive`'s messages stream, which was wrong for a
-    # reason the spike did not reach: LangGraph's node-end emitter drops
-    # anything from a nested graph unless the stream asks for `subgraphs=True`
-    # (`if not self.subgraphs and len(ns) > 0: return`), and deepagents nests
-    # its agent loop. So the model's own message never arrived and capture was
-    # always empty — with every flag correct, which is what made it so
-    # confusing to diagnose.
+    # The first cut hooked `_drive`'s messages stream and collected nothing in
+    # production, with the flag, provider, model and transport all verified —
+    # which is what made it so confusing to diagnose. Reading here produced
+    # blocks on the very next run.
     #
-    # The subagent's final state carries every message it produced, whatever
-    # namespace produced it, so reading it here depends on nothing about
-    # streaming. ADR-0015 named this as the fallback; it should have been the
-    # first choice.
+    # **Why the stream was empty is not established.** The obvious suspect —
+    # LangGraph dropping nested-graph messages without `subgraphs=True` — did
+    # not reproduce in a spike (a one- and two-level nest both still surfaced
+    # the message at `ns=()`), so it is not recorded as the reason.
+    #
+    # What justifies reading here is that it depends on no stream semantics at
+    # all: the returned state carries every message the subagent produced, with
+    # no emitter, dedupe set or namespace gate in between.
     reasoning, seen_kinds = _reasoning_from_messages(msgs)
     log.info(
         "subagent.reasoning_captured",

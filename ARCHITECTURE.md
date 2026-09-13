@@ -2573,18 +2573,26 @@ Reasoning produced `blocks=0` on every dispatch with the flag applied, the
 model correct (`gpt-5.6-luna`) and the transport correct. The capture point was
 wrong.
 
-`_collect_reasoning` hooked `_drive`'s messages stream. LangGraph's node-end
-emitter drops anything produced inside a **nested** graph unless the stream
-asks for `subgraphs=True` — `if not self.subgraphs and len(ns) > 0: return` in
-`pregel/_messages.py` — and deepagents nests its agent loop. So the subagent
-model's own message never arrived. The ADR-0015 spike's finding was correct but
-incomplete: it proved a `nostream` model's finished message *is* emitted at node
-end, measured on a single-node graph, and so never exercised the namespace gate.
+`_collect_reasoning` hooked `_drive`'s messages stream and collected nothing.
+Reading the subagent's **final messages** instead produced `blocks=2,
+chars=819` on the next run, same agent, same model.
 
-Capture now reads the **final messages** on the subagent's returned state
-(`_reasoning_from_messages`), which carry everything it produced regardless of
-namespace and depend on nothing about streaming. ADR-0015 had listed this as the
-fallback; it should have been the first choice, and the ADR is amended to say so.
+**Why the stream path was empty is not established, and the first explanation
+given here was wrong.** It claimed LangGraph's node-end emitter drops
+nested-graph messages unless the stream asks `subgraphs=True`. A follow-up
+spike failed to reproduce that: with a one- and a two-level nest the message
+still surfaced once at `ns=()`, carried up by the outer node's own
+`on_chain_end`. The hypothesis is withdrawn rather than left standing as fact.
+
+What justifies `_reasoning_from_messages` is not a diagnosis of the stream path
+but that it does not depend on stream semantics at all: the returned state
+carries every message the subagent produced, with no emitter, dedupe set or
+namespace gate in between. ADR-0015 listed it as the fallback; it should have
+been the first choice on those grounds alone, and the ADR is amended to say so.
+
+**It also means reasoning cannot appear mid-run** — it is read when the dispatch
+ends. Consistent with store-not-stream and with `nostream`, but the panel does
+stay quiet during a long dispatch and fill in at the end.
 
 `subagent.reasoning_captured` now also logs `block_kinds` — the content-block
 types actually seen — which separates "the provider withheld the summary" from

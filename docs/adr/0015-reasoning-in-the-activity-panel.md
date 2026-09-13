@@ -1,7 +1,7 @@
 # ADR-0015 — Reasoning is durable panel content, not a live ticker
 
 **Date:** 2026-09-13
-**Status:** Accepted — spike resolved 2026-09-13, implementation in progress
+**Status:** Accepted — implemented 2026-09-13 (spike conclusion amended, see below)
 **Amends:** the "Reasoning Stream — per-agent opt-in extended thinking" plan in `DEFERRED.md`
 **Relates to:** [ADR-0001](0001-subagent-panel-narrates-how-not-what.md)
 
@@ -82,6 +82,11 @@ into `activity_log`, that is answer text and ADR-0001 forbids it.
 
 ## Spike result — resolved 2026-09-13
 
+> **Superseded in part by the amendment at the end of this section.** The
+> `nostream` findings below hold. The conclusion drawn from them — that capture
+> could therefore hook the messages stream — did not survive contact with a real
+> dispatch.
+
 **Does a `nostream`-tagged model's reasoning reach `_emit_message_chunk`?
 Yes.** The gate is open; capture stays where the ADR wanted it.
 
@@ -110,23 +115,38 @@ rather than silently emptying the panel.
    not per token — they were never really "live" in the token sense.
 2. There is therefore **no watch-it-think ticker available**, and none is
    wanted. Reasoning arrives already finished, which is exactly the shape a
-   store-not-stream design consumes. The fallback plan (move capture to the
-   messages `invoke_subagent` returns) is unnecessary.
+   store-not-stream design consumes. ~~The fallback plan (move capture to the
+   messages `invoke_subagent` returns) is unnecessary.~~ — wrong; that fallback
+   is what actually works. See the amendment below.
 
-**Amendment, 2026-09-13 (same day).** The capture point above was wrong, and
-the spike did not reach far enough to catch it. LangGraph's node-end emitter
-drops anything produced inside a **nested** graph unless the stream asks for
-`subgraphs=True` (`if not self.subgraphs and len(ns) > 0: return`), and
-deepagents nests its agent loop — so the subagent model's own message never
-reached `_emit_message_chunk` and capture was always empty, with every flag,
-provider and transport correct. The spike's finding stands (a `nostream` model's
-finished message *is* emitted at node end); it just measured a single-node graph
-and so never exercised the namespace gate.
+**Amendment, 2026-09-13 (same day).** The original capture point — hooking
+`_drive`'s messages stream — produced **zero blocks in production** on a run
+where the flag, provider, model and transport were all verified correct
+(`gpt-5.6-luna`, `use_responses_api`, `subagent.reasoning_enabled` logged).
+Reading the **final messages** on the subagent's returned state instead
+produced `blocks=2, chars=819` on the very next run, same agent, same model.
 
-Capture therefore reads the **final messages** on the subagent's returned
-state, which carry everything it produced regardless of namespace and depend on
-nothing about streaming. That was listed above as the fallback; it should have
-been the first choice.
+**Why the stream path was empty is not established.** The first explanation
+offered — that LangGraph's node-end emitter drops nested-graph messages unless
+the stream asks `subgraphs=True` (`if not self.subgraphs and len(ns) > 0:
+return`) — was a reading of the source that a follow-up spike **failed to
+reproduce**: with a one-level and a two-level nest, the message still surfaced
+once at `ns=()`, carried up by the outer node's own `on_chain_end`. That
+hypothesis is withdrawn rather than recorded here as fact.
+
+What justifies the final-state read is therefore not a diagnosis of the stream
+path but that it depends on no stream semantics at all: the subagent's returned
+state carries every message it produced, whatever namespace produced it, with
+no emitter, dedupe set or namespace gate in between. It was listed above as the
+fallback; it should have been the first choice on those grounds alone.
+
+**Consequence for the UI.** Reasoning cannot appear mid-run: it is read when
+the dispatch ends and written to `activity_log` when the node returns. That
+follows from the store-not-stream decision and from `nostream` — a subagent
+emits no token deltas by design — but it does mean the panel stays quiet during
+a long dispatch and fills in at the end. Making it incremental needs a live
+event per model call, which requires first establishing why the stream path
+carried no reasoning.
 
 ## Consequences
 
