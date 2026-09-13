@@ -56,7 +56,7 @@ graph TB
     User[Owner — solo for v1]
 
     subgraph Browser
-      UI["NextJS App Router<br/>chat (forked agent-chat-ui) + admin (CRUD)"]
+      UI["NextJS App Router<br/>chat (from scratch) + admin (CRUD)"]
     end
 
     subgraph "Backend (single Docker container)"
@@ -245,10 +245,10 @@ additionally wrapped so it `interrupt()`s before executing.
 | Config + secrets | `models` / `app_settings` tables, Fernet-encrypted keys (ADR-0009/0010) | Single source of truth, editable from the UI, no secrets on disk | `.env` files | Drifts from the DB; secrets in plaintext on disk |
 | Skills storage | DB-only — `skills.body` + `skill_assets` (ADR-0011) | No volume mounts, no filesystem/DB sync problem, works multi-replica | Folder on a mounted volume | Two sources of truth; blocks horizontal scale |
 | Memory | Standalone MCP server, own DB; extraction runs in the harness (ADR-0001/0002) | Reusable by non-harness MCP clients; no provider key crosses the MCP wire | In-process memory module | Couples memory lifecycle to the harness; OpenAI-only extraction |
-| Backend runtime | Self-hosted LangGraph Server (`langgraph build` → Docker) | `useStream`/`useThreads`/agent-chat-ui work unchanged; thread/run/checkpoint REST surface is free | Custom FastAPI | Loses SDK hooks |
+| Backend runtime | Self-hosted LangGraph Server (`langgraph build` → Docker) | `useStream`/`useThreads` work unchanged; thread/run/checkpoint REST surface is free | Custom FastAPI | Loses SDK hooks |
 | | | | LangGraph Platform managed | Vendor lock for a personal harness |
 | Control plane | Custom HTTP routes inside LangGraph Server | One service, one Postgres pool | Separate FastAPI app | Needless second service |
-| Frontend | NextJS App Router + `agent-chat-ui` (forked) | LangGraph SDK hooks work out of the box | Building chat UI from scratch | Months of work |
+| Frontend | NextJS App Router, chat UI written from scratch on `@langchain/langgraph-sdk/react` | The SDK hooks (`useStream`, `useThreads`) are the reusable part; the UI around them is this project's own | Forking `agent-chat-ui` | Its Activity Panel, HITL cards and time-travel rail would all have had to be built anyway, on top of someone else's shape |
 | Auth | None for v1; NextAuth-ready schema | Solo mode = simplest possible v1 | NextAuth from v1 | Premature, slows weekend ship |
 | Observability | LangSmith | LLM-specific tracing + eval harness | OpenTelemetry-only | Loses LLM eval surface |
 | DB | PostgreSQL 16 | Checkpoints + control plane in one engine | Splitting stores | Ops complexity for no gain |
@@ -683,7 +683,7 @@ GET    /providers                   # list of supported providers + their models
 11. Tests: happy-path per node + integration test for one full chat turn
 12. Backend Dockerfile
 13. Frontend NextJS scaffold
-14. `agent-chat-ui` integration
+14. Chat surface on `@langchain/langgraph-sdk/react`
 15. Admin pages (agents list, agent form, skills list, skill editor, settings)
 16. Time-travel right rail
 17. Inline HITL approval card
@@ -698,6 +698,38 @@ GET    /providers                   # list of supported providers + their models
 ---
 
 ## Design changelog (post-lock)
+
+### 2026-09-13 — Documentation reconciled to v1.12
+
+**Change.** Six ADRs amended (0004, 0006, 0007, 0008, 0009, 0012). This file's
+`agent-chat-ui` claim corrected. `CLAUDE.md` and `CONTEXT.md` brought to head.
+
+**Why.** Every one of these documented a decision the code had since stopped honouring — which is
+worse than no documentation, because it is trusted:
+
+- **ADR-0007** said "sub-sub-agents do not get `ask_user`". True of every helper the user configures;
+  never true of the `general-purpose` helper deepagents auto-adds with the parent's whole tool list.
+- **ADR-0008** and four separate prompt strings said the ask budget was "one batch per turn". It is
+  keyed on `call_id`, minted per plan task — a five-task plan always granted five.
+- **ADR-0009** called the model catalog "hard-enforced". It was enforced on every write path and not
+  at dispatch, so a disabled model kept answering through existing agents.
+- **ADR-0006** said extraction "runs on the memory server (OpenAI) … so it does not inflate
+  supervisor latency". It has run in the harness since v1.9; the conclusion survived but the reason
+  named was wrong.
+- **ADR-0004** described one idempotency mechanism for two source kinds, and it only worked for one.
+- **ADR-0012** rested on undocumented `__pregel_*` config propagation without saying so anywhere.
+
+**The `agent-chat-ui` correction.** Three places said the chat UI is a fork of
+`agent-chat-ui`. It never was — it is written from scratch on
+`@langchain/langgraph-sdk/react`, and shares only the hooks. The distinction matters when reading
+upstream docs or issues against this code: none of the Activity Panel, the HITL card queue, the
+route chip or the time-travel rail exists upstream, and `useStream` is the only real overlap.
+
+**Not struck from DEFERRED.md.** The legacy skills mount removal (P0.4) stays deferred: three real
+`SKILL.md` files still live under `backend/data/skills`, and the backfill precondition cannot be
+checked without the database. Key rotation, per-step subagent time travel, the RSC boundary move and
+the `@langchain/react` migration remain deferred as planned; Tailwind removal and the `md5(fact)`
+unique index joined them this pass, each with the evidence that stopped it.
 
 ### 2026-09-13 — Frontend build quality
 

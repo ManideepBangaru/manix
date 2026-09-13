@@ -2,6 +2,37 @@
 
 **Status:** accepted (v1.6 — 2026-05-23)
 
+> **Amendment (2026-09-13, v1.12) — two Consequences change.**
+>
+> 1. **"Sub-sub-agents do not get `ask_user`" is no longer universally true.**
+>    It holds for every helper the user configures and for the two baseline
+>    workers, because each of those specs sets `tools` explicitly and deepagents
+>    only falls back to the parent's list when the key is absent. It never held
+>    for the `general-purpose` helper deepagents auto-adds, which is constructed
+>    with the parent's *entire* tool list — `ask_user` included — under a
+>    one-sentence prompt and none of the strategy block. So the rule as written
+>    described the intent while the code did the opposite for exactly the helper
+>    where an under-specified sub-task lands.
+>
+>    The harness now supplies its own `general-purpose` spec (which suppresses
+>    the auto-add) and appends the strategy block to any helper that inherits
+>    tools, keyed on the same `"tools" not in spec` condition deepagents uses so
+>    the two cannot drift. A helper shares its parent's `call_id` and therefore
+>    its single batch, and its prompt says so. `tests/test_hitl_dispatch.py`
+>    drives the two-level pause/resume, since nothing in the ADR-0012 bridge is
+>    level-aware and this change makes that path likely rather than merely
+>    possible.
+>
+> 2. **"Cadence relies on the model" now has a concrete switch.** The strategy
+>    block and the router prompt used to contradict each other — "prefer not
+>    asking" against "do NOT assume defaults on the user's behalf", both
+>    unconditional, resolved arbitrarily per turn. Router rule 5 now ends an
+>    under-specified task with the marker `MISSING: <axis>, <axis>`, and the
+>    block reads it as the ask/don't-ask switch. **The phrasing is a contract
+>    between two prompts**; changing it on one side breaks the other silently.
+>    An *absent* marker means nobody checked, not that the request is complete —
+>    direct-mode turns (ADR-0014) have no router upstream and so never carry one.
+
 ## Context
 
 Subagents that needed a clarifying piece of context from the user were
