@@ -27,21 +27,25 @@ _URL = os.environ.get(
 _OWNER = "pytest-memory-server"
 
 
-def _reachable() -> bool:
+def _skip_reason() -> str | None:
+    """None when runnable. Distinguishes "no DB" from "stale schema" — the two
+    need different fixes and conflating them sends people chasing the wrong one.
+    """
     import psycopg
 
     try:
-        with psycopg.connect(_URL, connect_timeout=2) as conn:
+        conn = psycopg.connect(_URL, connect_timeout=2)
+    except Exception as exc:
+        return f"memory DB unreachable at {_URL}: {type(exc).__name__}"
+    with conn:
+        try:
             conn.execute("SELECT 1 FROM extraction_cursors LIMIT 1")
-        return True
-    except Exception:
-        return False
+        except Exception:
+            return "migration 004 not applied — run memory-server-migrate"
+    return None
 
 
-requires_db = pytest.mark.skipif(
-    not _reachable(),
-    reason="memory DB unreachable or migration 004 not applied",
-)
+requires_db = pytest.mark.skipif(_skip_reason() is not None, reason=_skip_reason() or "")
 
 
 @pytest.fixture

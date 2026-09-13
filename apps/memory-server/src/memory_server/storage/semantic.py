@@ -201,7 +201,15 @@ async def write_extraction(
     inserted: list[str] = []
     superseded: list[str] = []
     async with connection() as conn:
-        async with conn.cursor() as cur:
+        # An explicit transaction block, not the `conn.commit()` at the end
+        # that the rest of this module uses: `commit()` only makes the HAPPY
+        # path atomic. If the UPDATE below raises mid-loop, whether the inserts
+        # survive is then up to the pool's exit semantics — which is not
+        # something to leave implicit in the one function whose entire purpose
+        # is that the pair is never half-written. This rolls back on any
+        # exception and commits on clean exit.
+        async with conn.transaction():
+            cur = conn.cursor()
             for text, confidence in new_facts:
                 await cur.execute(
                     """
@@ -242,7 +250,6 @@ async def write_extraction(
                     """,
                     (owner_user_id, thread_id, last_msg_id),
                 )
-        await conn.commit()
     return inserted, superseded
 
 

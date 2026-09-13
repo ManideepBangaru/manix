@@ -728,7 +728,9 @@ contradictions".
   done up front so the write itself is dumb.
 
 **Two more, smaller but live.** `recall_facts` was unbounded while being spliced into every chitchat
-prompt; it is now capped and ordered by confidence, so truncation drops the least-certain facts. And
+prompt; it is now capped and ordered by confidence, so truncation drops the least-certain facts. That
+reorders the profile block and the `existing_facts` the extractor sees; harmless because the
+extraction prompt addresses facts by explicit `id=`, never by position. And
 seeded facts sat at 0.95 while the extraction prompts cap the model at 0.95 and supersession requires
 *strictly* greater — meaning a fresh install shipped fabricated preferences that permanently
 outranked anything the user said. The ladder is scaled (0.95/0.9/0.85 → 0.8/0.75/0.7), preserving its
