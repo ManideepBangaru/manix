@@ -810,7 +810,11 @@ describe("ask_user Q&A capture", () => {
     expect(ask.answers).toBeNull();
   });
 
-  it("recovers the questions from a cold-loaded transcript, answers unknown", () => {
+  it("does not fabricate an ask from a cold-loaded transcript", () => {
+    // `_cap_args` truncates tool args to 200 chars and an ask_user payload
+    // never fits, so a transcript-derived ask could only ever have zero
+    // questions — which rendered as an empty bordered box. It also must not
+    // fall back to a parameters row: that row is the truncated JSON.
     const t = reduceActivity(
       [
         { kind: "router_decided", ts: ts(0), mode: "delegate", rationale: "r" },
@@ -836,7 +840,7 @@ describe("ask_user Q&A capture", () => {
             {
               role: "ai",
               tool_calls: [
-                { id: "tc-9", name: "ask_user", args: { questions: [q("genre?")] } },
+                { id: "tc-9", name: "ask_user", args: '{"questions": [{"quest…' },
               ],
             },
           ],
@@ -846,11 +850,7 @@ describe("ask_user Q&A capture", () => {
       [],
     ).get("m1")!;
 
-    const [ask] = t.subagents[0].asks;
-    expect(ask.questions[0].question).toBe("genre?");
-    expect(ask.answered).toBe(true);
-    expect(ask.answers).toBeNull();
-    // ...and it is not also printed as a parameters row.
+    expect(t.subagents[0].asks).toHaveLength(0);
     expect(t.subagents[0].tools).toHaveLength(0);
   });
 });

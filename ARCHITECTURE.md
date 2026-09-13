@@ -2023,13 +2023,15 @@ No backend change.
   both call them. Three copies of the sentinels meant a backend rename could
   break the panel's skip rendering while the card kept working.
 
-**Known limit — answers are session-scoped.** The durable transcript carries
-the ask (it is the tool call's own `args`) but not the reply:
-`_project_message` strips message content on purpose. After a reload the panel
-therefore shows the questions with "answered" rather than the chosen labels.
-Making that durable needs an additive `answers` field on the `subagent_finished`
-activity-log entry — deliberately **not** done here, since it changes a durable
-checkpoint payload.
+**Known limit — the Q&A is session-scoped.** Neither half survives a reload.
+The reply was never in the transcript (`_project_message` strips message
+content on purpose), and the questions cannot be recovered from it either:
+they live in the `ask_user` tool call's `args`, and `_cap_args` truncates
+those to 200 characters — an ask_user payload never fits. A first cut did try
+that fallback and rendered an ask with zero questions as an empty bordered
+box; it is gone, along with the `ask_user` parameters row, which is the same
+truncated JSON. Live custom events are the only source. Durability belongs in
+the backend, not in a frontend salvage of a deliberately lossy projection.
 
 **Files.** `frontend/components/chat/activityReducer.ts`,
 `frontend/components/chat/useActivityStream.ts`,

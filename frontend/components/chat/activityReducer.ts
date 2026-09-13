@@ -24,11 +24,7 @@
 // Backend event shapes (mirror the Python supervisor + subagent_dispatch).
 // ---------------------------------------------------------------------------
 
-import {
-  coerceAskQuestions,
-  type AskUserAnswer,
-  type AskUserQuestion,
-} from "@/lib/control-plane";
+import type { AskUserAnswer, AskUserQuestion } from "@/lib/control-plane";
 
 export type RouterDecidedEntry = {
   kind: "router_decided";
@@ -299,8 +295,6 @@ export function reduceActivity(
   events: CustomEvent[],
 ): Map<string, ActivityTimeline> {
   const turns: DraftTurn[] = [];
-  /** Finished dispatches' transcripts — the cold-load source for asks. */
-  const transcriptByCallId = new Map<string, unknown[]>();
   let current: DraftTurn | null = null;
 
   for (const entry of log) {
@@ -369,12 +363,12 @@ export function reduceActivity(
           if (existing.tools.length === 0) {
             existing.tools = extractToolsFromTranscript(entry.transcript);
           }
-          // Asks are NOT resolved here: the live events that carry the
-          // answers are applied after this pass, and a transcript-derived ask
-          // would duplicate them (an ask's `request_id` hashes the questions,
-          // the transcript's key is the tool-call id — they never match). The
-          // transcript is kept as the cold-load fallback, consumed below.
-          transcriptByCallId.set(entry.call_id, entry.transcript);
+          // Asks are deliberately NOT recovered from the transcript. The
+          // questions live in the ask_user tool call's `args`, and
+          // `_cap_args` truncates those to 200 characters — an ask_user
+          // payload never fits, so what came back was always an ask with zero
+          // questions, rendered as an empty bordered box. Live events are the
+          // only source; durability is a backend question, not a frontend one.
           if (existing.children.length === 0) {
             existing.children = extractChildrenFromTranscript(entry.transcript);
           } else {
@@ -554,18 +548,6 @@ export function reduceActivity(
     }
   }
 
-  // Cold load: no events this session, so recover the questions from the
-  // transcript. The answers are genuinely unavailable there — the projection
-  // strips message content — so they stay `null` and the panel says
-  // "answered" rather than rendering a blank that would read as a bug.
-  for (const [callId, transcript] of transcriptByCallId) {
-    const row = findRow(callId);
-    if (!row) continue;
-    if (row.asks.length === 0) row.asks = asksFromTranscript(transcript);
-    // The dispatch got past its ask, so it was answered (or skipped).
-    for (const ask of row.asks) ask.answered = true;
-  }
-
   // Project drafts → public ActivityTimeline objects keyed by turnId.
   const out = new Map<string, ActivityTimeline>();
   for (const draft of turns) {
@@ -694,42 +676,6 @@ function extractChildrenFromTranscript(transcript: unknown[]): ChildRow[] {
   return rows;
 }
 
-/**
- * Recover ask_user batches from a finished subagent's transcript.
- *
- * Questions only: they are the tool call's own `args`, which the transcript
- * projection keeps. The answers were in the ToolMessage *content*, which it
- * deliberately does not — so they come back `null` and the panel says
- * "answered" rather than guessing.
- */
-function asksFromTranscript(transcript: unknown[]): AskRow[] {
-  const out: AskRow[] = [];
-  const seen = new Set<string>();
-  for (const raw of transcript) {
-    if (!raw || typeof raw !== "object") continue;
-    const m = raw as TranscriptMessage;
-    const kind = m.role ?? m.type;
-    if (kind !== "ai" && kind !== "AIMessage") continue;
-    for (const c of Array.isArray(m.tool_calls) ? m.tool_calls : []) {
-      if (c?.name !== ASK_USER_TOOL) continue;
-      const requestId = typeof c?.id === "string" ? c.id : `ask:${out.length}`;
-      if (seen.has(requestId)) continue;
-      seen.add(requestId);
-      out.push({
-        requestId,
-        questions: coerceAskQuestions(
-          (c?.args as { questions?: unknown } | undefined)?.questions,
-        ),
-        answers: null,
-        // Read from a completed transcript: the dispatch got past the ask, so
-        // it was answered (or skipped) one way or another.
-        answered: true,
-      });
-    }
-  }
-  return out;
-}
-
 function extractToolsFromTranscript(transcript: unknown[]): ToolChip[] {
   const chips: ToolChip[] = [];
   const seen = new Set<string>();
@@ -745,7 +691,8 @@ function extractToolsFromTranscript(transcript: unknown[]): ToolChip[] {
       if (!name) continue;
       // Delegations render as nested rows, not chips — see ChildRow.
       if (name === DELEGATION_TOOL) continue;
-      // Asks render as a Q&A block — see `asksFromTranscript`.
+      // Asks render as a Q&A block from live events, never as a chip: the
+      // capped args here are a truncated JSON string, not readable questions.
       if (name === ASK_USER_TOOL) continue;
       const key = id ?? `${name}:${chips.length}`;
       if (seen.has(key)) continue;
