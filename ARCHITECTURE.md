@@ -699,6 +699,42 @@ GET    /providers                   # list of supported providers + their models
 
 ## Design changelog (post-lock)
 
+### 2026-09-13 — One ask-user policy, enforced by a marker
+
+**Change.** The router now ends an under-specified task with `MISSING: <axis>, <axis>`, and
+`ask_user`'s strategy block reads that marker as the ask/don't-ask switch. The batch cap's prompt
+wording is corrected from "per turn" to "per task" in all four places it appeared. The
+`general-purpose` sub-agent is now harness-supplied so it receives the strategy block. `chitchat`
+is stated to ask in prose, permanently.
+
+**Why.** Three defects, one theme: the policy existed in two prompts that disagreed.
+
+- **The block contradicted the router.** `INSTRUCTION_BLOCK` said "prefer not asking — most users
+  prefer a sharp draft"; router rule 5 said "do NOT assume defaults on the user's behalf". Both are
+  reasonable, neither is conditional, and the model resolved the conflict arbitrarily per turn. The
+  marker makes the two halves complementary: with it, ask; without it, answer and state your
+  assumptions. Rule 5 previously said "state the gap plainly", which left the phrasing to the model
+  and therefore left the specialist nothing reliable to key on.
+- **The prompts named a scope the code never enforced.** The cap is keyed on `call_id`, which is
+  minted per plan task — so a five-task plan grants five budgets, not the one the prompt promised.
+  Per-task is the right behaviour (three specialists have three independent clarifications), so the
+  wording moved, not the code.
+- **`general-purpose` had the tool and none of the guidance.** deepagents auto-adds that helper with
+  the parent's *entire* tool list (`graph.py:631-635`), `ask_user` included, under a one-sentence
+  prompt. Every other helper sets `tools` explicitly and so inherits nothing. Supplying our own spec
+  suppresses the auto-add and lets `_with_ask_user_guidance` append the block to whichever helpers
+  actually inherit — keyed on the same condition deepagents uses (`"tools" not in spec`), so the two
+  cannot drift.
+
+**Verified, not assumed.** An ask from a sub-agent is an interrupt two subgraph levels below the
+supervisor, and nothing in the ADR-0012 bridge is level-aware. `test_hitl_dispatch.py` now drives
+that round trip end to end: it pauses, resumes, and the card is attributed to the *agent* rather
+than the helper (the tool stamps its payload from dispatch-scoped contextvars), which is the right
+answer for a user who has never heard of the helper. The shared `call_id` also means a helper spends
+its parent's one batch — consistent with "one batch per task".
+
+**Not done.** No hard gate on asking; `ask_user_enabled` stays the per-agent opt-out.
+
 ### 2026-09-13 — Parallel delegation becomes visible (and bounded)
 
 **Change.** `task` tool calls render as nested sub-agent rows in the Activity Panel instead of

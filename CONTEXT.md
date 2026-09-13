@@ -30,7 +30,7 @@ codebase and the UI disagree on what to call them.
 |---|---|---|---|
 | 1. Supervisor | "auto-route" | `supervisor` | Built-in, one per user |
 | 2. Your agents | **agent** | `subagent`, `agent_configs` | You create them in /agents |
-| 3. Their helpers | **sub-agent** | `sub-sub-agent`, `agent_sub_subagents` | The "Sub-agents" tab, plus two defaults |
+| 3. Their helpers | **sub-agent** | `sub-sub-agent`, `agent_sub_subagents` | The "Sub-agents" tab, plus three defaults |
 
 Both code names are *relative to the supervisor*; both UI names are relative to you. Neither is
 wrong, and renaming either now would churn a DB table and every doc. **Rule: in UI copy say "agent"
@@ -65,18 +65,22 @@ _Avoid_: calling either one "the fan-out" without saying which.
 
 A sub-agent **never inherits its parent agent's tools**. `deepagents.graph` reads `spec.get("tools")`
 whenever the key is present and only falls back to the parent's list when it is absent — and the
-harness always sets it (`tools/defaults.py` for the two baseline workers, `_merge_sub_subagents`
-for user-configured ones). So a sub-agent has exactly the builtin tools named in its own config
-and nothing else: no MCP tools, no skills, no `ask_user`.
+harness sets it for every helper but one (`tools/defaults.py` for `research-agent` and
+`summarizer`, `_merge_sub_subagents` for user-configured ones). So a sub-agent has exactly the
+builtin tools named in its own config and nothing else: no MCP tools, no skills, no `ask_user`.
 
-The one exception is the `general-purpose` sub-agent deepagents auto-adds when the list contains no
-entry by that name. It is constructed with the parent's full tool list, so it *does* carry
-`ask_user` and every MCP tool.
+**`general-purpose` is the one exception**, and the omission is deliberate. Its spec in
+`tools/defaults.py` carries no `tools` key, so it inherits the parent's entire list — MCP tools,
+skills and `ask_user` included. That is what deepagents' own auto-added `general-purpose` did
+anyway; the harness supplies its own (which suppresses the auto-add) so the inheriting helper also
+receives the ask_user strategy block, via `_with_ask_user_guidance`. Adding a `tools` key to that
+spec silently strips it back to nothing.
 
 ## Design rules (Ask-User card)
 
-- **1–3 questions per batch, one batch per dispatch.** A batch is permitted only when every question is chip-shaped (no open-ended titles/names), all questions are independent (none depends on another's answer), and all feed the same downstream decision. Don't pad — three is the ceiling, not the goal. Enforced softly by the tool description + `INSTRUCTION_BLOCK`; floored by `ASK_USER_BATCH_CAP = 1` batch per dispatch with schema-enforced 1 ≤ len(questions) ≤ 3. Defined in `backend/src/harness/tools/ask_user.py`. See [ADR-0008](docs/adr/0008-ask-user-batched-asks.md).
-- **Prefer not asking.** If the agent can produce a reasonable answer and confirm in the response, it should. The card is for the cases where a missing fact would meaningfully change the answer — not as a safety blanket.
+- **1–3 questions per batch, one batch per *task*.** The budget is scoped to a dispatch, which is one plan task — a three-specialist turn has three independent budgets. The prompts said "per turn" until v1.12, naming a scope the code never enforced. A batch is permitted only when every question is chip-shaped (no open-ended titles/names), all questions are independent (none depends on another's answer), and all feed the same downstream decision. Don't pad — three is the ceiling, not the goal. Enforced softly by the tool description + `INSTRUCTION_BLOCK`; floored by `ASK_USER_BATCH_CAP = 1` batch per dispatch with schema-enforced 1 ≤ len(questions) ≤ 3. Defined in `backend/src/harness/tools/ask_user.py`. See [ADR-0008](docs/adr/0008-ask-user-batched-asks.md).
+- **The `MISSING:` marker is the ask/don't-ask switch.** When the user leaves out a load-bearing axis, the router ends the task string with `MISSING: <axis>, <axis>` (rule 5 in `router_prompt.py`) and the specialist reads it as an instruction to ask about exactly those axes. With no marker, the agent prefers not asking: it answers and states its assumptions. This replaced a straight contradiction — the block said "prefer not asking" while the router said "do NOT assume defaults" — so the phrasing is a contract between the two prompts, not a style choice. Changing it on one side breaks the other silently.
+- **Chitchat asks in prose, never with a card.** `chitchat_node` calls a bare model with no tools at all, so the card is not available to it and giving it one would mean giving the supervisor a tool-calling loop. Small talk gets one plain-language follow-up. The chip card belongs to the specialists.
 - **Final answer must not contain a questionnaire.** If elicitation is needed, the subagent calls `ask_user`. Re-introducing the wall-of-questions pattern — or expanding batches past 3 questions, or bundling open-ended questions — requires a new ADR superseding [ADR-0007](docs/adr/0007-ask-user-hitl-via-builtin-tool.md) and [ADR-0008](docs/adr/0008-ask-user-batched-asks.md).
 - **"Other" is the escape hatch, not the default.** Options should cover ~80% of likely answers; "Other" exists for the long tail.
 

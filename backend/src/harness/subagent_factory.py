@@ -391,6 +391,7 @@ async def _compile(cfg: dict[str, Any]) -> tuple[Any, dict[str, str]]:
         # Lives in tools.ask_user.INSTRUCTION_BLOCK so the rule and the
         # tool stay co-located — change one, you'll see the other.
         instructions = f"{instructions}\n\n{ASK_USER_INSTRUCTIONS}".strip()
+        sub_subagents = _with_ask_user_guidance(sub_subagents)
 
     # Only worth saying when the agent actually has someone to delegate to.
     # `_merge_sub_subagents` always yields at least the two defaults, so this is
@@ -439,6 +440,31 @@ async def _compile(cfg: dict[str, Any]) -> tuple[Any, dict[str, str]]:
     # the graph — see `seed_files` and the note on `_attach_initial_files`'s
     # removal in the changelog.
     return graph, bundle.initial_files
+
+
+def _with_ask_user_guidance(
+    specs: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Give the ask_user strategy block to helpers that inherit the tool.
+
+    deepagents hands a helper the parent's tools only when its spec omits the
+    ``tools`` key (``spec.get("tools") if "tools" in spec else tools``,
+    deepagents/graph.py:577). Ours always sets it except for
+    ``general-purpose`` — so that is the one helper that receives ``ask_user``,
+    and until now it received the tool with none of the guidance governing it.
+
+    Returns new dicts: the caller's list is rebuilt per compile, but mutating
+    shared spec dicts in place is a landmine that only stays disarmed by
+    accident.
+    """
+    return [
+        (
+            {**spec, "system_prompt": f"{spec.get('system_prompt', '')}\n\n{ASK_USER_INSTRUCTIONS}".strip()}
+            if "tools" not in spec
+            else spec
+        )
+        for spec in specs
+    ]
 
 
 def _merge_sub_subagents(

@@ -389,3 +389,34 @@ def test_seen_set_survives_a_pause_but_not_completion() -> None:
         assert "req-1" in seen, "replayed batch should be recognised, not re-emitted"
 
     assert call_id not in _seen_request_ids, "completion clears the memo"
+
+
+# ---------------------------------------------------------------------------
+# Sub-agent (helper) inheritance of ask_user — P9.2
+# ---------------------------------------------------------------------------
+
+
+def test_only_the_tool_inheriting_helper_gets_the_block() -> None:
+    """Asserts deepagents' inheritance contract, which is what breaks on a bump.
+
+    `spec.get("tools") if "tools" in spec else tools` (deepagents/graph.py:577):
+    a helper receives the parent's tools — `ask_user` among them — exactly when
+    its spec omits the `tools` key. So the block follows the same condition. If
+    deepagents changes that rule, this test is the thing that notices.
+    """
+    from harness.subagent_factory import _with_ask_user_guidance
+    from harness.tools.defaults import default_subagents
+
+    specs = [
+        {"name": "inherits", "system_prompt": "base"},
+        {"name": "own-tools", "system_prompt": "base", "tools": []},
+    ]
+    out = _with_ask_user_guidance(specs)
+
+    assert out[0]["system_prompt"].startswith("base\n\n## Asking for clarification")
+    assert out[1]["system_prompt"] == "base"
+    # New dicts — the caller's specs are never mutated in place.
+    assert specs[0]["system_prompt"] == "base"
+
+    inheriting = [s["name"] for s in default_subagents() if "tools" not in s]
+    assert inheriting == ["general-purpose"]

@@ -125,10 +125,17 @@ everything independent stays in stage 0 and runs alongside.
 is missing an axis that would materially change the specialist's output (a \
 movie request with no genre/mood; a workout with no goal/time; a recipe with \
 no dietary constraints), you MUST NOT invent a default or instruct the \
-specialist to "just infer a varied set". State the gap plainly in the `task` \
-and let the specialist decide whether to clarify: it owns a structured \
-clarifying-question tool (`ask_user`) for exactly this. Your job is routing, \
-NOT deciding whether to clarify — flag the missing axis, don't paper over it.
+specialist to "just infer a varied set". Name the gap in the `task`, then end \
+that task string with the marker:
+
+    MISSING: <axis>, <axis>
+
+lowercase axis names, comma-separated, nothing after it. This phrasing is a \
+contract, not a style choice — the specialist reads the marker to decide \
+whether to raise its structured clarifying-question card (`ask_user`). Omit \
+the marker entirely when the request is adequately specified: a marker on \
+every task is worth the same as no marker at all. Your job is routing, NOT \
+deciding whether to clarify — flag the missing axis, don't paper over it.
 
 Each `task` string MUST be fully self-contained: the subagent does not see \
 the conversation history. Restate the user's intent and any constraints \
@@ -156,10 +163,8 @@ hook each."}}]], "rationale": "single specialist owns this"}}
 
 User: "can you recommend me some movies for tonight?"
 → {{"mode": "delegate", "stages": [[{{"agent_name": "movie-agent", "task": \
-"The user wants movie recommendations for tonight but gave NO preferences \
-(no genre, mood, era, or runtime). This is under-specified along axes that \
-would materially change what you recommend. Decide whether to clarify before \
-recommending — do NOT assume defaults on the user's behalf."}}]], "rationale": \
+"The user wants movie recommendations for tonight and gave no preferences. \
+MISSING: genre, mood, era, runtime"}}]], "rationale": \
 "single specialist owns this; ambiguity preserved for the specialist to \
 resolve (rule 5)"}}
 
@@ -254,7 +259,9 @@ You may:
   - Recall and use anything stated earlier in THIS conversation (names, \
 preferences, prior questions, prior answers) when the user asks.
   - Explain what specialists are available (if asked).
-  - Clarify ambiguous requests by asking ONE focused follow-up question.
+  - Clarify ambiguous requests by asking ONE focused follow-up question, \
+in plain prose. You have no tools — the chip-card question flow belongs to \
+the specialists, not to you. Do not describe or promise one.
 
 You may NOT:
   - Answer domain questions that a specialist should handle (movies, fitness, \

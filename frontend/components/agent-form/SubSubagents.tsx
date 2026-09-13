@@ -103,7 +103,7 @@ export function SubSubagents({ agentId }: Props) {
         <h3 style={{ margin: 0, fontSize: 14, fontWeight: 600 }}>Sub-agents</h3>
         <p style={{ margin: "3px 0 0", fontSize: 12, color: "var(--fg-subtle)" }}>
           Domain-specific helpers this agent can delegate to via the <span className="mono">task()</span> tool.
-          They run alongside the built-in defaults (<span className="mono">research-agent</span>, <span className="mono">summarizer</span>).
+          They run alongside the built-in defaults (<span className="mono">general-purpose</span>, <span className="mono">research-agent</span>, <span className="mono">summarizer</span>).
           Tool picks are limited to builtins for v1.5.
         </p>
       </header>

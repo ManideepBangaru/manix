@@ -1,7 +1,7 @@
 """Baseline sub-sub-agent defaults (per ARCHITECTURE.md).
 
-Every deepagent starts with the same two helpers: ``research-agent`` and
-``summarizer``. Since v1.5, user-configured sub-sub-agents (the
+Every deepagent starts with the same three helpers: ``general-purpose``,
+``research-agent`` and ``summarizer``. Since v1.5, user-configured sub-sub-agents (the
 ``agent_sub_subagents`` table) are layered on top of these by
 ``subagent_factory._merge_sub_subagents``; the merged list is passed to
 ``create_deep_agent(subagents=...)``.
@@ -25,6 +25,32 @@ def default_subagents() -> list[dict[str, Any]]:
     http_get = _http_get_factory({})
 
     return [
+        {
+            # deepagents auto-adds a `general-purpose` helper when the caller
+            # supplies none, handing it the parent's ENTIRE tool list —
+            # `ask_user` included — with a one-sentence prompt and none of the
+            # strategy that governs when to use it (graph.py:631-635). We
+            # supply our own instead, which suppresses the auto-add and lets
+            # `subagent_factory` append the ask_user block to it.
+            #
+            # No "tools" key, deliberately: deepagents reads
+            # `spec.get("tools") if "tools" in spec else tools`
+            # (graph.py:577), so its absence is what makes this the one helper
+            # that inherits the parent's tools. Every other entry here sets
+            # `tools` and therefore inherits nothing.
+            "name": "general-purpose",
+            "description": (
+                "Use for multi-step work that needs the same tools you have: "
+                "the helper runs it in its own context window and hands back "
+                "only the result. Good for isolating a long or noisy sub-task."
+            ),
+            "system_prompt": (
+                "You are a general-purpose helper working one sub-task handed "
+                "to you by another agent. You have the same tools it does. "
+                "Complete the sub-task and return the result — nothing else, "
+                "no preamble, no offer to continue."
+            ),
+        },
         {
             "name": "research-agent",
             "description": (
