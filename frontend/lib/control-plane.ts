@@ -49,6 +49,10 @@ export interface Agent {
   require_tool_approval: boolean;
   ask_user_enabled: boolean;
   subagent_enabled: boolean;
+  /** Extended thinking (ADR-0015). Off unless switched on. */
+  reasoning_enabled?: boolean;
+  /** Thinking-token budget; null means "enabled, provider default". */
+  reasoning_budget?: number | null;
   version: number;
   created_at: string;
   updated_at: string;
@@ -338,6 +342,10 @@ export interface ProviderInfo {
   is_default?: boolean;
   /** The install-time model preference; also listed first in `models`. */
   default_model?: string;
+  /** Whether extended thinking can be switched on for agents on this provider.
+   *  Comes from `subagent_factory.REASONING_PROVIDERS` — the same fact the
+   *  dispatch acts on, so the form cannot offer a toggle that does nothing. */
+  supports_reasoning?: boolean;
 }
 export const listProviders = () => call<ProviderInfo[]>("/providers");
 export const listBuiltinTools = () =>

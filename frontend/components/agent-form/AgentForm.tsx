@@ -20,6 +20,7 @@ import {
 } from "@/components/ui/Field";
 import { Icons } from "@/components/icons";
 import { toast } from "@/components/ui/Toast";
+import { reasoningPayload } from "./reasoning";
 import { TestPanel } from "@/components/agent-form/TestPanel";
 
 interface Props {
@@ -37,6 +38,10 @@ type Form = {
   require_tool_approval: boolean;
   ask_user_enabled: boolean;
   subagent_enabled: boolean;
+  reasoning_enabled: boolean;
+  /** Empty string = "enabled, provider default". Kept as a string because the
+   *  field is a text input and a half-typed number is not a number. */
+  reasoning_budget: string;
 };
 
 const blank: Form = {
@@ -49,6 +54,8 @@ const blank: Form = {
   require_tool_approval: false,
   ask_user_enabled: true,
   subagent_enabled: true,
+  reasoning_enabled: false,
+  reasoning_budget: "",
 };
 
 export function AgentForm({ initial, hideActions }: Props) {
@@ -103,11 +110,24 @@ export function AgentForm({ initial, hideActions }: Props) {
   async function save() {
     setSaving(true);
     try {
+      // `reasoning_budget` is a string in form state (a half-typed number is
+      // not a number); the API wants an int or null. And the flag is forced
+      // off on a provider with no mapping — otherwise switching an agent from
+      // Anthropic to Ollama leaves a toggle saved as on that does nothing at
+      // all, which is worse than it being off.
+      const payload = {
+        ...form,
+        ...reasoningPayload(
+          providers.find((p) => p.id === form.provider)?.supports_reasoning === true,
+          form.reasoning_enabled,
+          form.reasoning_budget,
+        ),
+      };
       if (initial) {
-        await updateAgent(initial.id, form);
+        await updateAgent(initial.id, payload);
         toast("Saved");
       } else {
-        const created = await createAgent(form);
+        const created = await createAgent(payload);
         toast("Created");
         router.replace(`/agents/${created.id}`);
       }
@@ -119,6 +139,13 @@ export function AgentForm({ initial, hideActions }: Props) {
   }
 
   const providerInfo = providers.find((p) => p.id === form.provider);
+  const reasoningSupported = providerInfo?.supports_reasoning === true;
+  // Anthropic rejects anything under 1024, so catch it here rather than at
+  // dispatch time on a thread the user has already started.
+  const budgetError =
+    form.reasoning_budget !== "" && Number(form.reasoning_budget) < 1024
+      ? "Minimum is 1024 tokens."
+      : null;
 
   return (
     <div>
@@ -223,7 +250,45 @@ export function AgentForm({ initial, hideActions }: Props) {
           on={form.ask_user_enabled}
           onChange={(v) => set("ask_user_enabled", v)}
         />
+        {/* Gated on the provider, from `/providers`. Offering the toggle on a
+            provider the dispatch has no mapping for would produce a switch that
+            silently does nothing — the failure mode the backend already logs as
+            `subagent.reasoning_unsupported`. */}
+        {reasoningSupported ? (
+          <Switch
+            label="Show reasoning"
+            hint="Records this agent's extended thinking and shows it, collapsed, in the Activity Panel. Costs latency and tokens on every call."
+            on={form.reasoning_enabled}
+            onChange={(v) => set("reasoning_enabled", v)}
+          />
+        ) : null}
       </div>
+
+      {reasoningSupported && form.reasoning_enabled ? (
+        <div style={{ marginTop: -4, marginBottom: 16, maxWidth: 360 }}>
+          <label style={{ display: "block", fontSize: 12.5, fontWeight: 500 }}>
+            Thinking budget
+          </label>
+          <input
+            style={{ ...inputStyle, marginTop: 6 }}
+            inputMode="numeric"
+            placeholder="Provider default"
+            value={form.reasoning_budget}
+            onChange={(e) =>
+              set("reasoning_budget", e.target.value.replace(/[^0-9]/g, ""))
+            }
+          />
+          <span style={{ display: "block", marginTop: 5, fontSize: 11.5, color: "var(--fg-subtle)" }}>
+            Tokens the model may spend thinking, before it answers. Leave blank
+            for the provider default. Minimum 1024.
+          </span>
+          {budgetError ? (
+            <span style={{ display: "block", marginTop: 4, fontSize: 11.5, color: "var(--err)" }}>
+              {budgetError}
+            </span>
+          ) : null}
+        </div>
+      ) : null}
 
       {providers.length === 0 ? (
         <div style={{ marginTop: 12, fontSize: 12.5, color: "var(--fg-subtle)" }}>
@@ -233,7 +298,11 @@ export function AgentForm({ initial, hideActions }: Props) {
 
       {!hideActions ? (
         <div style={{ display: "flex", gap: 8, paddingTop: 8 }}>
-          <button onClick={save} disabled={saving || !form.name || providers.length === 0} style={primaryBtnStyle}>
+          <button
+            onClick={save}
+            disabled={saving || !form.name || providers.length === 0 || !!budgetError}
+            style={primaryBtnStyle}
+          >
             {saving ? "Saving…" : initial ? "Save changes" : "Create"}
           </button>
           <button onClick={() => router.back()} style={ghostBtnStyle}>Cancel</button>
@@ -261,5 +330,8 @@ function toForm(a: Agent): Form {
     require_tool_approval: a.require_tool_approval,
     ask_user_enabled: a.ask_user_enabled ?? true,
     subagent_enabled: a.subagent_enabled,
+    reasoning_enabled: a.reasoning_enabled ?? false,
+    reasoning_budget:
+      typeof a.reasoning_budget === "number" ? String(a.reasoning_budget) : "",
   };
 }

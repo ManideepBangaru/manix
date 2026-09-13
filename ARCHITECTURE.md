@@ -2463,3 +2463,34 @@ the form work lands. `DEFERRED.md` records the remainder.
 
 **Classification.** Refactor — additive migration, five backend modules, four
 frontend ones.
+
+---
+
+### 2026-09-13 — Reasoning toggle in the agent form (tweak)
+
+Completes ADR-0015. `reasoning_enabled` was API-only so the capture path could
+be proven on one agent first; it now has a switch.
+
+- **"Show reasoning"** and a **thinking-budget** field, the budget shown only
+  while the switch is on. Blank budget = provider default; under 1024 is
+  refused inline with the Save button disabled, rather than failing at dispatch
+  on a thread the user has already started.
+- **Gated on `providers[].supports_reasoning`**, new on `/providers` and derived
+  from `subagent_factory.REASONING_PROVIDERS` — the same set `_apply_reasoning`
+  branches on. Restating the mapping in the frontend would let the form offer a
+  toggle the dispatch ignores, which is worse than not offering it: the UI would
+  claim a capability the run does not have. A route test asserts the two agree.
+- **The flag is forced off on save for an unsupported provider.** Switching an
+  agent from Anthropic to Ollama otherwise leaves it saved as on and silently
+  inert. The rule lives in `agent-form/reasoning.ts` — extracted so it and the
+  string-to-number budget conversion are testable without mounting the form.
+
+**Files.** `backend/src/harness/subagent_factory.py` (exported
+`REASONING_PROVIDERS`), `backend/src/harness/control_plane/settings.py`,
+`backend/tests/test_routes.py` (+2 tests, DB-gated),
+`frontend/lib/control-plane.ts`,
+`frontend/components/agent-form/AgentForm.tsx`,
+`frontend/components/agent-form/reasoning.ts` (new),
+`frontend/components/agent-form/__tests__/reasoningPayload.test.ts` (new, 4 tests).
+
+**Classification.** Tweak — one additive response field, one form section.

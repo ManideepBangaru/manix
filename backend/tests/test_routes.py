@@ -657,6 +657,71 @@ def test_list_providers_derived_from_models(client: TestClient) -> None:
         client.delete(f"/models/{mid}")
 
 
+def test_providers_report_reasoning_capability(client: TestClient) -> None:
+    """The agent form gates its "Show reasoning" toggle on this flag.
+
+    It must not drift from the mapping `_apply_reasoning` actually implements,
+    or the form offers a switch the dispatch silently ignores — which is worse
+    than not offering it, because the UI then claims a capability the run does
+    not have (ADR-0015).
+    """
+    from harness.subagent_factory import REASONING_PROVIDERS
+
+    r = client.post(
+        "/models",
+        json={"provider": "anthropic", "model": "claude-test-reasoning", "api_key": "sk-x"},
+    )
+    assert r.status_code == 201, r.text
+    mid = r.json()["id"]
+    try:
+        catalog = client.get("/providers").json()
+        assert catalog, "expected at least the provider we just added"
+        for entry in catalog:
+            assert entry["supports_reasoning"] == (entry["id"] in REASONING_PROVIDERS), entry["id"]
+    finally:
+        client.delete(f"/models/{mid}")
+
+
+def test_agent_reasoning_fields_round_trip(client: TestClient) -> None:
+    """Off by default, settable, and readable back."""
+    r = client.post(
+        "/models",
+        json={"provider": "anthropic", "model": "claude-test-rt", "api_key": "sk-x"},
+    )
+    mid = r.json()["id"]
+    aid = None
+    try:
+        r = client.post(
+            "/agents",
+            json={
+                "name": "reasoner",
+                "provider": "anthropic",
+                "model": "claude-test-rt",
+            },
+        )
+        assert r.status_code == 201, r.text
+        created = r.json()
+        aid = created["id"]
+        assert created["reasoning_enabled"] is False
+        assert created["reasoning_budget"] is None
+
+        r = client.patch(
+            f"/agents/{aid}",
+            json={"reasoning_enabled": True, "reasoning_budget": 2048},
+        )
+        assert r.status_code == 200, r.text
+        assert r.json()["reasoning_enabled"] is True
+        assert r.json()["reasoning_budget"] == 2048
+
+        # Below Anthropic's floor — rejected by the schema, not at dispatch.
+        r = client.patch(f"/agents/{aid}", json={"reasoning_budget": 16})
+        assert r.status_code == 422, r.text
+    finally:
+        if aid:
+            client.delete(f"/agents/{aid}")
+        client.delete(f"/models/{mid}")
+
+
 def test_list_builtin_tools(client: TestClient) -> None:
     r = client.get("/tools/builtin")
     assert r.status_code == 200

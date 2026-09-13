@@ -15,6 +15,7 @@ from starlette.routing import Route
 from harness import model_registry
 from harness.control_plane._helpers import current_user_id, err, ok
 from harness.db import connection, transaction
+from harness.subagent_factory import REASONING_PROVIDERS
 from harness.supervisor import invalidate_supervisor
 from harness.tools.builtin import list_builtins
 
@@ -117,6 +118,10 @@ async def list_providers(request: Request) -> Response:
     catalog = list(by_provider.values())
     for entry in catalog:
         entry["is_default"] = entry["id"] == default_provider
+        # Whether extended thinking can be switched on for agents on this
+        # provider. Read from `subagent_factory` rather than restated, so the
+        # form can never offer a toggle the dispatch would ignore (ADR-0015).
+        entry["supports_reasoning"] = entry["id"] in REASONING_PROVIDERS
         if entry["is_default"] and default_model:
             entry["default_model"] = default_model
             models_list = entry["models"]

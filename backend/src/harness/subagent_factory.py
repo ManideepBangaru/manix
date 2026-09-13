@@ -282,6 +282,12 @@ _MIN_THINKING_BUDGET = 1024
 _ANSWER_HEADROOM = 4096
 
 
+#: Providers `_apply_reasoning` has a verified mapping for. Exported so the
+#: agent form can gate its toggle on the same fact the dispatch acts on —
+#: a second copy in the frontend is a copy that drifts.
+REASONING_PROVIDERS: frozenset[str] = frozenset({"anthropic", "openai"})
+
+
 def _apply_reasoning(model: BaseChatModel, provider: str, budget: int | None) -> bool:
     """Turn on extended thinking for a model that supports it (ADR-0015).
 

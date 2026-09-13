@@ -99,7 +99,7 @@ subagent; `call_id` is already sealed deterministically into the plan.
 
 **Status.** Withdrawn by [ADR-0001](docs/adr/0001-subagent-panel-narrates-how-not-what.md). The direction was reversed: instead of plumbing live answer-tokens into the panel, subagent chat models are now tagged `nostream` so their tokens are explicitly omitted from `stream_mode="messages"`. The panel narrates the *how* (agents, stages, tool calls, timing), not the *what* (the answer). Reasoning-block streaming is the v1.5 replacement — see "Reasoning Stream" below.
 
-### ~~Reasoning Stream — per-agent opt-in extended thinking~~ — capture + rendering shipped 2026-09-13
+### ~~Reasoning Stream — per-agent opt-in extended thinking~~ — shipped 2026-09-13
 
 **Why deferred.** ADR-0001 makes the Activity Panel status-only by default. For subagents whose work is mostly model-internal (not many tool calls), the panel can feel quiet during long runs. Surfacing the model's *reasoning* (Anthropic extended-thinking blocks, OpenAI reasoning summaries — both exposed by LangChain as `content_blocks` of type `"reasoning"`) is the principled way to add liveness without re-introducing answer-text duplication. Deferred because (a) it requires per-agent opt-in (real schema + UI), (b) most subagent models don't support it, (c) it adds latency and token cost, and (d) the v1.0 fix doesn't need it.
 
@@ -113,10 +113,11 @@ configures the built model; `_collect_reasoning` captures the blocks in
 dispatch; `_dispatch_return` persists a `subagent_reasoning` activity_log
 entry; the panel renders it collapsed.
 
-**Still outstanding: the agent-form UI.** The flag is settable only through
-`PATCH /agents/<id>` for now — deliberately, so the capture path could be seen
-working on one agent before the form work landed. A toggle plus a budget
-control, gated on provider capability, is the remaining piece.
+**Agent-form UI shipped the same day.** A "Show reasoning" switch plus a
+thinking-budget field, both gated on `providers[].supports_reasoning`, which the
+`/providers` route derives from `subagent_factory.REASONING_PROVIDERS` — the
+same set `_apply_reasoning` branches on, so the form cannot offer a toggle the
+dispatch would ignore.
 
 The plan below is kept for the record; it was superseded before implementation
 (see the note under it).
