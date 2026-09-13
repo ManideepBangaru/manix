@@ -2096,3 +2096,40 @@ separate product decision.
 
 **Classification.** Refactor — four backend modules and two frontend ones, one
 additive event kind on an existing append-only channel. No migration.
+
+---
+
+### 2026-09-13 — ADR-0015 proposed: reasoning in the Activity Panel (plan only)
+
+The owner asked to see the model's own reasoning, and to see it for past
+sessions. `DEFERRED.md` already carried a plan ("Reasoning Stream"); its trigger
+has fired and two parts of it do not survive contact with what we have since
+learned.
+
+[ADR-0015](docs/adr/0015-reasoning-in-the-activity-panel.md) amends it:
+
+- **Store, don't stream.** The original design was custom events accumulated
+  into a frontend field. Those die with the browser session — the exact failure
+  the `ask_user` Q&A work hit a few hours earlier. Reasoning becomes a durable
+  `subagent_reasoning` entry in `activity_log`, written by `_dispatch_return`
+  alongside `subagent_asked_user`. Live events, if any, are liveness only.
+- **Hard 4 KB per-dispatch budget**, head-retained with a `[truncated]` marker
+  and a flag the panel can show. `activity_log` is cumulative and re-sent on
+  every `values` event; raw reasoning there would recreate exactly the cost
+  `_project_message` was written to remove. LangSmith keeps the full trace.
+- **`nostream` is an open question, not a sequencing detail.** The old plan said
+  to configure `thinking` "before applying the `nostream` tag", conflating model
+  config with a stream filter. Whether a `nostream`-tagged model's reasoning
+  blocks reach `_emit_message_chunk` is empirical, and gates implementation: a
+  one-hour spike before any schema work. If they do not arrive, capture moves to
+  the returned `AIMessage.content_blocks` in `invoke_subagent` — which suits a
+  store-not-stream design better anyway.
+
+Confirmed against the LangChain docs: Anthropic `thinking` blocks and OpenAI
+`reasoning` summaries are both normalised to a `content_blocks` entry of type
+`"reasoning"`, so the capture surface is real.
+
+**Status.** Proposed, awaiting sign-off. **No code written.**
+
+**Files.** `docs/adr/0015-reasoning-in-the-activity-panel.md` (new),
+`DEFERRED.md`.

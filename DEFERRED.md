@@ -105,9 +105,30 @@ subagent; `call_id` is already sealed deterministically into the plan.
 
 **Trigger.** Any of: dogfooding shows the panel feels too quiet for non-tool-heavy subagents; users explicitly ask to see why an agent took 30s before answering; an agent's poor decisions can only be debugged by seeing its reasoning.
 
-**Plan.** Add `reasoning_enabled bool` and `reasoning_budget int?` columns to `agent_configs`. In `subagent_factory.py`, when `reasoning_enabled`, configure the model with provider-appropriate flags (e.g. `thinking={"type": "enabled", "budget_tokens": reasoning_budget}` for Anthropic) **before** applying the `nostream` tag. Extend `_emit_message_chunk` in `subagent_dispatch.py` to detect `content_blocks` of type `"reasoning"` on streamed chunks and emit a new `subagent_reasoning_chunk` event (call_id, delta, node) via the custom-event channel. Frontend reducer adds a `reasoningPreview: string` field to `SubagentRow`; `ActivityPanel` renders it inside the existing per-row container under the tool chips, with natural-growth cap matching the previously-defined ~360px rule (re-introduce the rule in CONTEXT.md when this ships). Agent-form UI gets a toggle + budget slider gated by provider capability detection.
+**Trigger fired 2026-09-13** — the owner asked to see the model's thoughts, and
+to see them *for previous sessions*. Planned in
+[ADR-0015](docs/adr/0015-reasoning-in-the-activity-panel.md) (Proposed, awaiting
+sign-off). **Not yet implemented.**
 
-**Schema hooks.** None — additive columns on `agent_configs` only. ADR-0001 enforces that this is the *only* sanctioned path back to streaming text in the panel.
+**Plan — superseded by ADR-0015.** The original plan is kept below because its
+technical core is still right, but two parts of it are not and ADR-0015 amends
+them: it was **live-only** (custom events, which die with the browser session —
+the exact failure the `ask_user` Q&A work just hit), and it treated `nostream`
+as a sequencing detail rather than an open question about whether reasoning
+blocks survive that filter at all. ADR-0015 stores reasoning as a capped
+`activity_log` entry instead, and gates implementation on a spike of the
+`nostream` question.
+
+> ~~Add `reasoning_enabled bool` and `reasoning_budget int?` columns to `agent_configs`. In `subagent_factory.py`, when `reasoning_enabled`, configure the model with provider-appropriate flags (e.g. `thinking={"type": "enabled", "budget_tokens": reasoning_budget}` for Anthropic) **before** applying the `nostream` tag. Extend `_emit_message_chunk` in `subagent_dispatch.py` to detect `content_blocks` of type `"reasoning"` on streamed chunks and emit a new `subagent_reasoning_chunk` event (call_id, delta, node) via the custom-event channel. Frontend reducer adds a `reasoningPreview: string` field to `SubagentRow`; `ActivityPanel` renders it inside the existing per-row container under the tool chips, with natural-growth cap matching the previously-defined ~360px rule (re-introduce the rule in CONTEXT.md when this ships). Agent-form UI gets a toggle + budget slider gated by provider capability detection.~~
+
+**Confirmed since.** LangChain does normalise Anthropic `thinking` blocks and
+OpenAI `reasoning` summaries into a standard `content_blocks` entry of type
+`"reasoning"`, streamable via `stream_mode="messages"` — so the capture surface
+in the original plan is real.
+
+**Schema hooks.** Additive columns on `agent_configs` only, plus one additive
+`activity_log` event kind. ADR-0001 enforces that this is the *only* sanctioned
+path back to streaming text in the panel.
 
 ### Semantic-search-then-delegate routing
 
