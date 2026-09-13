@@ -2643,3 +2643,23 @@ nothing still unexplained. Which is why the live path is additive only.)
 `frontend/components/chat/__tests__/activityReducer.test.ts` (+3 tests).
 
 **Classification.** Tweak — one additive event on an existing channel.
+
+---
+
+### 2026-09-13 — Instrument the live event path
+
+Neither live reasoning nor live tool chips reach the panel in production, while
+a spike against the real `create_deep_agent` topology shows the messages
+channel carrying both. Source-reading has now produced two wrong explanations
+for this, so the next step is measurement rather than a third.
+
+Three things can be false independently and look identical from the UI: there
+is no `writer`; the stream yields no `messages` payloads; or payloads arrive and
+carry nothing to emit. `subagent.live_stream` now logs all three per dispatch —
+`writer_available`, `messages`, `tool_events`, `reasoning_events` — and both
+emitters return an emitted-count instead of `None` so the last two are real
+counts rather than inferences.
+
+**Files.** `backend/src/harness/subagent_dispatch.py`.
+
+**Classification.** Tweak — diagnostics only, no behaviour change.

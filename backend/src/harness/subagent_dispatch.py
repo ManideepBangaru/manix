@@ -358,6 +358,11 @@ async def invoke_subagent(
     # simply behaves as it did before.
     live_reasoning: list[str] = []
     seen_reasoning_ids: set[str] = set()
+    # Counters for one question that source-reading has repeatedly failed to
+    # answer: does anything actually reach the live path? Three things can be
+    # false independently — no writer, no message payloads, no events emitted —
+    # and they look identical from the UI.
+    stream_counts = {"messages": 0, "tool_events": 0, "reasoning_events": 0}
     # The ask_user exchanges this dispatch resolved, in order. Returned so the
     # node can persist them: the live custom events are the only other record
     # and they die with the browser session.
@@ -382,8 +387,11 @@ async def invoke_subagent(
                 payload: Any
                 mode, payload = event
                 if mode == "messages":
-                    _emit_message_chunk(writer, payload, build, call_id, seen_tool_call_ids)
-                    _emit_reasoning_chunk(
+                    stream_counts["messages"] += 1
+                    stream_counts["tool_events"] += _emit_message_chunk(
+                        writer, payload, build, call_id, seen_tool_call_ids
+                    )
+                    stream_counts["reasoning_events"] += _emit_reasoning_chunk(
                         writer, payload, build, call_id,
                         live_reasoning, seen_reasoning_ids,
                     )
@@ -496,6 +504,14 @@ async def invoke_subagent(
     # no emitter, dedupe set or namespace gate in between.
     reasoning, seen_kinds = _reasoning_from_messages(msgs)
     log.info(
+        "subagent.live_stream",
+        agent=build.name,
+        call_id=call_id,
+        writer_available=writer is not None,
+        **stream_counts,
+    )
+
+    log.info(
         "subagent.reasoning_captured",
         agent=build.name,
         call_id=call_id,
@@ -540,8 +556,12 @@ def _emit_reasoning_chunk(
     call_id: str,
     acc: list[str],
     seen_ids: set[str],
-) -> None:
+) -> int:
     """Emit reasoning as it arrives, one event per model call that produced any.
+
+    Returns how many events it emitted, for the same reason
+    `_emit_message_chunk` does: "this message had no reasoning" and "there was
+    no writer" are indistinguishable from the outside.
 
     Sends the **cumulative** list every time rather than a delta, so the event
     is idempotent and interchangeable with the durable `activity_log` entry:
@@ -552,19 +572,19 @@ def _emit_reasoning_chunk(
     stream more than once.
     """
     if writer is None or not isinstance(payload, tuple):
-        return
+        return 0
     parts = cast("tuple[Any, ...]", payload)
     if len(parts) < 1:
-        return
+        return 0
     chunk: Any = parts[0]
     mid_any: Any = getattr(chunk, "id", None)
     mid = mid_any if isinstance(mid_any, str) else None
     if mid is not None and mid in seen_ids:
-        return
+        return 0
 
     blocks, _ = _reasoning_from_messages([cast("BaseMessage", chunk)])
     if not blocks:
-        return
+        return 0
     if mid is not None:
         seen_ids.add(mid)
 
@@ -588,8 +608,9 @@ def _emit_reasoning_chunk(
                 "blocks": list(acc),
             }
         )
+        return 1
     except Exception:  # pragma: no cover - defensive
-        pass
+        return 0
 
 
 def _now_iso_dispatch() -> str:
@@ -702,19 +723,23 @@ def _emit_message_chunk(
     build: SubagentBuild,
     call_id: str,
     seen_tool_call_ids: set[str],
-) -> None:
+) -> int:
     """Translate a (chunk, metadata) tuple from astream into tool-call events.
+
+    Returns how many events it emitted, so the caller can tell "no tool calls
+    in this message" from "no writer to emit through".
 
     Per ADR-0001 the panel narrates *how*, not *what*: subagent text deltas
     are deliberately dropped. We still iterate the stream so tool calls get
     surfaced as ``subagent_tool_call`` custom events.
     """
     if writer is None or not isinstance(payload, tuple) or len(payload) < 1:
-        return
+        return 0
     chunk: Any = payload[0]
     raw_calls: Any = getattr(chunk, "tool_calls", None) or []
     if not isinstance(raw_calls, list):
-        return
+        return 0
+    emitted = 0
     for tc_any in raw_calls:
         if not isinstance(tc_any, dict):
             continue
@@ -740,8 +765,10 @@ def _emit_message_chunk(
                     "args": tc.get("args"),
                 }
             )
+            emitted += 1
         except Exception:  # pragma: no cover
             pass
+    return emitted
 
 
 # ---------------------------------------------------------------------------
