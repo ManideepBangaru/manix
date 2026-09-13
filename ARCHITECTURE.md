@@ -712,9 +712,11 @@ is stated to ask in prose, permanently.
 - **The block contradicted the router.** `INSTRUCTION_BLOCK` said "prefer not asking — most users
   prefer a sharp draft"; router rule 5 said "do NOT assume defaults on the user's behalf". Both are
   reasonable, neither is conditional, and the model resolved the conflict arbitrarily per turn. The
-  marker makes the two halves complementary: with it, ask; without it, answer and state your
-  assumptions. Rule 5 previously said "state the gap plainly", which left the phrasing to the model
-  and therefore left the specialist nothing reliable to key on.
+  marker makes the two halves complementary: with it, ask about exactly those axes; without it,
+  judge — leaning towards answering with assumptions stated. "Without it, don't ask" would have been
+  wrong: direct mode has no router upstream, so no direct turn ever carries a marker. Rule 5
+  previously said "state the gap plainly", which left the phrasing to the model and therefore left
+  the specialist nothing reliable to key on.
 - **The prompts named a scope the code never enforced.** The cap is keyed on `call_id`, which is
   minted per plan task — so a five-task plan grants five budgets, not the one the prompt promised.
   Per-task is the right behaviour (three specialists have three independent clarifications), so the

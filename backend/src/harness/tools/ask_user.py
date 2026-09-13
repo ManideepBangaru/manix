@@ -308,10 +308,15 @@ Strict rules:
 - **Ask about the flagged axes, not around them.** `MISSING: genre, mood`
   means your questions cover genre and mood — not era, not runtime, not
   whichever axis was easiest to make chips for.
-- **With no marker, prefer not asking.** Nothing flagged a gap, so produce
-  the response and state your assumptions inside it. Most users prefer a
-  sharp draft to a questionnaire. Never ask for something you can infer from
-  the conversation, from the task string, or from common sense.
+- **With no marker, use your own judgement — an absent marker is not
+  evidence the request is complete.** Nobody may have looked: when the user
+  is talking to you directly there is no router upstream to flag anything, so
+  the marker never appears no matter how under-specified the request is.
+  Ask when the request is genuinely missing an axis that would materially
+  change your output (genre vs. mood for a movie; goal vs. time for a
+  workout). Otherwise lean towards answering and stating your assumptions —
+  most users prefer a sharp draft to a questionnaire — and never ask for
+  something you can infer from the conversation, the task, or common sense.
 - **Coherence: options must actually answer the question.** Before sending,
   mentally check every question in the batch: *if a user picked exactly one
   (or several) of these chips, would that answer my question?* If not,
@@ -503,8 +508,9 @@ def build_ask_user_tool() -> BaseTool:
             "answer. "
             "CRITICAL #0 — when to ask: if your task string ends with a "
             "`MISSING: <axis>, <axis>` marker, the user left that axis out and "
-            "you SHOULD ask about exactly those axes. If it carries no marker, "
-            "prefer answering with your assumptions stated over asking. "
+            "you SHOULD ask about exactly those axes. No marker means nobody "
+            "checked — not that the request is complete — so judge for "
+            "yourself, leaning towards answering with assumptions stated. "
             "CRITICAL #1 — batch discipline: bundle 2-3 questions ONLY when "
             "all are chip-shaped, independent of each other's answers, and "
             "feed the same downstream decision. If only one question matters, "

@@ -442,6 +442,17 @@ async def _compile(cfg: dict[str, Any]) -> tuple[Any, dict[str, str]]:
     return graph, bundle.initial_files
 
 
+#: The batch budget is keyed on ``call_id``, which a helper shares with the
+#: agent that dispatched it — so the block's "one batch for the task you were
+#: given" is a layer off when the reader is a helper. Say so rather than let it
+#: burn the parent's budget believing it has its own.
+_SHARED_BUDGET_NOTE = (
+    "Your one `ask_user` batch is shared with the agent that delegated to "
+    "you — if it has already asked, yours is refused. Ask only if the "
+    "sub-task genuinely cannot be completed without it."
+)
+
+
 def _with_ask_user_guidance(
     specs: list[dict[str, Any]],
 ) -> list[dict[str, Any]]:
@@ -459,7 +470,7 @@ def _with_ask_user_guidance(
     """
     return [
         (
-            {**spec, "system_prompt": f"{spec.get('system_prompt', '')}\n\n{ASK_USER_INSTRUCTIONS}".strip()}
+            {**spec, "system_prompt": f"{spec.get('system_prompt', '')}\n\n{ASK_USER_INSTRUCTIONS}\n{_SHARED_BUDGET_NOTE}".strip()}
             if "tools" not in spec
             else spec
         )

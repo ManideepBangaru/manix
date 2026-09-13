@@ -420,3 +420,66 @@ def test_only_the_tool_inheriting_helper_gets_the_block() -> None:
 
     inheriting = [s["name"] for s in default_subagents() if "tools" not in s]
     assert inheriting == ["general-purpose"]
+
+
+def test_create_deep_agent_accepts_the_default_helper_specs() -> None:
+    """The defaults list feeds EVERY agent build, and `_compile` needs a DB.
+
+    Two things here rest on reading deepagents' source rather than on any
+    published contract: that a spec with no `tools` key inherits the parent's
+    (graph.py:577), and that supplying a `general-purpose` entry suppresses the
+    auto-added one (graph.py:600). If either changes, every dispatch breaks —
+    not just the helper — so this compiles the real thing with a fake model.
+    """
+    from deepagents import create_deep_agent
+    from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
+    from langchain_core.tools import tool
+
+    from harness.tools.defaults import default_subagents
+
+    @tool
+    def marker_tool(x: str) -> str:
+        """A tool only the parent declares."""
+        return x
+
+    graph = create_deep_agent(
+        tools=[marker_tool],
+        system_prompt="x",
+        model=GenericFakeChatModel(messages=iter([])),
+        subagents=default_subagents(),
+    )
+
+    task_tool = _tool_named(graph, "task")
+    listed = [
+        n
+        for n in ("general-purpose", "research-agent", "summarizer")
+        if f"- {n}:" in task_tool.description
+    ]
+    assert listed == ["general-purpose", "research-agent", "summarizer"]
+    # A failed suppression would leave two entries by that name.
+    assert task_tool.description.count("- general-purpose:") == 1
+
+    # And the point of the whole exercise: general-purpose alone carries the
+    # parent's tools. `marker_tool` stands in for ask_user, which cannot be
+    # used here because it would also be matched by name in the other helpers'
+    # built-in filesystem toolset.
+    by_helper = {
+        name: set(sub.nodes["tools"].bound.tools_by_name)
+        for name, sub in _subagent_graphs(task_tool).items()
+    }
+    assert "marker_tool" in by_helper["general-purpose"]
+    assert "marker_tool" not in by_helper["research-agent"]
+    assert "marker_tool" not in by_helper["summarizer"]
+
+
+def _tool_named(graph: Any, name: str) -> Any:
+    return graph.nodes["tools"].bound.tools_by_name[name]
+
+
+def _subagent_graphs(task_tool: Any) -> dict[str, Any]:
+    """The `task` tool closes over its {name: graph} map; there is no accessor."""
+    for cell in task_tool.func.__closure__ or ():
+        value = cell.cell_contents
+        if isinstance(value, dict) and "general-purpose" in value:
+            return value
+    raise AssertionError("subagent graph map not found on the task tool")
