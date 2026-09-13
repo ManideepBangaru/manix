@@ -72,6 +72,37 @@ concurrently.
 """
 
 
+#: House output format, appended to every subagent.
+#:
+#: The chat surface renders answers as GitHub-flavoured markdown — headings,
+#: tables, lists, blockquotes — and until now nothing told the models that, so
+#: a long comparison came back as an undifferentiated run of bolded lines. This
+#: says what the renderer can do; it does not say what to write.
+#:
+#: Explicitly subordinate to the agent's own system prompt. An agent authored
+#: to answer in one plain sentence, or to emit JSON, must keep doing that —
+#: this block is a default for agents that were never told, not a house style
+#: imposed over the owner's own instructions.
+OUTPUT_FORMAT_INSTRUCTIONS = """\
+## Formatting your answer
+
+Your answer is rendered as GitHub-flavoured markdown. Use it to make the shape
+of the answer visible at a glance.
+
+- More than one section? Use `##` headings. One short answer needs none.
+- Comparing three or more things on the same attributes? Use a table — it is
+  far easier to scan than the same facts repeated as prose per item.
+- Repeating the same fields per item (verdict, caveat, score)? Lead each with a
+  bold label so the labels line up down the left edge.
+- Lists for enumerations, prose for reasoning. Do not bullet a paragraph.
+- Match the formatting to the length. A one-line answer formatted into sections
+  reads as padding.
+
+If your instructions above already specify an output format, follow those
+instead — they win over everything in this section.
+"""
+
+
 @dataclass
 class _CacheEntry:
     graph: Any
@@ -398,6 +429,10 @@ async def _compile(cfg: dict[str, Any]) -> tuple[Any, dict[str, str]]:
     # effectively always on — but the guard keeps it honest if that changes.
     if sub_subagents:
         instructions = f"{instructions}\n\n{DELEGATION_INSTRUCTIONS}".strip()
+
+    # Last, so it is the nearest thing to the answer the model is about to
+    # write — and after the agent's own prompt, which it defers to explicitly.
+    instructions = f"{instructions}\n\n{OUTPUT_FORMAT_INSTRUCTIONS}".strip()
 
     # 5. Build the deepagent
     # `nostream` tag keeps subagent answer tokens out of the outer messages

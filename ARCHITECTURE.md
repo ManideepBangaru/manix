@@ -2286,3 +2286,47 @@ built. This change stops the panel implying otherwise.
 `frontend/components/chat/__tests__/askAnswer.test.ts` (+3 tests).
 
 **Classification.** Tweak — two components and a stylesheet.
+
+---
+
+### 2026-09-13 — Answers are structured, and the markdown is actually styled (tweak)
+
+A long comparison came back as an undifferentiated run of bolded lines. Two
+causes, one on each side.
+
+**The stylesheet had almost nothing in it.** `.markdown` styled paragraphs,
+lists, links, inline code and `pre` — and stopped. So:
+
+- **No heading rules at all.** An agent that structured its answer with `##`
+  got the browser default: a bold run of body text with stock margins. A
+  well-organised reply rendered as flat as a disorganised one. Now a real
+  scale, `h1`/`h2` with a hairline rule, `h4`–`h6` as small caps.
+- **`remark-gfm` has always been on, so tables parsed — and rendered with no
+  borders, padding or alignment**, which reads as broken text rather than as a
+  table. Now bordered, zebra-striped, and scrolling inside their own box so a
+  wide one cannot push the bubble sideways.
+- Blockquotes, `hr`, `del`, GFM task lists, nested-list spacing and list
+  markers: all previously browser defaults.
+- A bold lead-in at the start of a line (`**Why it fits:** …`) — how models
+  label the fields of a structured answer — gets a muted colour so the labels
+  can be skimmed down the left edge. Purely typographic, so a paragraph that
+  merely happens to start bold looks deliberate rather than wrong.
+
+**Nothing told the models any of that existed.** `OUTPUT_FORMAT_INSTRUCTIONS`
+is appended to every subagent by `build_subagent`, last, so it sits nearest the
+answer being written. It describes what the surface renders — headings for
+multi-section answers, tables for three-or-more-way comparisons, bold labels
+for repeated fields, and *match the formatting to the length* — and it does not
+prescribe tone or content.
+
+**It is explicitly subordinate to the agent's own prompt.** An agent authored to
+reply in one plain sentence, or to emit JSON, must keep doing that; the block
+says so in its own last line, and a test asserts that line exists.
+
+**Files.** `backend/src/harness/subagent_factory.py`,
+`backend/tests/test_output_format_instructions.py` (new, 3 tests),
+`frontend/app/globals.css`.
+
+**Classification.** Tweak — one prompt block and one stylesheet. No schema, no
+topology change. Note it does change every agent's output shape, which is the
+point; revert by dropping the one append line.
