@@ -42,6 +42,11 @@ def _skip_reason() -> str | None:
             conn.execute("SELECT 1 FROM extraction_cursors LIMIT 1")
         except Exception:
             return "migration 004 not applied — run memory-server-migrate"
+        found = conn.execute(
+            "SELECT 1 FROM pg_indexes WHERE indexname = 'semantic_facts_current_fact_uq'"
+        ).fetchone()
+        if found is None:
+            return "migration 005 not applied — run memory-server-migrate"
     return None
 
 
@@ -157,3 +162,80 @@ async def test_recall_is_bounded_and_confidence_ranked(pool: object) -> None:
         )
     top = await semantic.recall_facts(owner_user_id=_OWNER, scope="global", limit=2)
     assert [f.fact for f in top] == ["fact 4", "fact 3"]
+
+
+@requires_db
+async def test_a_restated_fact_is_not_duplicated(pool: object) -> None:
+    """Migration 005's partial unique index, exercised through the write path."""
+    thread_id = f"t-{uuid.uuid4().hex}"
+    first, _ = await semantic.write_extraction(
+        owner_user_id=_OWNER,
+        source=thread_source(thread_id, "m-1"),
+        new_facts=[("likes long walks", 0.7)],
+        supersedes=[],
+        thread_cursor=(thread_id, "m-1"),
+    )
+    again, _ = await semantic.write_extraction(
+        owner_user_id=_OWNER,
+        source=thread_source(thread_id, "m-2"),
+        new_facts=[("likes long walks", 0.9)],
+        supersedes=[],
+        thread_cursor=(thread_id, "m-2"),
+    )
+    # Reported as written once, stored once.
+    assert len(first) == 1 and again == []
+    current = await semantic.recall_facts(owner_user_id=_OWNER, scope="global")
+    assert [f.fact for f in current] == ["likes long walks"]
+
+
+@requires_db
+async def test_a_reasserted_preference_still_lands(pool: object) -> None:
+    """The index is partial ON PURPOSE.
+
+    like → dislike → like again is a legitimate sequence, and the third
+    assertion's tuple matches the first's. A full-history unique constraint
+    would silently drop it and leave the store holding the opposite of what
+    the user last said.
+    """
+    thread_id = f"t-{uuid.uuid4().hex}"
+    liked, _ = await semantic.write_extraction(
+        owner_user_id=_OWNER, source=thread_source(thread_id, "m-1"),
+        new_facts=[("enjoys sci-fi", 0.6)], supersedes=[],
+        thread_cursor=(thread_id, "m-1"),
+    )
+    disliked, _ = await semantic.write_extraction(
+        owner_user_id=_OWNER, source=thread_source(thread_id, "m-2"),
+        new_facts=[("does not enjoy sci-fi", 0.8)], supersedes=[(liked[0], 0)],
+        thread_cursor=(thread_id, "m-2"),
+    )
+    relike, _ = await semantic.write_extraction(
+        owner_user_id=_OWNER, source=thread_source(thread_id, "m-3"),
+        new_facts=[("enjoys sci-fi", 0.9)], supersedes=[(disliked[0], 0)],
+        thread_cursor=(thread_id, "m-3"),
+    )
+    assert len(relike) == 1, "the re-assertion must be insertable"
+    current = await semantic.recall_facts(owner_user_id=_OWNER, scope="global")
+    assert [f.fact for f in current] == ["enjoys sci-fi"]
+    assert current[0].confidence == 0.9
+
+
+@requires_db
+async def test_a_restated_fact_never_supersedes_itself(pool: object) -> None:
+    """A model can restate a fact AND ask to supersede that same fact.
+
+    Resolving the duplicate to the existing row makes winner == loser, and
+    `superseded_by = id` would drop the row out of current truth entirely.
+    """
+    thread_id = f"t-{uuid.uuid4().hex}"
+    ids, _ = await semantic.write_extraction(
+        owner_user_id=_OWNER, source=thread_source(thread_id, "m-1"),
+        new_facts=[("is vegetarian", 0.7)], supersedes=[],
+        thread_cursor=(thread_id, "m-1"),
+    )
+    await semantic.write_extraction(
+        owner_user_id=_OWNER, source=thread_source(thread_id, "m-2"),
+        new_facts=[("is vegetarian", 0.9)], supersedes=[(ids[0], 0)],
+        thread_cursor=(thread_id, "m-2"),
+    )
+    current = await semantic.recall_facts(owner_user_id=_OWNER, scope="global")
+    assert [f.fact for f in current] == ["is vegetarian"], "the fact vanished"

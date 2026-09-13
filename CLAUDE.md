@@ -165,7 +165,9 @@ don't add one. Every interrupt payload is stamped with the dispatching agent's
 Anthropic-style markdown packs: `SKILL.md` (YAML frontmatter `name` +
 `description` + `version`, then a markdown body) plus optional text assets.
 **DB-only** (ADR-0011) — body in `skills.body`, assets in `skill_assets`. No
-filesystem, no `folder_path`, no volume mount.
+filesystem, no `folder_path`, no volume mount. The pre-005 folder backfill is
+`migrations/007_skill_body_backfill.sql`; `harness.skill_import` and the
+`backend/data/skills` mount it read are gone.
 
 Two load modes per agent assignment (`agent_skills.load_mode`):
 - `always` — body appended to deepagent instructions; assets preloaded into the
@@ -234,7 +236,7 @@ exists. Flipping to multi-user is additive.
 ├─ apps/memory-server/    # standalone memory MCP service, own DB + migrations
 ├─ backend/               # Python via uv
 │  ├─ langgraph.json      # supervisor + agent graphs, control-plane http app
-│  ├─ migrations/         # 001_init … 006_model_deployment
+│  ├─ migrations/         # 001_init … 007_skill_body_backfill
 │  ├─ src/harness/
 │  │  ├─ supervisor.py            # the 6-node graph
 │  │  ├─ direct.py                # direct-to-agent graph (ADR-0014)

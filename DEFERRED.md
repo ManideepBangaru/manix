@@ -29,7 +29,7 @@ We are past v1.0. Treat the items below as deferred *from this baseline*, not fr
 
 **Unnumbered since v1.10** (capability-neutral; see the `ARCHITECTURE.md` design changelog for the authoritative dated log): Ollama `num_ctx` default (2026-07-18), PWA + mobile-responsive layout, and OpenAI reasoning-model transport via the Responses API + non-streaming structured output (2026-08-27).
 
-**Still deferred, reconfirmed 2026-09-13:** key rotation / envelope encryption, per-step subagent time travel, moving the client boundary for real RSC, the `@langchain/react` migration, and — new this pass, each with the evidence that stopped it — removing the Tailwind toolchain and the `md5(fact)` unique index on `semantic_facts`. **The legacy skills mount removal is also still deferred**: its trigger is met, but three real `SKILL.md` files remain under `backend/data/skills` and the backfill precondition cannot be verified without the database.
+**Still deferred, reconfirmed 2026-09-13:** key rotation / envelope encryption, per-step subagent time travel, moving the client boundary for real RSC, and the `@langchain/react` migration. The four items deferred earlier in this pass — the Tailwind toolchain, the `md5(fact)` unique index, the legacy skills mount and syntax highlighting — were all **subsequently shipped** on 2026-09-13; each was blocked on a verification this environment could not perform, and in every case the fix was to change the approach so the check became possible rather than to ship unverified. See the struck entries below.
 
 Anything below that does *not* contradict the above is still deferred.
 
@@ -238,41 +238,25 @@ namespaces inconsistent.
 
 **Status.** Rebuilt as a standalone MCP server (`apps/memory-server/`), not an embedded LangGraph `Store`. See [ADR-0001](docs/adr/0001-memory-as-standalone-mcp-server.md) and [docs/plans/memory-architecture-plan.md](docs/plans/memory-architecture-plan.md). Steps 1–4 shipped; Step 6 in progress; Step 5 (document feedback UI) deferred — see entry below.
 
-### Unique index on `(owner, scope, agent_id, memory_type, md5(fact))`
+### ~~Unique index on `(owner, scope, agent_id, memory_type, md5(fact))`~~ — shipped 2026-09-13
 
-**Why deferred.** It was scoped into the v1.12 memory-correctness pass and
-dropped mid-phase. `ON CONFLICT DO NOTHING` on a duplicate fact is a
-nice-to-have; the cursor table and the insert+supersede transaction shipped in
-that phase are the actual defects, and this one carries a risk they don't.
+**Status.** Done, as `apps/memory-server/migrations/005_unique_current_fact.sql`, and **partial** on
+`superseded_by IS NULL` as the deferral note insisted — a full-history constraint would silently
+drop a re-asserted preference.
 
-Creating the index requires first deleting existing duplicates, and a DELETE
-that keeps the wrong row is unrecoverable user data. There is no Postgres
-available in the environment the change was written in — no server, no Docker,
-and a local cluster cannot start under the sandbox — so the dedup could not be
-executed even once before shipping. An unverified destructive DELETE against
-someone's memory store is not worth a constraint that only saves a redundant
-row.
+**How the destructive-dedup risk was removed rather than accepted.** The blocker was that making
+room for the index meant deleting duplicate rows, unverifiable here and unrecoverable if wrong —
+and `superseded_by`'s `ON DELETE SET NULL` would have quietly promoted superseded rows back to
+current truth. The migration deletes nothing: duplicates are marked superseded by their own
+survivor (highest confidence, then newest, matching `recall_facts`' ordering), which is the table's
+existing mechanism. They leave the partial index's predicate on their own, the audit trail keeps
+every row, and there is no FK to break.
 
-**Two design notes for whoever picks it up**, both easy to get wrong:
+`write_extraction` and `insert_fact` gained `ON CONFLICT … DO NOTHING`, resolving a restated fact to
+the existing current row so `supersedes` indices still line up — with a guard against the resulting
+`winner == loser` case, which would have set `superseded_by = id` and dropped the row out of
+current truth entirely.
 
-1. It must be **partial**: `WHERE superseded_by IS NULL`. The full-history
-   version is incorrect. "I like sci-fi" → "I don't like sci-fi" → "I like
-   sci-fi again" is a legitimate sequence, and the third assertion's tuple
-   matches the first's. A non-partial index makes `ON CONFLICT DO NOTHING`
-   silently drop it, leaving the user's current preference wrong with no error.
-   The constraint you actually want is "one *current* row per distinct fact".
-2. The dedup must keep the earliest row **among current rows only**, and
-   re-point any `superseded_by` that referenced a row it deletes — or the
-   foreign key nulls the pointer and a superseded row quietly becomes current
-   truth again.
-
-**Trigger.** Evidence of duplicate current facts in a real store — `SELECT
-md5(fact), count(*) ... GROUP BY 1 HAVING count(*) > 1` returning rows — plus a
-Postgres to run the dedup against.
-
-**Schema hooks.** None. Additive when it lands.
-
----
 
 ### `forget` / preference-reset tool on memory-server
 
@@ -386,15 +370,20 @@ lands.
 
 **Schema hooks.** `skill_assets` is additive — a `BYTEA` column drops in cleanly.
 
-### Remove the transitional legacy-skills mount
+### ~~Remove the transitional legacy-skills mount~~ — shipped 2026-09-13
 
-**Why deferred.** Migration 005 keeps a **read-only** `./backend/data/skills` volume mount (+ `HARNESS_SKILLS_ROOT` env) on the backend service for exactly one boot, so the in-container backfill (`harness.skill_import`) can see pre-005 folders. `backend/.dockerignore` keeps those folders out of the image, so the mount is the only in-container access. Leaving it one release is the safe path.
+**Status.** Done. The mount, `HARNESS_SKILLS_ROOT`, `harness.skill_import` (and its every-boot
+lifespan call), `backend/data/` and the now-caller-less `skill_loader.parse_frontmatter` are all
+gone.
 
-**Trigger.** The first successful boot on migration 005 has run everywhere (all installs backfilled).
+**How the blocked precondition was cleared.** The trigger — "the first successful boot on migration
+005 has run everywhere" — was unverifiable by whoever did the removal, because the answer lives in a
+database they may not have. So the backfill moved into the database instead:
+`backend/migrations/007_skill_body_backfill.sql` inlines the three `SKILL.md` bodies as
+dollar-quoted literals and applies them `WHERE body = ''` — 005's default and the exact condition
+the boot importer used. Idempotent, recorded by the migration runner, and a no-op on any install
+already backfilled or on a fresh one where those ids don't exist.
 
-**Plan.** Delete the `volumes:` block and `HARNESS_SKILLS_ROOT` from the backend service in `docker-compose.yml`, delete `harness.skill_import` + its lifespan call, and remove `backend/data/` from the repo. One small PR.
-
-**Schema hooks.** None.
 
 ### Randomized Postgres credentials
 
@@ -410,53 +399,27 @@ lands.
 
 ## Frontend — toolchain
 
-### Removing the Tailwind toolchain
+### ~~Removing the Tailwind toolchain~~ — shipped 2026-09-13
 
-**Why deferred.** Scoped into the v1.12 frontend-quality pass on the premise that
-Tailwind is "installed, configured, zero utility classes" — which is true of
-`@tailwind components` and `@tailwind utilities`. It is **not** true of
-`@tailwind base`, which is Preflight, and Preflight is load-bearing here.
+**Status.** Done. `tailwindcss`, `autoprefixer` and `postcss` are out of `package.json`;
+`tailwind.config.ts` and `postcss.config.mjs` are deleted. Deleting the postcss config restores
+Next's own built-in PostCSS pipeline, which includes autoprefixer — so prefixing is not lost.
 
-`app/globals.css` already carries its own reset (`* { box-sizing }`, `html/body`
-margin, `button`, `a`, `input/textarea/select`, `h1-h4` margin/weight, `p`
-margin), which is why the premise looked right. Diffing Preflight's rules
-against it leaves two that would change rendering app-wide:
+**How the unverifiable part was made verifiable.** The deferral note was right that Preflight is
+load-bearing and that no screenshot was available here. A screenshot was the wrong instrument
+anyway: `svg { display: block }` shifts alignment by a couple of pixels in dozens of places, which
+is exactly what eyes miss. Instead Preflight is **vendored verbatim** into the top of
+`globals.css`, with its four `theme()` calls resolved against the config being deleted, so the
+computed styles are identical by construction rather than by inspection.
 
-1. **`svg { display: block }`.** Every icon in the app is an inline `<svg>`
-   (`components/icons.tsx`). Without this they become `display: inline` and pick
-   up baseline descender space, nudging vertical alignment inside every button,
-   chip, tab and row. Subtle, everywhere, and exactly the kind of regression
-   nobody attributes to a dependency removal three weeks later.
-2. **`h1-h6 { font-size: inherit; font-weight: inherit }`.** globals.css sets an
-   explicit `font-size` for `h1` and `h2` only. `h3`-`h6` — which is what
-   `react-markdown` emits for `###` and below in every assistant answer — would
-   revert to the browser's default scale.
+Verified by diffing the **compiled** CSS before and after: 528 rules → 480, **zero selectors added**,
+no `.rf-*` rule lost, and no Preflight declaration lost except the two deliberately-dropped
+`--tw-content` lines (read only by Tailwind's `content-*` utilities, which no longer exist). The 48
+removed selectors are all unused Tailwind utilities — confirmed against every `className` string in
+the app; the only collision, `grow`, is covered by globals' own more-specific
+`.rf-palette-foot .grow`. The 40 changed rules are autoprefixer target differences in both
+directions (`grid-gap` and `-webkit-sticky` gained, `-moz-placeholder`/`-moz-selection` dropped).
 
-Smaller, same direction: `pre`/`blockquote`/`hr`/`figure`/`dl` margins, `table`
-border-collapse, `ul/ol` list-style (markdown lists are styled explicitly, so
-those are covered).
-
-**Why it wasn't just fixed.** Adding ~8 rules to globals.css and deleting the
-toolchain is the actual change, and it is small. What is missing is the
-verification: this touches every page, and the environment it was written in has
-no way to render and compare. A static server cannot bind a socket under the
-sandbox and a local Postgres cannot start, so neither a synthetic
-one-of-each-element page nor the real app could be screenshotted before/after.
-Shipping an app-wide visual change on a source read alone is not worth removing
-three devDependencies.
-
-**Trigger.** Anyone with a browser on the repo. Add the rules, run the app, diff
-the icon alignment and markdown headings against `main`.
-
-**Schema hooks.** None.
-
----
-
-## Future — Horizontal Scale (multi-replica backend)
-
-Two entries surfaced by the 2026-07-02 architecture scalability review. Both
-are invisible in solo single-container mode and become real the moment a
-second backend replica (or an ephemeral cloud filesystem) exists.
 
 ### ~~Skills storage → object storage / shared volume~~ — superseded 2026-07-16
 

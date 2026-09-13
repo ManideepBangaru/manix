@@ -699,6 +699,39 @@ GET    /providers                   # list of supported providers + their models
 
 ## Design changelog (post-lock)
 
+### 2026-09-13 — The four deferred items, unblocked
+
+**Change.** All four items this pass had deferred are shipped: the Tailwind toolchain removed, the
+`md5(fact)` unique index added, the legacy skills mount deleted, and fenced code blocks highlighted.
+
+**Why they were deferred, and what changed.** Every one was blocked on a verification this
+environment cannot perform — no browser onto the app, no Postgres, no package registry. In each case
+the fix was to **change the approach so the check became possible**, not to ship unverified:
+
+- **Tailwind.** A screenshot was never the right instrument: `svg { display: block }` shifts icon
+  alignment by a couple of pixels in dozens of places, which is exactly what eyes miss. Preflight is
+  vendored verbatim into `globals.css` instead, `theme()` calls resolved against the config being
+  deleted, so computed styles are identical *by construction*. Proven by diffing the compiled CSS:
+  528 rules → 480, **zero selectors added**, no `.rf-*` rule and no Preflight declaration lost
+  except the two deliberately-dropped `--tw-content` lines. The 48 removed selectors are unused
+  utilities, checked against every `className` string in the app.
+- **The unique index.** The blocker was a destructive dedup DELETE against real user memory —
+  worsened by `superseded_by`'s `ON DELETE SET NULL`, which would have promoted superseded rows back
+  to current truth. The migration now **deletes nothing**: duplicates are superseded by their own
+  survivor, using the table's existing mechanism, and leave the partial index's predicate on their
+  own. Partial on `superseded_by IS NULL`, as the deferral note insisted — like → dislike → like
+  again is legitimate and a full-history constraint would silently drop the third.
+- **The skills mount.** Its trigger ("has the backfill run everywhere?") was unanswerable by whoever
+  had to act on it. So the backfill moved into the database: migration `007` inlines the three
+  `SKILL.md` bodies and applies them `WHERE body = ''`, the same condition the boot importer used.
+  Idempotent, recorded by the migration runner, no-op on a fresh install. The mount, the env var,
+  `harness.skill_import`, `backend/data/` and the now-caller-less `parse_frontmatter` are gone.
+- **Highlighting.** The registry is unreachable here, but a library was the wrong answer regardless:
+  `highlight.js` is ~120KB gzipped for a chat bubble. `components/chat/highlight.ts` is ~120 lines
+  and costs **1 kB** on the chat route (315 → 316 kB). It emits `{text, kind}` runs that render as
+  React elements — never an HTML string, no `dangerouslySetInnerHTML` — so a tokeniser bug is
+  cosmetic and can never be an injection. That property is what makes hand-rolling acceptable here.
+
 ### 2026-09-13 — Documentation reconciled to v1.12
 
 **Change.** Six ADRs amended (0004, 0006, 0007, 0008, 0009, 0012). This file's

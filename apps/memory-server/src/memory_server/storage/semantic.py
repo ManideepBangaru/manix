@@ -160,12 +160,29 @@ async def insert_fact(
                 INSERT INTO semantic_facts
                     (owner_user_id, scope, agent_id, memory_type, fact, confidence, source)
                 VALUES (%s, %s, %s, %s, %s, %s, %s)
+                ON CONFLICT (owner_user_id, scope, agent_id, memory_type, md5(fact))
+                    WHERE superseded_by IS NULL
+                    DO NOTHING
                 RETURNING id::text
                 """,
                 (owner_user_id, scope, agent_id, memory_type, fact, confidence, source),
             )
             row = await cur.fetchone()
-            assert row is not None
+            if row is None:
+                # Seeding over a store that already learned the same fact.
+                # Return the existing row rather than raising — the seed is
+                # meant to be re-runnable.
+                await cur.execute(
+                    """
+                    SELECT id::text FROM semantic_facts
+                    WHERE owner_user_id = %s AND scope = %s AND agent_id = %s
+                      AND memory_type = %s AND md5(fact) = md5(%s)
+                      AND superseded_by IS NULL
+                    """,
+                    (owner_user_id, scope, agent_id, memory_type, fact),
+                )
+                row = await cur.fetchone()
+                assert row is not None, "conflict without a conflicting row"
             await conn.commit()
             return row[0]
 
@@ -191,6 +208,11 @@ async def write_extraction(
     from the database that the caller has not already loaded. `supersedes`
     carries `(old_fact_id, index into new_facts)` pairs that already won.
 
+    A fact the store already holds as current truth is not re-inserted (the
+    partial unique index from migration 005) and does not appear in
+    `inserted_ids`, but it still occupies its position for the purposes of
+    `supersedes`, resolved to the existing row's id.
+
     `thread_cursor` is `(thread_id, last_msg_id)`, upserted in the same
     transaction — including when `new_facts` is empty, which is the common
     case and the whole reason migration 004 exists. None for the document
@@ -200,6 +222,10 @@ async def write_extraction(
     """
     inserted: list[str] = []
     superseded: list[str] = []
+    #: Positions in `inserted` that resolved to a pre-existing row rather than
+    #: a new one. Excluded from the reported ids so telemetry doesn't claim
+    #: writes that never happened.
+    duplicates: list[str] = []
     async with connection() as conn:
         # An explicit transaction block, not the `conn.commit()` at the end
         # that the rest of this module uses: `commit()` only makes the HAPPY
@@ -211,28 +237,58 @@ async def write_extraction(
         async with conn.transaction():
             cur = conn.cursor()
             for text, confidence in new_facts:
+                # ON CONFLICT against the partial unique index from migration
+                # 005 — the conflict target repeats its predicate because
+                # Postgres infers a partial index only when it does.
                 await cur.execute(
                     """
                     INSERT INTO semantic_facts
                         (owner_user_id, scope, agent_id, memory_type,
                          fact, confidence, source)
                     VALUES (%s, 'global', '*', 'semantic', %s, %s, %s)
+                    ON CONFLICT (owner_user_id, scope, agent_id, memory_type, md5(fact))
+                        WHERE superseded_by IS NULL
+                        DO NOTHING
                     RETURNING id::text
                     """,
                     (owner_user_id, text, confidence, source),
                 )
                 row = await cur.fetchone()
-                assert row is not None
+                if row is None:
+                    # The model restated a fact we already hold. Resolve to the
+                    # existing current row rather than dropping the entry:
+                    # `supersedes` indexes into this list by position, so a
+                    # short list would silently point every later judgment at
+                    # the wrong fact.
+                    await cur.execute(
+                        """
+                        SELECT id::text FROM semantic_facts
+                        WHERE owner_user_id = %s AND scope = 'global'
+                          AND agent_id = '*' AND memory_type = 'semantic'
+                          AND md5(fact) = md5(%s) AND superseded_by IS NULL
+                        """,
+                        (owner_user_id, text),
+                    )
+                    row = await cur.fetchone()
+                    assert row is not None, "conflict without a conflicting row"
+                    duplicates.append(str(row[0]))
                 inserted.append(str(row[0]))
 
             for old_id, new_index in supersedes:
+                winner = inserted[new_index]
+                if winner == old_id:
+                    # Only reachable via the duplicate path above: the model
+                    # restated a fact AND asked to supersede that same fact.
+                    # `superseded_by = id` would drop it out of current truth
+                    # entirely — the row would supersede itself into oblivion.
+                    continue
                 await cur.execute(
                     """
                     UPDATE semantic_facts
                     SET superseded_by = %s::uuid, updated_at = now()
                     WHERE id = %s::uuid AND owner_user_id = %s
                     """,
-                    (inserted[new_index], old_id, owner_user_id),
+                    (winner, old_id, owner_user_id),
                 )
                 if cur.rowcount > 0:
                     superseded.append(old_id)
@@ -250,7 +306,7 @@ async def write_extraction(
                     """,
                     (owner_user_id, thread_id, last_msg_id),
                 )
-    return inserted, superseded
+    return [i for i in inserted if i not in set(duplicates)], superseded
 
 
 async def get_thread_cursor(*, owner_user_id: str, thread_id: str) -> str | None:

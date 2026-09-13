@@ -5,6 +5,7 @@ import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { Icons } from "@/components/icons";
 import { useIsMobile } from "@/lib/useMediaQuery";
+import { tokenize } from "./highlight";
 
 export interface DisplayMessage {
   id?: string;
@@ -268,10 +269,11 @@ function autosize(el: HTMLTextAreaElement) {
  * Modern browsers imply `noopener` for `target="_blank"`, but the referrer half
  * is not implied and older engines do not imply either.
  *
- * No syntax highlighting here, deliberately. `highlight.js` and `shiki` are
- * both in the hundreds of KB for a chat bubble, and `.markdown pre` in
- * globals.css already gives code blocks their own surface. The language name
- * is surfaced instead, which is the part that carries information.
+ * Fenced blocks are highlighted by `./highlight`, which is ~120 lines and no
+ * dependency — see the note there on why not `highlight.js`. Tokens become
+ * React elements, never an HTML string, so a tokeniser bug is cosmetic and
+ * can never be an injection. Inline code is left alone: colouring a
+ * three-character `foo` mid-sentence is noise.
  */
 const MD_COMPONENTS = {
   a: ({ href, children }: { href?: string; children?: ReactNode }) => (
@@ -280,10 +282,23 @@ const MD_COMPONENTS = {
     </a>
   ),
   code: ({ className, children }: { className?: string; children?: ReactNode }) => {
-    const lang = /language-(\w+)/.exec(className ?? "")?.[1];
+    const lang = /language-([\w+#-]+)/.exec(className ?? "")?.[1];
+    // No language fence, or content that isn't a plain string (shouldn't
+    // happen, but `children` is typed loosely): render unchanged.
+    if (!lang || typeof children !== "string") {
+      return <code className={className}>{children}</code>;
+    }
     return (
       <code className={className} data-lang={lang}>
-        {children}
+        {tokenize(children, lang).map((t, i) =>
+          t.kind === "plain" ? (
+            t.text
+          ) : (
+            <span key={i} data-tok={t.kind}>
+              {t.text}
+            </span>
+          ),
+        )}
       </code>
     );
   },
