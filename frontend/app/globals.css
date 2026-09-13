@@ -995,8 +995,61 @@ kbd {
   position: absolute; bottom: calc(100% + 8px); left: 0; z-index: 40;
   min-width: 264px; max-width: 360px; max-height: 320px; overflow-y: auto;
   padding: 5px; border-radius: 12px;
-  background: var(--bg-raised); border: 1px solid var(--line);
+  /* Was `var(--bg-raised)`, which is defined nowhere — so it resolved to the
+   * initial value, i.e. transparent. The menu had a border and a shadow around
+   * a see-through body, and the composer's placeholder and the page behind it
+   * read straight through. `--bg-elev` is this theme's raised surface. */
+  background: var(--bg-elev);
+  border: 1px solid var(--line);
   box-shadow: 0 12px 32px rgb(0 0 0 / .28);
+
+  /* Opens upward out of the chip, so it grows from its own bottom-left corner
+   * rather than appearing whole. Closed state lives here and `[data-open]`
+   * overrides it, which is what lets one transition run both ways. */
+  transform-origin: bottom left;
+  opacity: 0;
+  transform: translateY(6px) scale(.96);
+  visibility: hidden;
+  transition:
+    opacity .15s ease,
+    transform .2s cubic-bezier(.2, .9, .3, 1.25),
+    /* Held until the fade finishes, or the menu would vanish mid-animation. */
+    visibility 0s linear .2s;
+}
+.rf-route-menu[data-open] {
+  opacity: 1;
+  transform: translateY(0) scale(1);
+  visibility: visible;
+  transition:
+    opacity .15s ease,
+    transform .2s cubic-bezier(.2, .9, .3, 1.25),
+    visibility 0s;
+}
+/* The items rise in just behind the panel. Capped at six: past that the last
+ * row would still be arriving after the menu had visibly settled. */
+.rf-route-menu[data-open] .rf-route-item {
+  animation: rf-route-item-in .22s ease both;
+}
+.rf-route-menu[data-open] .rf-route-item:nth-child(1) { animation-delay: .02s; }
+.rf-route-menu[data-open] .rf-route-item:nth-child(2) { animation-delay: .05s; }
+.rf-route-menu[data-open] .rf-route-item:nth-child(3) { animation-delay: .08s; }
+.rf-route-menu[data-open] .rf-route-item:nth-child(4) { animation-delay: .11s; }
+.rf-route-menu[data-open] .rf-route-item:nth-child(5) { animation-delay: .13s; }
+.rf-route-menu[data-open] .rf-route-item:nth-child(n+6) { animation-delay: .15s; }
+@keyframes rf-route-item-in {
+  from { opacity: 0; transform: translateY(4px); }
+  to { opacity: 1; transform: none; }
+}
+.rf-route-chip svg:last-child {
+  transition: transform .2s cubic-bezier(.2, .9, .3, 1.25);
+}
+.rf-route-chip[aria-expanded="true"] svg:last-child { transform: rotate(180deg); }
+
+@media (prefers-reduced-motion: reduce) {
+  .rf-route-menu,
+  .rf-route-menu[data-open] { transition: opacity .01s, visibility 0s; transform: none; }
+  .rf-route-menu[data-open] .rf-route-item { animation: none; }
+  .rf-route-chip svg:last-child { transition: none; }
 }
 .rf-route-item {
   display: flex; flex-direction: column; gap: 2px; width: 100%;

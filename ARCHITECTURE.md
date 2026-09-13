@@ -2330,3 +2330,38 @@ says so in its own last line, and a test asserts that line exists.
 **Classification.** Tweak — one prompt block and one stylesheet. No schema, no
 topology change. Note it does change every agent's output shape, which is the
 point; revert by dropping the one append line.
+
+---
+
+### 2026-09-13 — The route menu was transparent; now it pops (tweak)
+
+The route chip's dropdown rendered see-through: a border and a drop shadow
+around nothing, with the composer's placeholder and the page behind it reading
+straight through the options.
+
+**Cause: `background: var(--bg-raised)` — and `--bg-raised` is defined
+nowhere.** An undefined custom property with no fallback resolves to the
+property's initial value, which for `background-color` is `transparent`. It
+looked like a z-index problem and was not one. Now `var(--bg-elev)`, this
+theme's raised surface, the same one the composer and the activity rows use.
+Checked the rest of the stylesheet for other orphaned variables: this was the
+only one.
+
+**And it now animates, both ways.** The menu is always mounted and toggled by a
+`data-open` attribute rather than conditionally rendered. Conditional rendering
+buys an entry animation and an instant, jarring close — unless you hold a second
+piece of state open purely to run the exit. One CSS transition handles both
+instead: opacity plus a scale from `transform-origin: bottom left`, so it grows
+out of the chip it belongs to rather than appearing whole. `visibility` carries
+the closed state, which keeps the items out of the tab order and the
+accessibility tree without `inert`, and its transition is delayed by the
+duration of the fade so the menu does not vanish mid-animation. The items rise
+in behind the panel on a capped stagger, and the chevron rotates.
+
+`prefers-reduced-motion` drops all of it to a near-instant opacity change.
+
+**Files.** `frontend/app/globals.css`,
+`frontend/components/chat/RouteChip.tsx`,
+`frontend/components/chat/__tests__/RouteChip.test.tsx` (new, 5 tests).
+
+**Classification.** Tweak — one component and a stylesheet.

@@ -67,8 +67,13 @@ export function RouteChip({ value, options, onChange, locked }: Props) {
         {locked ? null : <Icons.ChevronD size={11} />}
       </button>
 
-      {open ? (
-        <div className="rf-route-menu" role="listbox">
+      {/* Always mounted, toggled by `data-open`, so the menu can animate in BOTH
+          directions off one CSS transition. Conditional rendering gives you an
+          entry animation and an instant, jarring close, or a second piece of
+          state to hold the exit open. `visibility` carries the closed state, so
+          the items stay out of the tab order and the accessibility tree
+          without `inert`. */}
+      <div className="rf-route-menu" role="listbox" data-open={open ? "" : undefined}>
           <button
             type="button"
             role="option"
@@ -107,8 +112,7 @@ export function RouteChip({ value, options, onChange, locked }: Props) {
               {o.description ? <span className="sub">{o.description}</span> : null}
             </button>
           ))}
-        </div>
-      ) : null}
+      </div>
     </div>
   );
 }
