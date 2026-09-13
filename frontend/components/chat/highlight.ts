@@ -82,6 +82,23 @@ export function grammarFor(lang: string | undefined): Grammar | null {
   return GRAMMARS[ALIASES[key] ?? key] ?? null;
 }
 
+/** Compiled patterns, one per grammar. `tokenize` runs on every render of a
+ *  streaming answer, and rebuilding a regex per frame per code block is the
+ *  same shape of waste as the markdown typewriter that was deleted in v1.12. */
+const PATTERNS = new WeakMap<Grammar, RegExp>();
+
+function patternFor(g: Grammar): RegExp {
+  let re = PATTERNS.get(g);
+  if (!re) {
+    re = buildPattern(g);
+    PATTERNS.set(g, re);
+  }
+  // `g`-flagged regexes carry `lastIndex` between uses; a shared instance must
+  // be rewound or the second block in a document starts mid-way through.
+  re.lastIndex = 0;
+  return re;
+}
+
 function buildPattern(g: Grammar): RegExp {
   const parts: string[] = [];
   // Comments and strings first: whichever matches at a position wins, and
@@ -116,7 +133,7 @@ export function tokenize(code: string, lang: string | undefined): Token[] {
   const g = grammarFor(lang);
   if (!g) return code ? [{ text: code, kind: "plain" }] : [];
 
-  const re = buildPattern(g);
+  const re = patternFor(g);
   const out: Token[] = [];
   let last = 0;
   for (let m = re.exec(code); m !== null; m = re.exec(code)) {

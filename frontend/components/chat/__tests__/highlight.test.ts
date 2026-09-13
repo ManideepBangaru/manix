@@ -50,3 +50,16 @@ describe("tokenize", () => {
     expect(tokenize("", "ts")).toEqual([]);
   });
 });
+
+describe("the shared compiled pattern", () => {
+  it("does not carry lastIndex between calls", () => {
+    // The regex is memoised per grammar and `g`-flagged, so a second block in
+    // the same document would otherwise start scanning from wherever the first
+    // one stopped — silently losing highlighting on everything before that.
+    const src = `const a = "one";`;
+    const first = tokenize(src, "ts");
+    const second = tokenize(src, "ts");
+    expect(second).toEqual(first);
+    expect(kinds(second, "keyword")).toEqual(["const"]);
+  });
+});

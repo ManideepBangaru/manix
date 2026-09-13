@@ -224,8 +224,12 @@ async def write_extraction(
     superseded: list[str] = []
     #: Positions in `inserted` that resolved to a pre-existing row rather than
     #: a new one. Excluded from the reported ids so telemetry doesn't claim
-    #: writes that never happened.
-    duplicates: list[str] = []
+    #: writes that never happened. Tracked by POSITION, not by id: a batch
+    #: restating the same new fact twice writes it once and resolves the second
+    #: entry to the row just written, and filtering by id would then drop that
+    #: id from `inserted_ids` entirely — reporting zero writes for a row that
+    #: exists.
+    duplicate_positions: set[int] = set()
     async with connection() as conn:
         # An explicit transaction block, not the `conn.commit()` at the end
         # that the rest of this module uses: `commit()` only makes the HAPPY
@@ -271,7 +275,7 @@ async def write_extraction(
                     )
                     row = await cur.fetchone()
                     assert row is not None, "conflict without a conflicting row"
-                    duplicates.append(str(row[0]))
+                    duplicate_positions.add(len(inserted))
                 inserted.append(str(row[0]))
 
             for old_id, new_index in supersedes:
@@ -306,7 +310,10 @@ async def write_extraction(
                     """,
                     (owner_user_id, thread_id, last_msg_id),
                 )
-    return [i for i in inserted if i not in set(duplicates)], superseded
+    return (
+        [i for n, i in enumerate(inserted) if n not in duplicate_positions],
+        superseded,
+    )
 
 
 async def get_thread_cursor(*, owner_user_id: str, thread_id: str) -> str | None:

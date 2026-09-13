@@ -239,3 +239,24 @@ async def test_a_restated_fact_never_supersedes_itself(pool: object) -> None:
     )
     current = await semantic.recall_facts(owner_user_id=_OWNER, scope="global")
     assert [f.fact for f in current] == ["is vegetarian"], "the fact vanished"
+
+
+@requires_db
+async def test_the_same_new_fact_twice_in_one_batch(pool: object) -> None:
+    """The second entry conflicts with the row the FIRST entry just wrote.
+
+    Tracking duplicates by row id rather than by position meant that id was
+    then filtered out of `inserted_ids` — reporting zero writes for a row that
+    demonstrably exists.
+    """
+    thread_id = f"t-{uuid.uuid4().hex}"
+    inserted, _ = await semantic.write_extraction(
+        owner_user_id=_OWNER,
+        source=thread_source(thread_id, "m-1"),
+        new_facts=[("drinks oat milk", 0.5), ("drinks oat milk", 0.9)],
+        supersedes=[],
+        thread_cursor=(thread_id, "m-1"),
+    )
+    current = await semantic.recall_facts(owner_user_id=_OWNER, scope="global")
+    assert [f.fact for f in current] == ["drinks oat milk"]
+    assert inserted == [current[0].id], "the write happened; report it once"
