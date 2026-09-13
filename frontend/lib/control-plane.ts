@@ -71,6 +71,13 @@ export interface TestAgentRequest {
   system_prompt: string;
   message: string;
 }
+// The ask-user wire contract. Canonical here rather than in the card that
+// renders it: this is the lower layer, `TestAgentResponse` below carries the
+// payload, and there used to be a second copy in `AskUserCard.tsx` that had
+// already drifted — this one was missing `call_id`, the field `TestPanel`
+// passes straight through to the card. Structurally compatible only because
+// the field is optional.
+// Backend contract: `backend/src/harness/tools/ask_user.py` module docstring.
 export interface AskUserOption {
   id: string;
   label: string;
@@ -82,14 +89,38 @@ export interface AskUserQuestion {
   allow_other: boolean;
   multi_select: boolean;
 }
+
+/** Batched payload (ADR-0008) — a length-1 batch is the old single card. */
 export interface AskUserPayload {
   type: "ask_user";
   request_id: string;
   agent: string;
   agent_id: string;
+  /** Dispatch that raised this ask, stamped by `subagent_dispatch._tag_payload`.
+   *  `request_id` hashes only the questions, so two agents asking the same
+   *  thing collide; `call_id` is unique per dispatch. */
+  call_id?: string;
   questions: AskUserQuestion[];
   rationale?: string;
 }
+
+/** Pre-batch payload shape (ADR-0007). Only ever seen when the backend is
+ * older than this bundle — rendered as a "restart required" notice, never
+ * as an interactive card (its resume contract differs). */
+export interface AskUserPayloadV1 {
+  type: "ask_user";
+  request_id: string;
+  agent: string;
+  agent_id: string;
+  question: string;
+  options: AskUserOption[];
+  allow_other: boolean;
+  multi_select: boolean;
+  rationale?: string;
+}
+
+export type AskUserAnswer = { selected: string[]; other?: string };
+export type AskUserResume = { answers: AskUserAnswer[] };
 export type TestAgentResponse =
   | { kind: "content"; content: string; elapsed_ms: number }
   | { kind: "ask_user"; payload: AskUserPayload; elapsed_ms: number }
@@ -288,11 +319,6 @@ export const updateModel = (
 ) => call<ModelEntry>(`/models/${id}`, { method: "PATCH", body: JSON.stringify(body) });
 export const deleteModel = (id: string) =>
   call<{ deleted: string }>(`/models/${id}`, { method: "DELETE" });
-export const setProviderKey = (provider: string, apiKey: string) =>
-  call<{ provider: string; updated: number }>(
-    `/providers/${encodeURIComponent(provider)}/key`,
-    { method: "PUT", body: JSON.stringify({ api_key: apiKey }) },
-  );
 
 // Verify a provider/model/key live before saving (test-before-save).
 export interface ProbeResult {
@@ -329,10 +355,6 @@ export interface ThreadSummary {
 export const listThreads = () => call<ThreadSummary[]>("/harness/threads");
 export const deleteThread = (threadId: string) =>
   call<{ deleted: string; cascaded: string[] }>(`/harness/threads/${threadId}`, { method: "DELETE" });
-export const threadHistory = (threadId: string) =>
-  call<Array<{ checkpoint_id: string | null; messages: { type: string; content: string }[]; created_at?: string; next: string[] }>>(
-    `/harness/threads/${threadId}/history`,
-  );
 
 // Branching/time-travel is now driven entirely by the LangGraph SDK's
 // `useStream({ fetchStateHistory: true })` + `getMessagesMetadata()` +

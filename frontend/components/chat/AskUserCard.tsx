@@ -1,52 +1,25 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Icons } from "@/components/icons";
+import type {
+  AskUserAnswer,
+  AskUserPayload,
+  AskUserQuestion,
+  AskUserResume,
+} from "@/lib/control-plane";
 
-export interface AskUserOption {
-  id: string;
-  label: string;
-  value: string;
-}
-
-export interface AskUserQuestion {
-  question: string;
-  options: AskUserOption[];
-  allow_other: boolean;
-  multi_select: boolean;
-}
-
-/** Batched payload (ADR-0008) — a length-1 batch is the old single card. */
-export interface AskUserPayload {
-  type: "ask_user";
-  request_id: string;
-  agent: string;
-  agent_id: string;
-  /** Dispatch that raised this ask, stamped by `subagent_dispatch._tag_payload`.
-   *  `request_id` hashes only the questions, so two agents asking the same
-   *  thing collide; `call_id` is unique per dispatch. */
-  call_id?: string;
-  questions: AskUserQuestion[];
-  rationale?: string;
-}
-
-/** Pre-batch payload shape (ADR-0007). Only ever seen when the backend is
- * older than this bundle — rendered as a "restart required" notice, never
- * as an interactive card (its resume contract differs). */
-export interface AskUserPayloadV1 {
-  type: "ask_user";
-  request_id: string;
-  agent: string;
-  agent_id: string;
-  question: string;
-  options: AskUserOption[];
-  allow_other: boolean;
-  multi_select: boolean;
-  rationale?: string;
-}
-
-export type AskUserAnswer = { selected: string[]; other?: string };
-export type AskUserResume = { answers: AskUserAnswer[] };
+// Re-exported so the existing `./AskUserCard` import sites keep working. The
+// definitions live in lib/control-plane.ts — see the note there on the copy
+// that had already drifted.
+export type {
+  AskUserOption,
+  AskUserQuestion,
+  AskUserPayload,
+  AskUserPayloadV1,
+  AskUserAnswer,
+  AskUserResume,
+} from "@/lib/control-plane";
 
 interface Props {
   payload: AskUserPayload;
@@ -102,6 +75,7 @@ function toAnswer(s: QState): AskUserAnswer {
 export function AskUserCard({ payload, onResume, preview, resumeFailed }: Props) {
   const questions = payload.questions;
   const single = questions.length === 1;
+  const cardRef = useRef<HTMLDivElement>(null);
   const [states, setStates] = useState<QState[]>(() =>
     questions.map(freshQState),
   );
@@ -208,6 +182,52 @@ export function AskUserCard({ payload, onResume, preview, resumeFailed }: Props)
     patch(qi, (s) => (s.skipped ? { ...s, skipped: false } : next));
   }
 
+  // The card advertises `A B C to pick · Esc to skip` and, until now, only
+  // Escape-inside-the-Other-field existed — the letters did nothing at all.
+  // Same class of problem as the inert route chip: the UI taught people it
+  // lies. Single-question cards only, which is where the hint is rendered.
+  //
+  // Registered on the document rather than the card because the card is not
+  // reliably focused: the composer disables in the same commit that mounts
+  // this, so focus falls to <body>. The mount-focus effect below fixes that
+  // for screen readers, but a document listener is what makes the keys work
+  // even if focus has wandered.
+  useEffect(() => {
+    if (!single || busy || preview) return;
+    function onKey(e: KeyboardEvent) {
+      if (e.metaKey || e.ctrlKey || e.altKey) return;
+      const el = e.target as HTMLElement | null;
+      // The Other field owns its own keys — it has its own Escape handler.
+      const tag = el?.tagName;
+      if (tag === "INPUT" || tag === "TEXTAREA" || el?.isContentEditable) return;
+      if (e.key === "Escape") {
+        e.preventDefault();
+        skipQuestion(0);
+        return;
+      }
+      const i = e.key.toLowerCase().charCodeAt(0) - 97;
+      const option = i >= 0 && i < 3 ? questions[0].options[i] : undefined;
+      if (e.key.length === 1 && option) {
+        e.preventDefault();
+        toggle(0, option.id);
+      }
+    }
+    document.addEventListener("keydown", onKey);
+    return () => document.removeEventListener("keydown", onKey);
+    // No dependency array on purpose: `toggle` and `skipQuestion` close over
+    // `states`, and a stale listener would submit the wrong answer. Re-binding
+    // one document listener per render is cheaper than the bug.
+  });
+
+  // Move focus onto the card when it appears. Without this the interrupt lands
+  // with focus on <body> — the composer disables in the same commit — so a
+  // screen-reader user is given no indication anything happened, and Tab
+  // restarts from the top of the page.
+  useEffect(() => {
+    if (preview) return;
+    cardRef.current?.focus();
+  }, [preview, payload.request_id]);
+
   function submitOtherSingle(qi: number) {
     const s = states[qi];
     const text = s.otherText.trim();
@@ -224,7 +244,13 @@ export function AskUserCard({ payload, onResume, preview, resumeFailed }: Props)
   const selectedTotal = states.reduce((n, s) => n + s.selected.length, 0);
 
   return (
-    <div className="rf-askuser slide-up">
+    <div
+      className="rf-askuser slide-up"
+      ref={cardRef}
+      tabIndex={-1}
+      role="group"
+      aria-label={`Question from ${payload.agent}`}
+    >
       <div className="rf-askuser-head">
         <span className="rf-askuser-glyph"><Icons.Sparkle size={15} /></span>
         <div style={{ minWidth: 0, flex: 1 }}>
@@ -419,8 +445,8 @@ export function AskUserCard({ payload, onResume, preview, resumeFailed }: Props)
           </span>
         ) : single ? (
           <span className="hint">
-            {questions[0].options.slice(0, 3).map((_, i) => (
-              <kbd key={i}>{String.fromCharCode(65 + i)}</kbd>
+            {questions[0].options.slice(0, 3).map((o, i) => (
+              <kbd key={o.id}>{String.fromCharCode(65 + i)}</kbd>
             ))}
             {" "}to pick · <kbd>Esc</kbd> to skip
           </span>

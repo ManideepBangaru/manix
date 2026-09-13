@@ -699,6 +699,51 @@ GET    /providers                   # list of supported providers + their models
 
 ## Design changelog (post-lock)
 
+### 2026-09-13 — Frontend build quality
+
+**Change.** `Chat.tsx` 900 → 690 lines: six presentational components to `ChatChrome.tsx`, the
+interrupt guards to `interrupts.ts`, queue selection to `useInterruptQueue.ts`. One definition of the
+ask-user payload. Dead modules deleted. `useList` replaces four hand-rolled fetch blocks. A11y:
+the keyboard shortcuts the ask card advertises now exist, the sidebar's delete button is no longer
+nested inside its link, the modal traps focus, the transcript is a `role="log"`. Service worker
+never-caches same-origin API paths. Markdown links get `rel="noopener noreferrer"`.
+
+**Why.** Mostly ordinary cleanup, but four were real defects rather than tidiness:
+
+- **`<button>` inside `<Link>`** in the thread sidebar. Interactive inside interactive is invalid
+  HTML: the delete control was not reachable as a button by keyboard or screen reader, and every
+  handler carried `preventDefault` + `stopPropagation` to stop the row navigating — which is the tell
+  that someone hit this and patched the symptom. The link is now a stretched overlay sibling.
+- **The ask card advertised `A B C to pick · Esc to skip`** and only Escape-inside-the-Other-field
+  existed. Same class of problem as the inert route chip: a UI that teaches people it lies.
+- **Toasts raised before `ToastHost` mounted vanished.** `toast()` fired into `pushExternal?.()` — a
+  failed fetch in a page's first effect showed the user nothing at all.
+- **The service worker's never-cache rule matched on origin only.** True today because the backend is
+  a different host under compose; false the moment this sits behind a reverse proxy serving the API
+  from the same host, at which point streamed runs become eligible for `defaultCache`. Silent, and
+  reads as a stale UI rather than as a caching bug.
+
+Also `useMemo(() => new Date(), [threads])`, which is not a clock — "now" only moved when the thread
+list changed, so a sidebar left open for an hour still said "2m ago".
+
+**Two items deliberately not done**, both from the phase plan:
+
+- **Removing the Tailwind toolchain.** The premise ("zero utility classes") is true of `utilities`
+  and `components` but not of `base`, which is Preflight. Diffing Preflight against globals.css's own
+  reset leaves `svg { display: block }` — every icon in the app is an inline SVG, and losing it nudges
+  vertical alignment inside every button and chip — and `h3`-`h6` font-size, which is what markdown
+  emits for `###` and below. The fix is ~8 CSS rules; the missing part is verification, and this
+  environment cannot render the app or a synthetic page to compare. Deferred with the diff.
+- **Syntax highlighting in chat bubbles.** `highlight.js` and `shiki` are both hundreds of KB for a
+  chat bubble. The language name is surfaced on the code block instead, which is the part that
+  carries information. The `rel="noopener noreferrer"` half of that plan item — the actual defect,
+  since model output links to wherever a research sub-agent has been — shipped.
+
+`Chat.tsx` landed at 690 lines, not the ~250 the plan named. The remaining bulk is `useStream`
+container logic — submit, resume, branching, titling — and splitting that means threading the stream
+through props on the HITL paths the last four phases were spent stabilising. Not worth it for a line
+count.
+
 ### 2026-09-13 — The extractor gets a cursor that actually moves
 
 **Change.** New `apps/memory-server/migrations/004_extraction_cursors.sql`: a real

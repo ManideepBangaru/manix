@@ -1,6 +1,6 @@
 "use client";
 
-import { memo, useEffect, useRef, useState } from "react";
+import { memo, useEffect, useRef, useState, type ReactNode } from "react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { Icons } from "@/components/icons";
@@ -226,7 +226,9 @@ function AssistantBubble({
             className={showCaret ? "markdown markdown-streaming" : "markdown"}
             data-fresh={isFresh && !isStreaming ? "" : undefined}
           >
-            <ReactMarkdown remarkPlugins={[remarkGfm]}>{content || ""}</ReactMarkdown>
+            <ReactMarkdown remarkPlugins={[remarkGfm]} components={MD_COMPONENTS}>
+              {content || ""}
+            </ReactMarkdown>
           </div>
         </div>
         <div className="rf-asst-actions">
@@ -256,4 +258,35 @@ function autosize(el: HTMLTextAreaElement) {
  * default shallow compare is exactly right — the only reference-typed props are
  * `siblings` (now a stable Map lookup in Chat) and the `onEdit` closure.
  */
+/**
+ * Markdown element overrides.
+ *
+ * Links come from model output, i.e. from whatever the web handed a research
+ * sub-agent, so they leave this origin: `target="_blank"` keeps the
+ * conversation, and `rel="noopener noreferrer"` is what stops the opened page
+ * reaching back through `window.opener` and reading or navigating this one.
+ * Modern browsers imply `noopener` for `target="_blank"`, but the referrer half
+ * is not implied and older engines do not imply either.
+ *
+ * No syntax highlighting here, deliberately. `highlight.js` and `shiki` are
+ * both in the hundreds of KB for a chat bubble, and `.markdown pre` in
+ * globals.css already gives code blocks their own surface. The language name
+ * is surfaced instead, which is the part that carries information.
+ */
+const MD_COMPONENTS = {
+  a: ({ href, children }: { href?: string; children?: ReactNode }) => (
+    <a href={href} target="_blank" rel="noopener noreferrer">
+      {children}
+    </a>
+  ),
+  code: ({ className, children }: { className?: string; children?: ReactNode }) => {
+    const lang = /language-(\w+)/.exec(className ?? "")?.[1];
+    return (
+      <code className={className} data-lang={lang}>
+        {children}
+      </code>
+    );
+  },
+};
+
 export const MessageBubble = memo(MessageBubbleImpl);

@@ -404,6 +404,50 @@ lands.
 
 ---
 
+## Frontend — toolchain
+
+### Removing the Tailwind toolchain
+
+**Why deferred.** Scoped into the v1.12 frontend-quality pass on the premise that
+Tailwind is "installed, configured, zero utility classes" — which is true of
+`@tailwind components` and `@tailwind utilities`. It is **not** true of
+`@tailwind base`, which is Preflight, and Preflight is load-bearing here.
+
+`app/globals.css` already carries its own reset (`* { box-sizing }`, `html/body`
+margin, `button`, `a`, `input/textarea/select`, `h1-h4` margin/weight, `p`
+margin), which is why the premise looked right. Diffing Preflight's rules
+against it leaves two that would change rendering app-wide:
+
+1. **`svg { display: block }`.** Every icon in the app is an inline `<svg>`
+   (`components/icons.tsx`). Without this they become `display: inline` and pick
+   up baseline descender space, nudging vertical alignment inside every button,
+   chip, tab and row. Subtle, everywhere, and exactly the kind of regression
+   nobody attributes to a dependency removal three weeks later.
+2. **`h1-h6 { font-size: inherit; font-weight: inherit }`.** globals.css sets an
+   explicit `font-size` for `h1` and `h2` only. `h3`-`h6` — which is what
+   `react-markdown` emits for `###` and below in every assistant answer — would
+   revert to the browser's default scale.
+
+Smaller, same direction: `pre`/`blockquote`/`hr`/`figure`/`dl` margins, `table`
+border-collapse, `ul/ol` list-style (markdown lists are styled explicitly, so
+those are covered).
+
+**Why it wasn't just fixed.** Adding ~8 rules to globals.css and deleting the
+toolchain is the actual change, and it is small. What is missing is the
+verification: this touches every page, and the environment it was written in has
+no way to render and compare. A static server cannot bind a socket under the
+sandbox and a local Postgres cannot start, so neither a synthetic
+one-of-each-element page nor the real app could be screenshotted before/after.
+Shipping an app-wide visual change on a source read alone is not worth removing
+three devDependencies.
+
+**Trigger.** Anyone with a browser on the repo. Add the rules, run the app, diff
+the icon alignment and markdown headings against `main`.
+
+**Schema hooks.** None.
+
+---
+
 ## Future — Horizontal Scale (multi-replica backend)
 
 Two entries surfaced by the 2026-07-02 architecture scalability review. Both

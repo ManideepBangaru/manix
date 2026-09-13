@@ -2,20 +2,31 @@
 
 import { useEffect, useState } from "react";
 
-let pushExternal: ((msg: string, kind?: "ok" | "err") => void) | null = null;
+type Kind = "ok" | "err";
 
-export function toast(msg: string, kind: "ok" | "err" = "ok") {
-  pushExternal?.(msg, kind);
+let pushExternal: ((msg: string, kind?: Kind) => void) | null = null;
+// Anything raised before the host mounts — a failed fetch in a page's first
+// effect is the common case, and those fired into `?.()` and vanished. The
+// user saw nothing at all, which is worse than a late toast.
+const pending: { msg: string; kind: Kind }[] = [];
+
+export function toast(msg: string, kind: Kind = "ok") {
+  if (pushExternal) pushExternal(msg, kind);
+  else pending.push({ msg, kind });
 }
 
 export function ToastHost() {
-  const [items, setItems] = useState<{ id: number; msg: string; kind: "ok" | "err" }[]>([]);
+  const [items, setItems] = useState<{ id: number; msg: string; kind: Kind }[]>([]);
   useEffect(() => {
     pushExternal = (msg, kind = "ok") => {
       const id = Date.now() + Math.random();
       setItems((prev) => [...prev, { id, msg, kind }]);
       setTimeout(() => setItems((prev) => prev.filter((t) => t.id !== id)), 3500);
     };
+    while (pending.length) {
+      const queued = pending.shift();
+      if (queued) pushExternal(queued.msg, queued.kind);
+    }
     return () => { pushExternal = null; };
   }, []);
   return (

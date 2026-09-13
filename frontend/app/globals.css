@@ -316,6 +316,16 @@ kbd {
   position: relative;
 }
 .rf-thread-row:hover { background: color-mix(in oklab, var(--fg) 5%, transparent); color: var(--fg); }
+/* The row's link is a stretched overlay rather than a wrapper, so the delete
+   button can be a sibling instead of a <button> nested inside an <a>. The
+   controls sit above the overlay; `.tick` and `.lbl` sit under it and are
+   therefore part of the click target, which is what you want. */
+.rf-thread-row .rf-row-hit { position: absolute; inset: 0; border-radius: 6px; }
+.rf-thread-row .rf-row-hit:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+.rf-thread-row .rf-row-controls { position: relative; z-index: 1; }
 .rf-thread-row[data-active="true"] {
   background: var(--bg-elev);
   color: var(--fg);
@@ -1655,4 +1665,18 @@ kbd {
   .rf-settings { max-width: none; padding: 20px 16px 72px; }
   .rf-section-grid { grid-template-columns: 1fr; gap: 8px; }
   .rf-seg { flex-wrap: wrap; }
+}
+
+/* Fenced code blocks announce their language instead of being syntax
+   highlighted. A highlighter is hundreds of KB of JavaScript for a chat
+   bubble; the language is the part that actually carries information. */
+.markdown pre { position: relative; }
+.markdown pre code[data-lang]::before {
+  content: attr(data-lang);
+  position: absolute;
+  top: 6px; right: 8px;
+  font-size: 10px;
+  letter-spacing: .04em;
+  text-transform: uppercase;
+  color: var(--fg-faint);
 }
