@@ -175,7 +175,7 @@ export function SubSubagents({ agentId }: Props) {
               onChange={(e) => setDraft({ ...draft, system_prompt: e.target.value })}
             />
           </Field>
-          <Field label="Tools" hint="Pick from built-in tools the parent agent has access to.">
+          <Field label="Tools" hint="Exactly what this helper gets — built-in tools only, and nothing is inherited from the parent (no MCP tools, no skills).">
             <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
               {catalog.length === 0 ? (
                 <span style={{ fontSize: 12, color: "var(--fg-subtle)" }}>No builtin tools available.</span>

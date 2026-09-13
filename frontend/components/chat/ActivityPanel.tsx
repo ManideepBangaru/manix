@@ -2,7 +2,12 @@
 
 import { memo, useEffect, useMemo, useState } from "react";
 import { Icons } from "@/components/icons";
-import type { ActivityTimeline, SubagentRow, ToolChip } from "./activityReducer";
+import type {
+  ActivityTimeline,
+  ChildRow,
+  SubagentRow,
+  ToolChip,
+} from "./activityReducer";
 
 interface Props {
   timeline: ActivityTimeline;
@@ -132,6 +137,16 @@ function SubagentRowView({ row, live }: { row: SubagentRow; live: boolean }) {
           }}>{row.task}</span>
         </div>
       ) : null}
+      {row.children.length > 0 ? (
+        <div className="rf-childstrip">
+          {row.children.map((c, i) => (
+            <ChildRowView
+              key={`ch-${c.toolCallId ?? `${c.name}-${i}`}`}
+              child={c}
+            />
+          ))}
+        </div>
+      ) : null}
       {row.tools.length > 0 ? (
         <div className="rf-toolstrip">
           {row.tools.map((t, i) => (
@@ -139,6 +154,28 @@ function SubagentRowView({ row, live }: { row: SubagentRow; live: boolean }) {
           ))}
         </div>
       ) : null}
+    </div>
+  );
+}
+
+/**
+ * One sub-sub-agent, nested under the specialist that delegated to it.
+ *
+ * deepagents runs several of these genuinely concurrently — its own prompt
+ * tells the model to "launch multiple agents concurrently whenever possible",
+ * `create_agent` turns each tool call into its own `Send`, and the Pregel runner
+ * schedules them as real asyncio tasks. None of that was visible: they rendered
+ * as identical `task` chips, so three children in parallel looked like three
+ * unremarkable tool calls.
+ */
+function ChildRowView({ child }: { child: ChildRow }) {
+  return (
+    <div className="rf-child" data-status={child.status}>
+      <span className="rf-child-dot" data-status={child.status}>
+        {child.status === "complete" ? <Icons.Check size={9} /> : <span className="inner" />}
+      </span>
+      <span className="rf-child-name">{child.name}</span>
+      {child.task ? <span className="rf-child-task">{child.task}</span> : null}
     </div>
   );
 }

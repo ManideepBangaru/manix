@@ -44,6 +44,33 @@ _MCP_CONNECT_TIMEOUT_S = 15.0
 _MCP_READ_TIMEOUT_S = 120.0   # a real tool call can be slow; five minutes is not "slow"
 _MCP_LOAD_TIMEOUT_S = 20.0    # schema fetch at build time — should be fast
 
+#: Harness-side reinforcement of parallel delegation.
+#:
+#: deepagents already says this in its own `task` tool description and system
+#: prompt, and the runtime genuinely executes concurrent `task` calls — each
+#: becomes its own `Send`. The harness contributed nothing of its own, and in
+#: practice models still serialise delegation unless told twice. This is the
+#: second telling, worded around the concrete mistake (one call, wait, next
+#: call) rather than repeating the abstract instruction.
+#:
+#: Concurrency is bounded at dispatch by `max_concurrency`, so an
+#: over-enthusiastic fan-out queues rather than stampeding the provider.
+DELEGATION_INSTRUCTIONS = """\
+## Delegating to your sub-agents
+
+When a request breaks into parts that do not depend on each other, dispatch
+them **in one message, as several `task` calls at once**. They run genuinely
+concurrently.
+
+- Three independent lookups = one message with three `task` calls, not three
+  messages with one each. Sequencing independent work wastes the user's time
+  for no benefit.
+- Only sequence when part B genuinely needs part A's *output*. "Related" is not
+  a dependency.
+- Keep each `description` self-contained: a sub-agent sees only what you write
+  in that call, not your conversation.
+"""
+
 
 @dataclass
 class _CacheEntry:
@@ -349,6 +376,12 @@ async def _compile(cfg: dict[str, Any]) -> tuple[Any, dict[str, str]]:
     if ask_user_on:
         tools = [build_ask_user_tool(), *tools]
 
+    # 3c. Sub-sub-agents — resolved before instructions so the delegation
+    # block is only added when the agent has someone to delegate to.
+    sub_subagents = _merge_sub_subagents(
+        default_subagents(), cfg.get("sub_subagents") or []
+    )
+
     # 4. Compose final instructions
     instructions = cfg["system_prompt"].strip()
     if bundle.instruction_appendix:
@@ -358,6 +391,12 @@ async def _compile(cfg: dict[str, Any]) -> tuple[Any, dict[str, str]]:
         # Lives in tools.ask_user.INSTRUCTION_BLOCK so the rule and the
         # tool stay co-located — change one, you'll see the other.
         instructions = f"{instructions}\n\n{ASK_USER_INSTRUCTIONS}".strip()
+
+    # Only worth saying when the agent actually has someone to delegate to.
+    # `_merge_sub_subagents` always yields at least the two defaults, so this is
+    # effectively always on — but the guard keeps it honest if that changes.
+    if sub_subagents:
+        instructions = f"{instructions}\n\n{DELEGATION_INSTRUCTIONS}".strip()
 
     # 5. Build the deepagent
     # `nostream` tag keeps subagent answer tokens out of the outer messages
@@ -393,7 +432,7 @@ async def _compile(cfg: dict[str, Any]) -> tuple[Any, dict[str, str]]:
         tools=tools,
         system_prompt=instructions,
         model=model,
-        subagents=_merge_sub_subagents(default_subagents(), cfg.get("sub_subagents") or []),
+        subagents=sub_subagents,
     )
 
     # The VFS seed travels with the build rather than being monkeypatched onto

@@ -55,6 +55,12 @@ _TRANSCRIPT_MAX_MESSAGES = 120
 # for it in state that accumulates for the life of the thread.
 _TRANSCRIPT_MAX_ARG_CHARS = 200
 
+#: Ceiling on concurrent work inside ONE subagent (sub-sub-agents + tool calls).
+#: Wide enough that genuine parallelism still happens — the point of the
+#: feature — and narrow enough that one turn cannot open a dozen provider
+#: connections at once.
+_SUBAGENT_MAX_CONCURRENCY = 5
+
 log = get_logger(__name__)
 
 
@@ -285,7 +291,23 @@ async def invoke_subagent(
             "agent_config_version": snapshot_version,
         }
     )
-    child_cfg: RunnableConfig = {**parent_cfg, "configurable": configurable}
+    # Cap how many sub-sub-agents and tool calls one specialist runs at once.
+    #
+    # deepagents deliberately encourages parallel delegation ("launch multiple
+    # agents concurrently whenever possible" is in its own prompt), and
+    # `create_agent` turns each pending tool call into its own `Send`, so the
+    # fan-out width is whatever the model decided to emit — unbounded. Ten
+    # simultaneous children means ten simultaneous provider calls on one key,
+    # which is how you collect 429s.
+    #
+    # `max_concurrency` is a plain RunnableConfig key honoured by the Pregel
+    # executor as a semaphore. It bounds the children, not the specialists: the
+    # supervisor's own stage fan-out runs on the parent config.
+    child_cfg: RunnableConfig = {
+        **parent_cfg,
+        "configurable": configurable,
+        "max_concurrency": _SUBAGENT_MAX_CONCURRENCY,
+    }
 
     log.info(
         "subagent.invoke",

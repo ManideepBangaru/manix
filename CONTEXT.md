@@ -22,11 +22,56 @@ _Avoid_: "loading state", "spinner", "thinking animation".
 The inline chip-card a subagent uses to ask the user 1–3 chip-shaped clarifying questions in one card, instead of dumping a wall of free-text questions in its final answer. Each question renders 2–6 chips, an optional "Other" chip that inline-expands to a text input, and a "Skip" ghost button; a global "Submit" commits the whole batch. Backed by `interrupt({type: "ask_user", …})` and `Command(resume=…)` — the same primitive as `HitlApprovalCard`, a different payload type. Implemented in `frontend/components/chat/AskUserCard.tsx`; backend tool at `backend/src/harness/tools/ask_user.py`. See [ADR-0008](docs/adr/0008-ask-user-batched-asks.md) for the batching rules (1–3 questions, all chip-shaped, all independent, all feeding the same decision).
 _Avoid_: "questionnaire", "form card", "clarification modal".
 
+**Naming — three layers, two of which you create**:
+The system has three layers, but you only author the middle and bottom ones, which is why the
+codebase and the UI disagree on what to call them.
+
+| Layer | You see it as | Code / DB calls it | Where it comes from |
+|---|---|---|---|
+| 1. Supervisor | "auto-route" | `supervisor` | Built-in, one per user |
+| 2. Your agents | **agent** | `subagent`, `agent_configs` | You create them in /agents |
+| 3. Their helpers | **sub-agent** | `sub-sub-agent`, `agent_sub_subagents` | The "Sub-agents" tab, plus two defaults |
+
+Both code names are *relative to the supervisor*; both UI names are relative to you. Neither is
+wrong, and renaming either now would churn a DB table and every doc. **Rule: in UI copy say "agent"
+and "sub-agent"; in code and ADRs say "subagent" and "sub-sub-agent".** When a sentence could be
+read either way, say which layer you mean.
+_Avoid_: "sub-agent" in backend code, "sub-sub-agent" in anything the user reads.
+
+**Sub-agent row**:
+A nested row inside a SubagentRow, one per layer-3 helper the agent delegated to. deepagents
+exposes delegation as a tool call named `task`, so these arrive on the same channel as ordinary tool
+calls — the panel promotes them to rows instead of rendering them as opaque `task` chips. Several
+showing `running` at once is the visible proof of parallel delegation. Implemented in
+`activityReducer.ts` (`ChildRow`) and `ActivityPanel.tsx` (`ChildRowView`).
+_Avoid_: "child agent card", "nested tool chip".
+
+**Two levels of parallelism**:
+Manix runs work concurrently in two independent places, and they are easy to confuse.
+*Stage fan-out* is the supervisor dispatching several of **your agents** at once — one `Send` per
+task in a plan stage (v1.1). *Delegation fan-out* is one agent dispatching several of its own
+**sub-agents** at once — several `task` tool calls in a single assistant message, which
+`create_agent` turns into one `Send` each. Both were already real; only the first was visible until
+sub-agent rows landed. The second is bounded per agent by `max_concurrency` on the child config.
+_Avoid_: calling either one "the fan-out" without saying which.
+
 ## Design rules (Activity Panel)
 
 - **Sticky-expanded for the latest turn** — the most recent assistant turn's Activity Panel stays open while live AND after completion. It only collapses to a pill once a new assistant turn begins. Older turns are always collapsed pills.
 - **Ambient liveness across all dead air** — pulse/caret/shimmer must be visible during pre-first-event, inter-subagent, and mid-subagent-stall windows. No fabricated narration copy.
 - **Panel narrates the *how*, never the *what*** — subagent answer tokens never appear in the panel. They flow only through the supervisor's final bubble (via `emit_final`). Backend enforces this by tagging subagent chat models with `nostream` so LangGraph's `messages` stream mode omits their output (see [LangGraph docs](https://docs.langchain.com/oss/python/langgraph/streaming#omit-messages-from-the-stream)); frontend reducer has no `livePreview` field. Re-introducing answer-text into the panel requires an ADR.
+
+## Sub-agent tools (layer 3)
+
+A sub-agent **never inherits its parent agent's tools**. `deepagents.graph` reads `spec.get("tools")`
+whenever the key is present and only falls back to the parent's list when it is absent — and the
+harness always sets it (`tools/defaults.py` for the two baseline workers, `_merge_sub_subagents`
+for user-configured ones). So a sub-agent has exactly the builtin tools named in its own config
+and nothing else: no MCP tools, no skills, no `ask_user`.
+
+The one exception is the `general-purpose` sub-agent deepagents auto-adds when the list contains no
+entry by that name. It is constructed with the parent's full tool list, so it *does* carry
+`ask_user` and every MCP tool.
 
 ## Design rules (Ask-User card)
 

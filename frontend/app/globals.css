@@ -830,6 +830,30 @@ kbd {
 .rf-askuser-answered-row .q { color: var(--fg-faint); flex: 1; min-width: 0; }
 .rf-askuser-answered-row .a { color: var(--accent); font-weight: 550; text-align: right; }
 
+/* Sub-sub-agent rows, nested under the specialist that delegated to them.
+ * Several `running` at once is the visible proof of parallel delegation. */
+.rf-childstrip {
+  display: flex; flex-direction: column; gap: 4px;
+  margin: 6px 0 0 10px; padding-left: 10px;
+  border-left: 1px solid var(--line-soft);
+}
+.rf-child { display: flex; align-items: baseline; gap: 7px; font-size: 12px; min-width: 0; }
+.rf-child-dot {
+  flex: none; width: 12px; height: 12px; border-radius: 50%;
+  display: inline-flex; align-items: center; justify-content: center;
+  background: color-mix(in oklab, var(--fg) 8%, transparent); color: var(--fg-faint);
+}
+.rf-child-dot[data-status="running"] { color: var(--accent); }
+.rf-child-dot .inner {
+  width: 5px; height: 5px; border-radius: 50%; background: currentColor;
+  animation: rf-await-pulse 1.4s ease-in-out infinite;
+}
+.rf-child-name { font-weight: 550; color: var(--fg-muted); white-space: nowrap; }
+.rf-child-task {
+  color: var(--fg-faint); min-width: 0;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+
 /* "waiting on you" — the row is parked on an ask_user card. Accent-coloured
  * and gently pulsing so a paused specialist reads as needing attention rather
  * than as a stalled one. */

@@ -699,6 +699,43 @@ GET    /providers                   # list of supported providers + their models
 
 ## Design changelog (post-lock)
 
+### 2026-09-13 — Parallel delegation becomes visible (and bounded)
+
+**Change.** `task` tool calls render as nested sub-agent rows in the Activity Panel instead of
+opaque `task` chips. `max_concurrency` caps one agent's concurrent work. Harness-side delegation
+guidance added to the agent prompt, and the router's parallel examples widened. `CONTEXT.md` gains
+the naming table and the tool-inheritance rule.
+
+**Why.** Nothing here builds concurrency — **both levels already ran in parallel**. deepagents' own
+prompt says "launch multiple agents concurrently whenever possible, use a single message with
+multiple tool uses", `create_agent` turns each pending tool call into its own `Send`, and the Pregel
+runner schedules them as real asyncio tasks. The supervisor's stage fan-out has worked since v1.1.
+
+What was missing was everything around it:
+
+- **Visibility.** A sub-agent delegation arrived on the same channel as any other tool call, so an
+  agent running three helpers concurrently looked exactly like one making three unremarkable tool
+  calls. The panel now promotes them to rows, and several `running` at once is the proof.
+- **Reinforcement.** The harness contributed *zero* delegation guidance of its own — all of it was
+  deepagents' default text. Models still serialise independent work unless told twice, so the second
+  telling is worded around the concrete mistake (one call, wait, next call).
+- **A ceiling.** There was no concurrency cap anywhere, in deepagents or here, so fan-out width was
+  whatever the model emitted. Ten simultaneous helpers is ten simultaneous provider calls on one
+  key. `max_concurrency` on the child config is a plain RunnableConfig key the Pregel executor
+  honours as a semaphore.
+- **A name.** The code says "sub-sub-agent" (relative to the supervisor) and the UI says "sub-agent"
+  (relative to you); both are right from their own vantage point and the disagreement was
+  undocumented. `CONTEXT.md` now carries the three-layer table and the rule for which to use where.
+  The sub-agent form's tool hint was also actively wrong — it implied inheritance from the parent,
+  when a layer-3 helper gets exactly the builtin tools named in its own config and nothing else.
+
+**Impact.** `activityReducer.ts` (`ChildRow`, extraction, live path), `ActivityPanel.tsx`
+(`ChildRowView`), `globals.css`, `SubSubagents.tsx` (hint); `subagent_dispatch.py`
+(`max_concurrency`), `subagent_factory.py` (`DELEGATION_INSTRUCTIONS`), `router_prompt.py`;
+`CONTEXT.md`. Frontend 35 → 40 tests.
+
+**Classification.** Tweak — additive throughout; no schema change and no new event kinds.
+
 ### 2026-09-13 — Direct-to-agent mode (second graph)
 
 **Change.** New `agent` graph (`harness/direct.py`) registered beside `supervisor`, and the
