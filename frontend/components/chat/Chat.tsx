@@ -2,7 +2,7 @@
 
 import { useStream } from "@langchain/langgraph-sdk/react";
 import type { StreamMode } from "@langchain/langgraph-sdk";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { env } from "@/lib/env";
 import { listAgents, titleThread } from "@/lib/control-plane";
 import { toast } from "@/components/ui/Toast";
@@ -100,6 +100,13 @@ export function Chat({ threadId }: Props) {
   // there resolves to the segment we are already on and changes nothing,
   // which is why New only worked after visiting some other thread first.
   // Every "start a fresh thread" affordance dispatches this instead.
+  const scrollRef = useRef<HTMLDivElement>(null);
+  // Follow the transcript as it grows — but only while the user is already at
+  // the bottom. Scrolling up to re-read something must not be yanked back by
+  // the next token; `stickRef` is re-armed on send and on thread switch,
+  // which are the two moments the bottom is unambiguously where you want to be.
+  const stickRef = useRef(true);
+
   const [freshKey, setFreshKey] = useState(0);
   useEffect(() => {
     function onNew() {
@@ -120,6 +127,7 @@ export function Chat({ threadId }: Props) {
       setHasRendered(false);
       setBoundAgent(null);
       setFreshKey((n) => n + 1);
+      stickRef.current = true;
     }
     window.addEventListener("harness:new-chat", onNew);
     return () => window.removeEventListener("harness:new-chat", onNew);
@@ -201,6 +209,7 @@ export function Chat({ threadId }: Props) {
     liveThreadIdRef.current = threadId;
     setActiveThreadId(threadId);
     setHasRendered(false);
+    stickRef.current = true;
     // A new thread starts unbound; an existing one has its binding restored
     // below. Clearing here stops the previous thread's agent leaking into the
     // next one, since Chat is never remounted on thread navigation.
@@ -394,6 +403,7 @@ export function Chat({ threadId }: Props) {
     : { owner_id: env.ownerId };
 
   function send(text: string) {
+    stickRef.current = true;
     lastSentRef.current = text;
     const isFirstMessage = (stream.messages?.length ?? 0) === 0;
     if (isFirstMessage) {
@@ -531,6 +541,16 @@ export function Chat({ threadId }: Props) {
 
   const showEmpty = !showInitialSkeleton && messages.length === 0 && !stream.isLoading && !interruptPending;
 
+  // Keep the newest content in view. `useLayoutEffect` rather than `useEffect`
+  // so the scroll lands in the same frame the tokens paint — with `useEffect`
+  // the transcript visibly jumps. Instant, not smooth: a smooth scroll
+  // restarted on every streamed chunk never actually arrives.
+  useLayoutEffect(() => {
+    const el = scrollRef.current;
+    if (!el || !stickRef.current) return;
+    el.scrollTop = el.scrollHeight;
+  }, [messages, interruptPending, activity.timelines]);
+
   // The latest assistant turn's Activity Panel stays sticky-expanded for
   // narrative continuity (see CONTEXT.md "Sticky-expanded for the latest
   // turn"). Older turns collapse to pills. When a new assistant turn lands,
@@ -545,7 +565,14 @@ export function Chat({ threadId }: Props) {
 
   return (
     <div className="rf-chat">
-      <div className="rf-chat-scroll">
+      <div
+        className="rf-chat-scroll"
+        ref={scrollRef}
+        onScroll={(e) => {
+          const el = e.currentTarget;
+          stickRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 80;
+        }}
+      >
         {/* Key on the URL-level `threadId` prop, NOT `activeThreadId`. The
             SDK assigns an `activeThreadId` mid-run for brand-new chats, and
             keying on that would re-mount the whole transcript at that moment

@@ -1922,3 +1922,26 @@ no-op on deleting the active thread), `frontend/components/admin/CommandPalette.
 `frontend/components/chat/__tests__/Composer.test.tsx` (new).
 
 **Classification.** Tweak — no schema change, no topology change.
+
+---
+
+### 2026-09-13 — Chat autoscroll (tweak)
+
+The chat pane had no autoscroll of any kind: sending a message, or watching an
+answer stream in, left the newest content below the fold until you scrolled by
+hand. `Chat.tsx` now pins the scroll container to the bottom.
+
+- **`useLayoutEffect`, not `useEffect`** — the scroll has to land in the same
+  frame the tokens paint, or the transcript visibly jumps.
+- **Instant, not smooth** — a smooth scroll restarted on every streamed chunk
+  never arrives.
+- **`stickRef` gate** — following stops the moment the user scrolls more than
+  80px off the bottom, so scrolling up to re-read something is not yanked back
+  by the next token. Re-armed on send, on thread switch and on new chat, which
+  are the three moments the bottom is unambiguously where you want to be.
+- Deps are `messages`, `interruptPending` and `activity.timelines` (the
+  memoized map, not the hook's fresh-every-render return object).
+
+**Files.** `frontend/components/chat/Chat.tsx`.
+
+**Classification.** Tweak — one component, no schema or topology change.
