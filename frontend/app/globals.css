@@ -1147,8 +1147,46 @@ kbd {
 }
 
 .rf-sa-elapsed { font-size: 11px; color: var(--fg-subtle); font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
-.rf-sa-task { display: flex; gap: 6px; color: var(--fg-muted); font-size: 12.5px; line-height: 1.45; }
-.rf-sa-task .arrow { color: var(--fg-faint); font-family: var(--font-mono); flex-shrink: 0; }
+/* The specialist's brief. Two lines closed, full text open — the clamp is
+ * lifted on the same <summary>, so the text exists once. */
+.rf-sa-thought > summary {
+  display: flex; gap: 6px; cursor: pointer; list-style: none;
+  color: var(--fg-muted); font-size: 12.5px; line-height: 1.45;
+}
+.rf-sa-thought > summary::-webkit-details-marker { display: none; }
+.rf-sa-thought .arrow {
+  color: var(--fg-faint); font-family: var(--font-mono); flex-shrink: 0;
+  transition: transform 160ms ease;
+}
+.rf-sa-thought[open] .arrow { transform: rotate(90deg); }
+.rf-sa-thought .body {
+  overflow: hidden;
+  display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2;
+}
+.rf-sa-thought[open] .body { -webkit-line-clamp: unset; }
+@media (prefers-reduced-motion: reduce) { .rf-sa-thought .arrow { transition: none; } }
+
+/* What the specialist asked and what you answered. The panel used to drop
+ * both on the floor once the card was dismissed. */
+.rf-ask {
+  display: flex; flex-direction: column; gap: 5px;
+  padding: 7px 9px;
+  border: 1px solid color-mix(in oklab, var(--accent) 24%, var(--line-soft));
+  border-radius: 8px;
+  background: color-mix(in oklab, var(--accent) 5%, transparent);
+  font-size: 12px;
+}
+.rf-ask[data-answered="no"] { animation: rf-await-pulse 2s ease-in-out infinite; }
+@media (prefers-reduced-motion: reduce) { .rf-ask[data-answered="no"] { animation: none; } }
+.rf-ask-head {
+  display: flex; align-items: center; gap: 5px;
+  font-size: 10px; font-weight: 600; letter-spacing: 0.05em; text-transform: uppercase;
+  color: var(--accent);
+}
+.rf-ask-q { display: grid; grid-template-columns: 1fr auto; gap: 4px 12px; align-items: baseline; }
+.rf-ask-q .q { color: var(--fg-muted); min-width: 0; }
+.rf-ask-q .a { color: var(--fg); font-weight: 550; text-align: right; overflow-wrap: anywhere; }
+.rf-ask-q .a[data-pending] { color: var(--fg-faint); font-weight: 400; font-style: italic; }
 /* Tool calls: a vertical list of expandable rows, not a wrapped strip of
  * pills with a JSON tail. Collapsed shows the tool name; the parameters are
  * labelled rows on expand (AI Elements `Tool` / `ToolInput` anatomy). */

@@ -3,7 +3,13 @@
 import { memo, useEffect, useMemo, useState } from "react";
 import { Icons } from "@/components/icons";
 import {
+  askAnswerLabel,
+  type AskUserAnswer,
+  type AskUserQuestion,
+} from "@/lib/control-plane";
+import {
   toolArgRows,
+  type AskRow,
   type ActivityTimeline,
   type ChildRow,
   type SubagentRow,
@@ -128,16 +134,19 @@ function SubagentRowView({ row, live }: { row: SubagentRow; live: boolean }) {
         <span className="rf-sa-elapsed">{elapsedLabel}</span>
       </div>
       {row.task ? (
-        <div className="rf-sa-task">
-          <span className="arrow">›</span>
-          <span style={{
-            overflow: "hidden",
-            display: "-webkit-box",
-            WebkitBoxOrient: "vertical",
-            WebkitLineClamp: 2,
-          }}>{row.task}</span>
-        </div>
+        // The brief this specialist was given — the closest thing the panel has
+        // to "what it was thinking". Clamped to two lines closed, full text
+        // open; one <summary> either way, so the text is never duplicated.
+        <details className="rf-sa-thought">
+          <summary>
+            <span className="arrow" aria-hidden>›</span>
+            <span className="body">{row.task}</span>
+          </summary>
+        </details>
       ) : null}
+      {row.asks.map((ask) => (
+        <AskRowView key={`ask-${ask.requestId}`} ask={ask} />
+      ))}
       {row.children.length > 0 ? (
         <div className="rf-childstrip">
           {row.children.map((c, i) => (
@@ -179,6 +188,53 @@ function ChildRowView({ child }: { child: ChildRow }) {
       {child.task ? <span className="rf-child-task">{child.task}</span> : null}
     </div>
   );
+}
+
+/**
+ * One ask_user batch: what the specialist asked, and what you answered.
+ *
+ * This is the half of the turn the panel used to hide entirely — an ask showed
+ * as a "waiting on you" badge and an opaque `ask_user` chip, so once the card
+ * was gone there was no record of the exchange that shaped the answer.
+ *
+ * Answers are the option labels *you* picked, not agent output, so surfacing
+ * them here is not the panel narrating the *what* (ADR-0001).
+ */
+function AskRowView({ ask }: { ask: AskRow }) {
+  return (
+    <div className="rf-ask" data-answered={ask.answered ? "yes" : "no"}>
+      <div className="rf-ask-head">
+        <Icons.Sparkle size={10} />
+        <span>{ask.answered ? "Asked you" : "Asking you"}</span>
+      </div>
+      {ask.questions.map((q, i) => (
+        <div className="rf-ask-q" key={`${ask.requestId}-${i}`}>
+          <span className="q">{q.question}</span>
+          <span className="a" data-pending={ask.answered ? undefined : "yes"}>
+            {answerText(q, ask.answers?.[i], ask.answered)}
+          </span>
+        </div>
+      ))}
+    </div>
+  );
+}
+
+/**
+ * What to print on the answer side of one question.
+ *
+ * Three states, and the third is the one that matters: after a reload the
+ * answers are genuinely not available (the transcript carries the ask but not
+ * the reply), so it says "answered" rather than rendering an empty value that
+ * would read as a bug.
+ */
+export function answerText(
+  q: AskUserQuestion,
+  answer: AskUserAnswer | undefined,
+  answered: boolean,
+): string {
+  if (!answered) return "waiting…";
+  if (!answer) return "answered";
+  return askAnswerLabel(q, answer.selected ?? [], answer.other);
 }
 
 /**

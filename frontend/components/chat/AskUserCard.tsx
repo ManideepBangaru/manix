@@ -2,11 +2,14 @@
 
 import { useEffect, useRef, useState } from "react";
 import { Icons } from "@/components/icons";
-import type {
-  AskUserAnswer,
-  AskUserPayload,
-  AskUserQuestion,
-  AskUserResume,
+import {
+  askAnswerLabel,
+  ASK_OTHER_ID as OTHER_ID,
+  ASK_SKIP_ID as SKIP_ID,
+  type AskUserAnswer,
+  type AskUserPayload,
+  type AskUserQuestion,
+  type AskUserResume,
 } from "@/lib/control-plane";
 
 // Re-exported so the existing `./AskUserCard` import sites keep working. The
@@ -28,9 +31,6 @@ interface Props {
   /** True once the stream reports an error — see the release effect below. */
   resumeFailed?: boolean;
 }
-
-const SKIP_ID = "__skip__";
-const OTHER_ID = "other";
 
 interface QState {
   selected: string[];
@@ -56,12 +56,8 @@ function isValid(s: QState): boolean {
 
 /** Human-readable echo of one answer, for the answered summary. */
 function answerLabel(q: AskUserQuestion, s: QState): string {
-  if (s.skipped || s.selected.length === 0) return "skipped";
-  const labels = s.selected.map((id) => {
-    if (id === OTHER_ID) return s.otherText.trim() || "Other";
-    return q.options.find((o) => o.id === id)?.label ?? id;
-  });
-  return labels.join(", ");
+  if (s.skipped) return "skipped";
+  return askAnswerLabel(q, s.selected, s.otherText);
 }
 
 function toAnswer(s: QState): AskUserAnswer {

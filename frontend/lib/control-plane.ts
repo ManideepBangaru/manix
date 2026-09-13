@@ -120,6 +120,51 @@ export interface AskUserPayloadV1 {
 }
 
 export type AskUserAnswer = { selected: string[]; other?: string };
+
+/** Sentinel option ids — a protocol contract with `harness.tools.ask_user`.
+ *  Declared once: three copies meant a backend rename could break the panel's
+ *  skip rendering while the card kept working. */
+export const ASK_SKIP_ID = "__skip__";
+export const ASK_OTHER_ID = "other";
+
+/**
+ * Human-readable echo of one answer: the option labels the person picked.
+ * Shared by the card's answered summary and the Activity Panel's Q&A block.
+ */
+export function askAnswerLabel(
+  q: AskUserQuestion,
+  selected: string[],
+  other?: string,
+): string {
+  if (selected.length === 0 || selected.includes(ASK_SKIP_ID)) return "skipped";
+  return selected
+    .map((id) =>
+      id === ASK_OTHER_ID
+        ? other?.trim() || "Other"
+        : (q.options.find((o) => o.id === id)?.label ?? id),
+    )
+    .join(", ");
+}
+
+/** Defensively coerce a `questions` array off the wire or out of a checkpoint. */
+export function coerceAskQuestions(raw: unknown): AskUserQuestion[] {
+  if (!Array.isArray(raw)) return [];
+  const out: AskUserQuestion[] = [];
+  for (const q of raw) {
+    if (!q || typeof q !== "object") continue;
+    const o = q as Record<string, unknown>;
+    if (typeof o.question !== "string") continue;
+    out.push({
+      question: o.question,
+      options: Array.isArray(o.options)
+        ? (o.options as AskUserOption[])
+        : [],
+      allow_other: o.allow_other === true,
+      multi_select: o.multi_select === true,
+    });
+  }
+  return out;
+}
 export type AskUserResume = { answers: AskUserAnswer[] };
 export type TestAgentResponse =
   | { kind: "content"; content: string; elapsed_ms: number }

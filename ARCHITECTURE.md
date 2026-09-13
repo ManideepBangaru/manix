@@ -1983,3 +1983,61 @@ another name, and ADR-0001 keeps the panel on the *how*.
 `frontend/components/chat/__tests__/activityReducer.test.ts` (+3 tests).
 
 **Classification.** Tweak — two components and a stylesheet, no schema change.
+
+---
+
+### 2026-09-13 — Activity Panel shows the ask_user exchange, and the brief expands (tweak)
+
+The panel narrated that a specialist had *paused to ask* but never what it
+asked or what you answered — once the card was dismissed the exchange that
+shaped the answer left no trace. The specialist's brief was clamped to two
+lines with no way to read the rest.
+
+**The data was already on the wire.** `_emit_asked_event` has always streamed
+`questions` and `_emit_responded_event` the `answers`; `useActivityStream`
+coerced the former down to `questions.length` and dropped the latter entirely.
+No backend change.
+
+- `SubagentAskedUserEvent` now carries `questions: AskUserQuestion[]` (was
+  `questionCount`), `SubagentUserRespondedEvent` an optional `answers`. Both
+  types are reused from `lib/control-plane` rather than redeclared.
+- New `AskRow` on `SubagentRow.asks` — a **list**, matched on `request_id`:
+  `ASK_USER_BATCH_CAP` is one batch per *dispatch*, so a parallel stage
+  interleaves several rows' asks and arrival order proves nothing.
+- The ask/answer overlay is applied across **every** turn, not only the active
+  one. The rest of the live overlay is deliberately active-turn-scoped, but the
+  answers exist *only* in those events, so scoping them there made the real
+  answer show during the run and downgrade to a bare "answered" the instant
+  `final_emitted` closed the turn. `call_id` is unique per dispatch, so the
+  cross-turn lookup is unambiguous.
+- The transcript fallback moved out of the `subagent_finished` handler to after
+  that overlay — running it first duplicated every ask, since a `request_id`
+  hashes the questions while the transcript's key is the tool-call id.
+- `ask_user` is filtered out of the tool rows (like `task`/`DELEGATION_TOOL`):
+  the questions render as prose, not twice with a parameters dump.
+- `.rf-sa-thought` — the brief is a `<details>` clamped to two lines closed and
+  full open. One `<summary>`, so the text exists once.
+- The `__skip__` / `other` sentinels are a protocol contract with
+  `harness.tools.ask_user` and now live once, in `lib/control-plane.ts`
+  alongside `askAnswerLabel` and `coerceAskQuestions` — the card and the panel
+  both call them. Three copies of the sentinels meant a backend rename could
+  break the panel's skip rendering while the card kept working.
+
+**Known limit — answers are session-scoped.** The durable transcript carries
+the ask (it is the tool call's own `args`) but not the reply:
+`_project_message` strips message content on purpose. After a reload the panel
+therefore shows the questions with "answered" rather than the chosen labels.
+Making that durable needs an additive `answers` field on the `subagent_finished`
+activity-log entry — deliberately **not** done here, since it changes a durable
+checkpoint payload.
+
+**Files.** `frontend/components/chat/activityReducer.ts`,
+`frontend/components/chat/useActivityStream.ts`,
+`frontend/components/chat/ActivityPanel.tsx`,
+`frontend/components/chat/AskUserCard.tsx`, `frontend/lib/control-plane.ts`,
+`frontend/app/globals.css`,
+`frontend/components/chat/__tests__/activityReducer.test.ts` (+4 tests),
+`frontend/components/chat/__tests__/askAnswer.test.ts` (new, 3 tests).
+
+**Classification.** Tweak — frontend only, reading fields already streamed. No
+schema change, no backend change.

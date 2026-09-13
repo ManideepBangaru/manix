@@ -7,6 +7,16 @@ import {
   type CustomEvent,
 } from "../activityReducer";
 
+const q = (question: string) => ({
+  question,
+  options: [
+    { id: "a", label: "Comedy", value: "comedy" },
+    { id: "b", label: "Drama", value: "drama" },
+  ],
+  allow_other: false,
+  multi_select: false,
+});
+
 const ts = (n: number) => new Date(1_700_000_000_000 + n).toISOString();
 
 describe("reduceActivity", () => {
@@ -393,7 +403,7 @@ describe("ask/answer row state", () => {
         agent_name: "movie-agent",
         agent_id: "a1",
         request_id: "r1",
-        questionCount: 2,
+        questions: [q("genre"), q("era")],
       },
     ]).get(IN_FLIGHT)!;
 
@@ -412,7 +422,7 @@ describe("ask/answer row state", () => {
         agent_name: "movie-agent",
         agent_id: "a1",
         request_id: "r1",
-        questionCount: 1,
+        questions: [q("genre")],
       },
       {
         kind: "subagent_user_responded",
@@ -434,8 +444,8 @@ describe("ask/answer row state", () => {
     const t = reduceActivity(liveLog(), [
       started,
       second,
-      { kind: "subagent_asked_user", call_id: "c1", agent_name: "movie-agent", agent_id: "a1", request_id: "r1", questionCount: 1 },
-      { kind: "subagent_asked_user", call_id: "c2", agent_name: "fitness-agent", agent_id: "a2", request_id: "r2", questionCount: 1 },
+      { kind: "subagent_asked_user", call_id: "c1", agent_name: "movie-agent", agent_id: "a1", request_id: "r1", questions: [q("genre")] },
+      { kind: "subagent_asked_user", call_id: "c2", agent_name: "fitness-agent", agent_id: "a2", request_id: "r2", questions: [q("genre")] },
     ]).get(IN_FLIGHT)!;
 
     expect(t.awaitingCount).toBe(2);
@@ -444,7 +454,7 @@ describe("ask/answer row state", () => {
 
   it("ignores an ask for a row it has never seen", () => {
     const t = reduceActivity(liveLog(), [
-      { kind: "subagent_asked_user", call_id: "ghost", agent_name: "x", agent_id: "x", request_id: "r", questionCount: 1 },
+      { kind: "subagent_asked_user", call_id: "ghost", agent_name: "x", agent_id: "x", request_id: "r", questions: [q("genre")] },
     ]).get(IN_FLIGHT)!;
 
     expect(t.subagents).toHaveLength(0);
@@ -725,5 +735,186 @@ describe("toolArgRows", () => {
   it("has no rows when there are no args", () => {
     expect(toolArgRows(null)).toEqual([]);
     expect(toolArgRows({})).toEqual([]);
+  });
+});
+
+describe("ask_user Q&A capture", () => {
+  const started: CustomEvent = {
+    kind: "subagent_started",
+    call_id: "c1",
+    agent_name: "movie-agent",
+    agent_id: "a1",
+    task: "recommend films",
+    stage: 0,
+    ts: ts(10),
+  };
+
+  it("keeps the questions, then matches the answers on request_id", () => {
+    const t = reduceActivity(
+      [{ kind: "router_decided", ts: ts(0), mode: "delegate", rationale: "r" }],
+      [
+        started,
+        {
+          kind: "subagent_asked_user",
+          call_id: "c1",
+          agent_name: "movie-agent",
+          agent_id: "a1",
+          request_id: "r1",
+          questions: [q("genre?")],
+        },
+        {
+          kind: "subagent_user_responded",
+          call_id: "c1",
+          agent_name: "movie-agent",
+          agent_id: "a1",
+          request_id: "r1",
+          answers: [{ selected: ["a"] }],
+        },
+      ],
+    ).get(IN_FLIGHT)!;
+
+    const [ask] = t.subagents[0].asks;
+    expect(ask.questions[0].question).toBe("genre?");
+    expect(ask.answered).toBe(true);
+    expect(ask.answers).toEqual([{ selected: ["a"] }]);
+  });
+
+  it("ignores an answer whose request_id belongs to another ask", () => {
+    // A parallel stage interleaves asks across rows; arrival order proves
+    // nothing about which ask an answer belongs to.
+    const t = reduceActivity(
+      [{ kind: "router_decided", ts: ts(0), mode: "delegate", rationale: "r" }],
+      [
+        started,
+        {
+          kind: "subagent_asked_user",
+          call_id: "c1",
+          agent_name: "movie-agent",
+          agent_id: "a1",
+          request_id: "r1",
+          questions: [q("genre?")],
+        },
+        {
+          kind: "subagent_user_responded",
+          call_id: "c1",
+          agent_name: "movie-agent",
+          agent_id: "a1",
+          request_id: "SOMEONE-ELSE",
+          answers: [{ selected: ["b"] }],
+        },
+      ],
+    ).get(IN_FLIGHT)!;
+
+    const [ask] = t.subagents[0].asks;
+    expect(ask.answered).toBe(false);
+    expect(ask.answers).toBeNull();
+  });
+
+  it("recovers the questions from a cold-loaded transcript, answers unknown", () => {
+    const t = reduceActivity(
+      [
+        { kind: "router_decided", ts: ts(0), mode: "delegate", rationale: "r" },
+        {
+          kind: "subagent_started",
+          ts: ts(10),
+          call_id: "c1",
+          agent_name: "movie-agent",
+          agent_id: "a1",
+          task: "recommend films",
+          stage: 0,
+        },
+        {
+          kind: "subagent_finished",
+          ts: ts(20),
+          call_id: "c1",
+          agent_name: "movie-agent",
+          agent_id: "a1",
+          stage: 0,
+          duration_ms: 10,
+          transcript_truncated: false,
+          transcript: [
+            {
+              role: "ai",
+              tool_calls: [
+                { id: "tc-9", name: "ask_user", args: { questions: [q("genre?")] } },
+              ],
+            },
+          ],
+        },
+        { kind: "final_emitted", ts: ts(30), message_id: "m1", mode: "delegate", source_agents: ["movie-agent"] },
+      ],
+      [],
+    ).get("m1")!;
+
+    const [ask] = t.subagents[0].asks;
+    expect(ask.questions[0].question).toBe("genre?");
+    expect(ask.answered).toBe(true);
+    expect(ask.answers).toBeNull();
+    // ...and it is not also printed as a parameters row.
+    expect(t.subagents[0].tools).toHaveLength(0);
+  });
+});
+
+describe("asks survive the turn closing", () => {
+  it("keeps the live answers after final_emitted, not a bare 'answered'", () => {
+    // The overlay that carries the answers is the ONLY source of them — the
+    // durable transcript has the ask but not the reply. Scoped to the active
+    // turn, the real answer showed during the run and silently downgraded the
+    // instant the turn closed.
+    const log: ActivityLogEntry[] = [
+      { kind: "router_decided", ts: ts(0), mode: "delegate", rationale: "r" },
+      {
+        kind: "subagent_started",
+        ts: ts(10),
+        call_id: "c1",
+        agent_name: "movie-agent",
+        agent_id: "a1",
+        task: "recommend films",
+        stage: 0,
+      },
+      {
+        kind: "subagent_finished",
+        ts: ts(20),
+        call_id: "c1",
+        agent_name: "movie-agent",
+        agent_id: "a1",
+        stage: 0,
+        duration_ms: 10,
+        transcript_truncated: false,
+        transcript: [
+          {
+            role: "ai",
+            tool_calls: [
+              { id: "tc-9", name: "ask_user", args: { questions: [q("genre?")] } },
+            ],
+          },
+        ],
+      },
+      { kind: "final_emitted", ts: ts(30), message_id: "m1", mode: "delegate", source_agents: ["movie-agent"] },
+    ];
+    const events: CustomEvent[] = [
+      {
+        kind: "subagent_asked_user",
+        call_id: "c1",
+        agent_name: "movie-agent",
+        agent_id: "a1",
+        request_id: "r1",
+        questions: [q("genre?")],
+      },
+      {
+        kind: "subagent_user_responded",
+        call_id: "c1",
+        agent_name: "movie-agent",
+        agent_id: "a1",
+        request_id: "r1",
+        answers: [{ selected: ["a"] }],
+      },
+    ];
+
+    const row = reduceActivity(log, events).get("m1")!.subagents[0];
+    // Exactly one ask — the transcript fallback must not add a duplicate.
+    expect(row.asks).toHaveLength(1);
+    expect(row.asks[0].answers).toEqual([{ selected: ["a"] }]);
+    expect(row.asks[0].answered).toBe(true);
   });
 });

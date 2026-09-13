@@ -24,6 +24,12 @@
 // Backend event shapes (mirror the Python supervisor + subagent_dispatch).
 // ---------------------------------------------------------------------------
 
+import {
+  coerceAskQuestions,
+  type AskUserAnswer,
+  type AskUserQuestion,
+} from "@/lib/control-plane";
+
 export type RouterDecidedEntry = {
   kind: "router_decided";
   ts: string;
@@ -149,7 +155,10 @@ export type SubagentAskedUserEvent = {
   agent_name: string;
   agent_id: string;
   request_id: string;
-  questionCount: number;
+  /** The questions themselves. The backend has always streamed these; the
+   *  panel used to keep only the count, which is why an ask read as an opaque
+   *  "waiting on you" badge with no way to see what was actually asked. */
+  questions: AskUserQuestion[];
 };
 
 /** The user answered; the subagent is resuming. */
@@ -159,6 +168,8 @@ export type SubagentUserRespondedEvent = {
   agent_name: string;
   agent_id: string;
   request_id: string;
+  /** Position-matched to the ask's questions. Absent on an older backend. */
+  answers?: AskUserAnswer[];
 };
 
 export type CustomEvent =
@@ -205,6 +216,23 @@ export interface ChildRow {
   status: "running" | "complete";
 }
 
+/**
+ * One ask_user batch this specialist raised, and what came back.
+ *
+ * A list, not a single field: `ASK_USER_BATCH_CAP` is one batch per *dispatch*,
+ * and a parallel stage runs several dispatches whose events interleave — so
+ * asked/answered are matched on `requestId`, never on arrival order.
+ */
+export interface AskRow {
+  requestId: string;
+  questions: AskUserQuestion[];
+  /** Position-matched to `questions`. `null` means the answers are not known
+   *  here: either still pending, or a cold load — the durable transcript
+   *  carries the ask but not the reply (`_project_message` strips content). */
+  answers: AskUserAnswer[] | null;
+  answered: boolean;
+}
+
 export interface SubagentRow {
   callId: string;
   stage: number;
@@ -220,6 +248,8 @@ export interface SubagentRow {
   /** Sub-sub-agents this row delegated to, in the order they were dispatched.
    *  Several `running` at once is the visible proof of parallel delegation. */
   children: ChildRow[];
+  /** ask_user batches raised by this dispatch, in the order they were asked. */
+  asks: AskRow[];
 }
 
 export interface ActivityTimeline {
@@ -269,6 +299,8 @@ export function reduceActivity(
   events: CustomEvent[],
 ): Map<string, ActivityTimeline> {
   const turns: DraftTurn[] = [];
+  /** Finished dispatches' transcripts — the cold-load source for asks. */
+  const transcriptByCallId = new Map<string, unknown[]>();
   let current: DraftTurn | null = null;
 
   for (const entry of log) {
@@ -313,6 +345,7 @@ export function reduceActivity(
           durationMs: null,
           tools: [],
           children: [],
+          asks: [],
         };
         if (!current.subagentsByCallId.has(entry.call_id)) {
           current.subagentOrder.push(entry.call_id);
@@ -336,6 +369,12 @@ export function reduceActivity(
           if (existing.tools.length === 0) {
             existing.tools = extractToolsFromTranscript(entry.transcript);
           }
+          // Asks are NOT resolved here: the live events that carry the
+          // answers are applied after this pass, and a transcript-derived ask
+          // would duplicate them (an ask's `request_id` hashes the questions,
+          // the transcript's key is the tool-call id — they never match). The
+          // transcript is kept as the cold-load fallback, consumed below.
+          transcriptByCallId.set(entry.call_id, entry.transcript);
           if (existing.children.length === 0) {
             existing.children = extractChildrenFromTranscript(entry.transcript);
           } else {
@@ -407,28 +446,11 @@ export function reduceActivity(
           durationMs: null,
           tools: [],
           children: [],
+          asks: [],
         };
         liveTurn.subagentOrder.push(ev.call_id);
         liveTurn.subagentsByCallId.set(ev.call_id, row);
         knownCallIds.add(ev.call_id);
-        continue;
-      }
-      if (ev.kind === "subagent_asked_user") {
-        // The specialist is parked on a question. Without this the row kept
-        // rendering as "running" with a ticking clock while nothing was
-        // happening and the person was the one being waited on.
-        const row = liveTurn.subagentsByCallId.get(ev.call_id);
-        if (!row) continue;
-        row.status = "awaiting";
-        continue;
-      }
-      if (ev.kind === "subagent_user_responded") {
-        // Answered — back to work. This is what makes the panel move again the
-        // instant you submit, instead of staying frozen for the whole resume
-        // round-trip (which includes the subagent's next model call).
-        const row = liveTurn.subagentsByCallId.get(ev.call_id);
-        if (!row) continue;
-        if (row.status === "awaiting") row.status = "running";
         continue;
       }
       if (ev.kind === "subagent_tool_call") {
@@ -439,6 +461,7 @@ export function reduceActivity(
         // made a specialist running three children in parallel look exactly
         // like one running none — which is the whole reason the concurrency
         // deepagents already does was invisible.
+        if (ev.tool_name === ASK_USER_TOOL) continue;
         if (ev.tool_name === DELEGATION_TOOL) {
           if (
             ev.tool_call_id &&
@@ -477,6 +500,70 @@ export function reduceActivity(
         });
       }
     }
+  }
+
+  // ---------------------------------------------------------------------
+  // Ask/answer overlay — applied across EVERY turn, not just the live one.
+  //
+  // The rest of the live overlay is deliberately scoped to the active turn.
+  // Asks cannot be: the answers exist only in these events (the durable
+  // transcript carries the ask but not the reply), so scoping them to the
+  // active turn meant the real answer showed during the run and silently
+  // downgraded to a bare "answered" the instant `final_emitted` closed the
+  // turn. `call_id` is unique per dispatch, so a cross-turn lookup is
+  // unambiguous.
+  // ---------------------------------------------------------------------
+  const findRow = (callId: string): SubagentRow | undefined => {
+    for (const t of turns) {
+      const r = t.subagentsByCallId.get(callId);
+      if (r) return r;
+    }
+    return undefined;
+  };
+  for (const ev of events) {
+    if (ev.kind === "subagent_asked_user") {
+      const row = findRow(ev.call_id);
+      if (!row) continue;
+      // Only a row still in flight is "parked on a question" — a replayed
+      // event must not resurrect a finished one.
+      if (row.status === "running") row.status = "awaiting";
+      if (!row.asks.some((a) => a.requestId === ev.request_id)) {
+        row.asks.push({
+          requestId: ev.request_id,
+          questions: ev.questions ?? [],
+          answers: null,
+          answered: false,
+        });
+      }
+      continue;
+    }
+    if (ev.kind === "subagent_user_responded") {
+      // Answered — back to work. This is what makes the panel move again the
+      // instant you submit, instead of staying frozen for the whole resume
+      // round-trip (which includes the subagent's next model call).
+      const row = findRow(ev.call_id);
+      if (!row) continue;
+      if (row.status === "awaiting") row.status = "running";
+      // Matched on request_id: a parallel stage interleaves several rows'
+      // asks, so arrival order proves nothing about which ask this answers.
+      const ask = row.asks.find((a) => a.requestId === ev.request_id);
+      if (ask) {
+        ask.answered = true;
+        ask.answers = ev.answers ?? null;
+      }
+    }
+  }
+
+  // Cold load: no events this session, so recover the questions from the
+  // transcript. The answers are genuinely unavailable there — the projection
+  // strips message content — so they stay `null` and the panel says
+  // "answered" rather than rendering a blank that would read as a bug.
+  for (const [callId, transcript] of transcriptByCallId) {
+    const row = findRow(callId);
+    if (!row) continue;
+    if (row.asks.length === 0) row.asks = asksFromTranscript(transcript);
+    // The dispatch got past its ask, so it was answered (or skipped).
+    for (const ask of row.asks) ask.answered = true;
   }
 
   // Project drafts → public ActivityTimeline objects keyed by turnId.
@@ -563,6 +650,10 @@ interface TranscriptMessage {
 /** deepagents names its delegation tool `task`. */
 const DELEGATION_TOOL = "task";
 
+/** Rendered as a Q&A block, not as a tool row — showing both would print the
+ *  same questions twice, once as prose and once as a parameters dump. */
+const ASK_USER_TOOL = "ask_user";
+
 function asChild(
   toolCallId: string | null,
   args: unknown,
@@ -603,6 +694,42 @@ function extractChildrenFromTranscript(transcript: unknown[]): ChildRow[] {
   return rows;
 }
 
+/**
+ * Recover ask_user batches from a finished subagent's transcript.
+ *
+ * Questions only: they are the tool call's own `args`, which the transcript
+ * projection keeps. The answers were in the ToolMessage *content*, which it
+ * deliberately does not — so they come back `null` and the panel says
+ * "answered" rather than guessing.
+ */
+function asksFromTranscript(transcript: unknown[]): AskRow[] {
+  const out: AskRow[] = [];
+  const seen = new Set<string>();
+  for (const raw of transcript) {
+    if (!raw || typeof raw !== "object") continue;
+    const m = raw as TranscriptMessage;
+    const kind = m.role ?? m.type;
+    if (kind !== "ai" && kind !== "AIMessage") continue;
+    for (const c of Array.isArray(m.tool_calls) ? m.tool_calls : []) {
+      if (c?.name !== ASK_USER_TOOL) continue;
+      const requestId = typeof c?.id === "string" ? c.id : `ask:${out.length}`;
+      if (seen.has(requestId)) continue;
+      seen.add(requestId);
+      out.push({
+        requestId,
+        questions: coerceAskQuestions(
+          (c?.args as { questions?: unknown } | undefined)?.questions,
+        ),
+        answers: null,
+        // Read from a completed transcript: the dispatch got past the ask, so
+        // it was answered (or skipped) one way or another.
+        answered: true,
+      });
+    }
+  }
+  return out;
+}
+
 function extractToolsFromTranscript(transcript: unknown[]): ToolChip[] {
   const chips: ToolChip[] = [];
   const seen = new Set<string>();
@@ -618,6 +745,8 @@ function extractToolsFromTranscript(transcript: unknown[]): ToolChip[] {
       if (!name) continue;
       // Delegations render as nested rows, not chips — see ChildRow.
       if (name === DELEGATION_TOOL) continue;
+      // Asks render as a Q&A block — see `asksFromTranscript`.
+      if (name === ASK_USER_TOOL) continue;
       const key = id ?? `${name}:${chips.length}`;
       if (seen.has(key)) continue;
       seen.add(key);

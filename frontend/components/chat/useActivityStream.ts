@@ -8,6 +8,7 @@ import {
   type ActivityTimeline,
   type CustomEvent as ActivityCustomEvent,
 } from "./activityReducer";
+import { coerceAskQuestions, type AskUserAnswer } from "@/lib/control-plane";
 
 /**
  * Bind the supervisor's activity stream into a per-turn timeline map.
@@ -179,7 +180,7 @@ function coerceCustomEvent(data: unknown): ActivityCustomEvent | null {
         agent_name: o.agent_name,
         agent_id: o.agent_id,
         request_id: o.request_id,
-        questionCount: Array.isArray(o.questions) ? o.questions.length : 0,
+        questions: coerceAskQuestions(o.questions),
       };
     }
     return null;
@@ -197,6 +198,7 @@ function coerceCustomEvent(data: unknown): ActivityCustomEvent | null {
         agent_name: o.agent_name,
         agent_id: o.agent_id,
         request_id: o.request_id,
+        answers: Array.isArray(o.answers) ? coerceAnswers(o.answers) : undefined,
       };
     }
     return null;
@@ -240,4 +242,21 @@ function isActivityLogEntry(x: unknown): x is ActivityLogEntry {
     default:
       return false;
   }
+}
+
+/** `answers` off the wire — option ids the person picked, plus free text. */
+function coerceAnswers(raw: unknown[]): AskUserAnswer[] {
+  const out: AskUserAnswer[] = [];
+  for (const a of raw) {
+    if (!a || typeof a !== "object") {
+      out.push({ selected: [] });
+      continue;
+    }
+    const o = a as Record<string, unknown>;
+    out.push({
+      selected: Array.isArray(o.selected) ? o.selected.map(String) : [],
+      ...(typeof o.other === "string" ? { other: o.other } : {}),
+    });
+  }
+  return out;
 }
