@@ -29,7 +29,7 @@ from starlette.routing import Mount, Route
 
 from .auth import BearerAuthMiddleware
 from .config import Settings, load_settings
-from .db import close_pool, init_pool
+from .db import close_pool, connection, init_pool
 from .migrate import bootstrap as bootstrap_db
 from .migrate import bootstrap_lock
 from .seed import seed_if_empty
@@ -104,6 +104,22 @@ def build_app(settings: Settings) -> Starlette:
                 log.info("memory-server.shutdown")
 
     async def healthz(_: Request) -> JSONResponse:
+        """Liveness AND readiness — the DB is the only dependency that matters.
+
+        This was a static 200, so compose reported the service healthy exactly
+        when it was most broken: pool dead, every tool call failing, container
+        green. Nothing gates its own startup on this healthcheck, so a 503 here
+        marks only the memory server unhealthy — which is the truth.
+        """
+        try:
+            async with connection() as conn:
+                await conn.execute("SELECT 1")
+        except Exception as exc:  # noqa: BLE001
+            log.warning("memory-server.healthz_db_failed", error=str(exc))
+            return JSONResponse(
+                {"status": "error", "service": "memory-server", "db": str(exc)[:200]},
+                status_code=503,
+            )
         return JSONResponse({"status": "ok", "service": "memory-server"})
 
     return Starlette(

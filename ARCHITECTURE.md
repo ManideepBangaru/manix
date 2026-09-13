@@ -699,6 +699,55 @@ GET    /providers                   # list of supported providers + their models
 
 ## Design changelog (post-lock)
 
+### 2026-09-13 — The extractor gets a cursor that actually moves
+
+**Change.** New `apps/memory-server/migrations/004_extraction_cursors.sql`: a real
+`extraction_cursors` table plus an equality index on `semantic_facts (owner_user_id, source)`.
+`find_last_source_cursor` is deleted. `apply_extraction` validates its `source` and short-circuits
+when already applied. Insert + supersede + cursor move in one transaction (`semantic.write_extraction`).
+`recall_facts` is bounded and confidence-ranked. Seed confidences scaled down. Episodic rows trimmed
+at write time. `/healthz` checks the database.
+
+**Why.** Four defects that compound into "burns an LLM call per turn forever, and sometimes writes
+contradictions".
+
+- **The cursor only existed as a side effect of inserting a fact.** It was recovered by reading back
+  the most recent `semantic_facts.source` matching the thread. But the extractor's own prompt says
+  producing zero facts is the common outcome — and zero facts means no row, no cursor, so the same
+  slice was re-sent on the next turn, and the turn after, growing each time. The cursor now moves on
+  every apply, zero facts included. That one property is what migration 004 is for.
+- **The recovery query used an unescaped `LIKE`**, so a `_` anywhere in a thread id was a
+  single-character wildcard. Thread ids are UUIDs today, which is the only reason it never bit. Gone
+  with the helper.
+- **`apply_extraction` is an MCP tool and trusted its `source` argument** — any string, including one
+  already applied, so any retry double-inserted the whole batch. It is now parsed against the two
+  formats ADR-0006 locks, and an already-applied source is a no-op.
+- **Insert-then-supersede were separate auto-committing calls.** A fact superseded between them left
+  both rows with `superseded_by IS NULL` — two contradictory current truths, unwalkable-back. One
+  transaction now, with the supersede adjudication (strictly-higher-confidence, server-authoritative)
+  done up front so the write itself is dumb.
+
+**Two more, smaller but live.** `recall_facts` was unbounded while being spliced into every chitchat
+prompt; it is now capped and ordered by confidence, so truncation drops the least-certain facts. And
+seeded facts sat at 0.95 while the extraction prompts cap the model at 0.95 and supersession requires
+*strictly* greater — meaning a fresh install shipped fabricated preferences that permanently
+outranked anything the user said. The ladder is scaled (0.95/0.9/0.85 → 0.8/0.75/0.7), preserving its
+shape.
+
+**A failing extraction still retries, deliberately.** The cursor advances only on a successful apply,
+so a failure re-sends the slice next turn along with whatever is new. That converges as soon as one
+call succeeds and costs at most one LLM call per user turn — extraction is triggered per turn, not on
+a timer, so there is no runaway.
+
+**Not done.** The `md5(fact)` unique index from the phase plan. It needs a dedup DELETE over existing
+rows, and no Postgres can run in the authoring environment — an unverified destructive DELETE against
+a user's memory store is not worth a redundant-row guard. Deferred with the two design notes that
+make it correct (it must be partial on `superseded_by IS NULL`) — see `DEFERRED.md`.
+
+**Verification.** First `apps/memory-server/tests/`. Source parsing and the supersede index remap are
+pure and always run; the migration, the transaction and the cursor upsert are DB-gated and skip
+without Postgres, which is what they do in this environment.
+
 ### 2026-09-13 — One ask-user policy, enforced by a marker
 
 **Change.** The router now ends an under-specified task with `MISSING: <axis>, <axis>`, and

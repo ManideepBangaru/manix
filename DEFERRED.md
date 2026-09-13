@@ -234,6 +234,42 @@ namespaces inconsistent.
 
 **Status.** Rebuilt as a standalone MCP server (`apps/memory-server/`), not an embedded LangGraph `Store`. See [ADR-0001](docs/adr/0001-memory-as-standalone-mcp-server.md) and [docs/plans/memory-architecture-plan.md](docs/plans/memory-architecture-plan.md). Steps 1–4 shipped; Step 6 in progress; Step 5 (document feedback UI) deferred — see entry below.
 
+### Unique index on `(owner, scope, agent_id, memory_type, md5(fact))`
+
+**Why deferred.** It was scoped into the v1.12 memory-correctness pass and
+dropped mid-phase. `ON CONFLICT DO NOTHING` on a duplicate fact is a
+nice-to-have; the cursor table and the insert+supersede transaction shipped in
+that phase are the actual defects, and this one carries a risk they don't.
+
+Creating the index requires first deleting existing duplicates, and a DELETE
+that keeps the wrong row is unrecoverable user data. There is no Postgres
+available in the environment the change was written in — no server, no Docker,
+and a local cluster cannot start under the sandbox — so the dedup could not be
+executed even once before shipping. An unverified destructive DELETE against
+someone's memory store is not worth a constraint that only saves a redundant
+row.
+
+**Two design notes for whoever picks it up**, both easy to get wrong:
+
+1. It must be **partial**: `WHERE superseded_by IS NULL`. The full-history
+   version is incorrect. "I like sci-fi" → "I don't like sci-fi" → "I like
+   sci-fi again" is a legitimate sequence, and the third assertion's tuple
+   matches the first's. A non-partial index makes `ON CONFLICT DO NOTHING`
+   silently drop it, leaving the user's current preference wrong with no error.
+   The constraint you actually want is "one *current* row per distinct fact".
+2. The dedup must keep the earliest row **among current rows only**, and
+   re-point any `superseded_by` that referenced a row it deletes — or the
+   foreign key nulls the pointer and a superseded row quietly becomes current
+   truth again.
+
+**Trigger.** Evidence of duplicate current facts in a real store — `SELECT
+md5(fact), count(*) ... GROUP BY 1 HAVING count(*) > 1` returning rows — plus a
+Postgres to run the dedup against.
+
+**Schema hooks.** None. Additive when it lands.
+
+---
+
 ### `forget` / preference-reset tool on memory-server
 
 **Why deferred.** "Reset my preferences" surfaced as a real user request

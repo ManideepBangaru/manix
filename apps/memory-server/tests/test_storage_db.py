@@ -1,0 +1,155 @@
+"""Migration 004 + the write transaction, against a real Postgres.
+
+Skipped unless `MEMORY_DATABASE_URL` (default: the compose DSN) answers. The
+migration and the transaction are the two pieces of this change that cannot be
+verified any other way — a DELETE ordering or an ON CONFLICT target is not the
+kind of thing a mock tells you about. Run them with `docker compose up postgres
+memory-server` and then `uv run --extra dev pytest` in this directory.
+
+Everything here confines itself to a test-only `owner_user_id` and cleans up
+after itself, so it is safe against a developer's real memory DB.
+"""
+
+from __future__ import annotations
+
+import os
+import uuid
+
+import pytest
+
+from memory_server import db
+from memory_server.extractor.runner import thread_source
+from memory_server.storage import semantic
+
+_URL = os.environ.get(
+    "MEMORY_DATABASE_URL", "postgresql://harness:harness@localhost:5432/memory"
+)
+_OWNER = "pytest-memory-server"
+
+
+def _reachable() -> bool:
+    import psycopg
+
+    try:
+        with psycopg.connect(_URL, connect_timeout=2) as conn:
+            conn.execute("SELECT 1 FROM extraction_cursors LIMIT 1")
+        return True
+    except Exception:
+        return False
+
+
+requires_db = pytest.mark.skipif(
+    not _reachable(),
+    reason="memory DB unreachable or migration 004 not applied",
+)
+
+
+@pytest.fixture
+async def pool() -> object:
+    await db.init_pool(_URL)
+    try:
+        yield None
+    finally:
+        async with db.connection() as conn:
+            await conn.execute(
+                "DELETE FROM semantic_facts WHERE owner_user_id = %s", (_OWNER,)
+            )
+            await conn.execute(
+                "DELETE FROM extraction_cursors WHERE owner_user_id = %s", (_OWNER,)
+            )
+            await conn.commit()
+        await db.close_pool()
+
+
+@requires_db
+async def test_zero_fact_apply_advances_the_cursor(pool: object) -> None:
+    thread_id = f"t-{uuid.uuid4().hex}"
+    assert await semantic.get_thread_cursor(owner_user_id=_OWNER, thread_id=thread_id) is None
+
+    inserted, superseded = await semantic.write_extraction(
+        owner_user_id=_OWNER,
+        source=thread_source(thread_id, "m-1"),
+        new_facts=[],
+        supersedes=[],
+        thread_cursor=(thread_id, "m-1"),
+    )
+    assert (inserted, superseded) == ([], [])
+    assert await semantic.get_thread_cursor(
+        owner_user_id=_OWNER, thread_id=thread_id
+    ) == "m-1"
+
+    # Upsert, not insert — a second apply on the same thread moves it.
+    await semantic.write_extraction(
+        owner_user_id=_OWNER,
+        source=thread_source(thread_id, "m-4"),
+        new_facts=[],
+        supersedes=[],
+        thread_cursor=(thread_id, "m-4"),
+    )
+    assert await semantic.get_thread_cursor(
+        owner_user_id=_OWNER, thread_id=thread_id
+    ) == "m-4"
+
+
+@requires_db
+async def test_insert_and_supersede_land_together(pool: object) -> None:
+    """The pair used to be two auto-committing calls, so a crash between them
+    left both rows with `superseded_by IS NULL` — two contradictory truths."""
+    thread_id = f"t-{uuid.uuid4().hex}"
+    old_id = await semantic.insert_fact(
+        owner_user_id=_OWNER,
+        scope="global",
+        agent_id="*",
+        fact="likes sci-fi",
+        confidence=0.6,
+        source=thread_source(thread_id, "m-0"),
+    )
+
+    inserted, superseded = await semantic.write_extraction(
+        owner_user_id=_OWNER,
+        source=thread_source(thread_id, "m-2"),
+        new_facts=[("dislikes sci-fi", 0.9)],
+        supersedes=[(old_id, 0)],
+        thread_cursor=(thread_id, "m-2"),
+    )
+    assert len(inserted) == 1
+    assert superseded == [old_id]
+
+    current = await semantic.recall_facts(owner_user_id=_OWNER, scope="global")
+    assert [f.fact for f in current] == ["dislikes sci-fi"]
+
+    everything = await semantic.recall_facts(
+        owner_user_id=_OWNER, scope="global", include_superseded=True
+    )
+    old = next(f for f in everything if f.id == old_id)
+    assert old.superseded_by == inserted[0]
+
+
+@requires_db
+async def test_source_exists_is_an_equality_check(pool: object) -> None:
+    await semantic.insert_fact(
+        owner_user_id=_OWNER,
+        scope="global",
+        agent_id="*",
+        fact="from a document",
+        confidence=0.7,
+        source="doc:abc",
+    )
+    assert await semantic.source_exists(owner_user_id=_OWNER, source="doc:abc")
+    # `_` is a LIKE wildcard; the helper this replaced would have matched here.
+    assert not await semantic.source_exists(owner_user_id=_OWNER, source="doc:a_c")
+
+
+@requires_db
+async def test_recall_is_bounded_and_confidence_ranked(pool: object) -> None:
+    for i in range(5):
+        await semantic.insert_fact(
+            owner_user_id=_OWNER,
+            scope="global",
+            agent_id="*",
+            fact=f"fact {i}",
+            confidence=0.1 * (i + 1),
+            source=f"doc:seed-{i}",
+        )
+    top = await semantic.recall_facts(owner_user_id=_OWNER, scope="global", limit=2)
+    assert [f.fact for f in top] == ["fact 4", "fact 3"]
