@@ -209,11 +209,27 @@ export type SubagentUserRespondedEvent = {
   answers?: AskUserAnswer[];
 };
 
+/**
+ * Reasoning as it arrives, one event per model call that produced any.
+ *
+ * Carries the **cumulative** list, not a delta, so it is idempotent and
+ * interchangeable with the durable `subagent_reasoning` activity_log entry —
+ * both replace, and a replayed event cannot double a thought up.
+ */
+export type SubagentReasoningEvent = {
+  kind: "subagent_reasoning";
+  call_id: string;
+  agent_name: string;
+  agent_id: string;
+  blocks: string[];
+};
+
 export type CustomEvent =
   | SubagentStartedEvent
   | SubagentToolCallEvent
   | SubagentAskedUserEvent
-  | SubagentUserRespondedEvent;
+  | SubagentUserRespondedEvent
+  | SubagentReasoningEvent;
 
 // ---------------------------------------------------------------------------
 // Output shapes (consumed by <ActivityPanel/>).
@@ -513,6 +529,13 @@ export function reduceActivity(
         liveTurn.subagentOrder.push(ev.call_id);
         liveTurn.subagentsByCallId.set(ev.call_id, row);
         knownCallIds.add(ev.call_id);
+        continue;
+      }
+      if (ev.kind === "subagent_reasoning") {
+        // Replace, not append: the event is cumulative, so this is idempotent
+        // and agrees with the durable entry when both are present.
+        const row = liveTurn.subagentsByCallId.get(ev.call_id);
+        if (row) row.reasoning = ev.blocks ?? [];
         continue;
       }
       if (ev.kind === "subagent_tool_call") {

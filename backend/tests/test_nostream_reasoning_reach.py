@@ -315,3 +315,76 @@ def test_openai_summaries_normalise_to_reasoning_blocks() -> None:
     out, kinds = _reasoning_from_messages([msg])
     assert out == ["Checking this week's AI news.", "Then grouping by topic."]
     assert kinds == {"reasoning", "text"}
+
+
+# ---------------------------------------------------------------------------
+# Live emission
+# ---------------------------------------------------------------------------
+
+
+def test_live_events_are_cumulative_not_deltas() -> None:
+    """Cumulative makes the live event idempotent and interchangeable with the
+    durable activity_log entry — the reducer replaces on both, so a replayed
+    event cannot double a thought up."""
+    from harness.subagent_dispatch import _emit_reasoning_chunk
+    from harness.subagent_factory import SubagentBuild
+
+    sent: list[dict[str, Any]] = []
+    build = SubagentBuild(
+        id="a1", owner_id="me", name="agent", description="", graph=None, version=1
+    )
+    acc: list[str] = []
+    seen: set[str] = set()
+
+    for i, text in enumerate(("First.", "Second."), start=1):
+        msg = AIMessage(
+            id=f"ai-{i}",
+            content=[{"type": "thinking", "thinking": text, "signature": "s"}],
+            response_metadata={"model_provider": "anthropic"},
+        )
+        _emit_reasoning_chunk(sent.append, (msg, {}), build, "c1", acc, seen)
+
+    assert [e["blocks"] for e in sent] == [["First."], ["First.", "Second."]]
+
+
+def test_live_events_dedupe_on_message_id() -> None:
+    """The same message can legitimately reach the stream more than once."""
+    from harness.subagent_dispatch import _emit_reasoning_chunk
+    from harness.subagent_factory import SubagentBuild
+
+    sent: list[dict[str, Any]] = []
+    build = SubagentBuild(
+        id="a1", owner_id="me", name="agent", description="", graph=None, version=1
+    )
+    msg = AIMessage(
+        id="ai-1",
+        content=[{"type": "thinking", "thinking": "Once.", "signature": "s"}],
+        response_metadata={"model_provider": "anthropic"},
+    )
+    acc: list[str] = []
+    seen: set[str] = set()
+    _emit_reasoning_chunk(sent.append, (msg, {}), build, "c1", acc, seen)
+    _emit_reasoning_chunk(sent.append, (msg, {}), build, "c1", acc, seen)
+
+    assert len(sent) == 1
+    assert acc == ["Once."]
+
+
+def test_live_emission_is_silent_when_there_is_no_reasoning() -> None:
+    """A text-only turn must not push an empty event on every model call."""
+    from harness.subagent_dispatch import _emit_reasoning_chunk
+    from harness.subagent_factory import SubagentBuild
+
+    sent: list[dict[str, Any]] = []
+    build = SubagentBuild(
+        id="a1", owner_id="me", name="agent", description="", graph=None, version=1
+    )
+    _emit_reasoning_chunk(
+        sent.append,
+        (AIMessage(id="ai-1", content=[{"type": "text", "text": "answer"}]), {}),
+        build,
+        "c1",
+        [],
+        set(),
+    )
+    assert sent == []

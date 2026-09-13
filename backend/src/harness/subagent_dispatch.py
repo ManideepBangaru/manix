@@ -350,6 +350,14 @@ async def invoke_subagent(
             writer = None
 
     seen_tool_call_ids: set[str] = set()
+    # Live reasoning, emitted as the agent loops so the panel fills in during a
+    # long dispatch instead of appearing whole at the end. The durable record is
+    # still read from the final state below — per ADR-0015 the live event is an
+    # optimisation, never the record, so if the stream turns out to carry
+    # nothing (as it did in one production run we could not explain) the panel
+    # simply behaves as it did before.
+    live_reasoning: list[str] = []
+    seen_reasoning_ids: set[str] = set()
     # The ask_user exchanges this dispatch resolved, in order. Returned so the
     # node can persist them: the live custom events are the only other record
     # and they die with the browser session.
@@ -375,6 +383,10 @@ async def invoke_subagent(
                 mode, payload = event
                 if mode == "messages":
                     _emit_message_chunk(writer, payload, build, call_id, seen_tool_call_ids)
+                    _emit_reasoning_chunk(
+                        writer, payload, build, call_id,
+                        live_reasoning, seen_reasoning_ids,
+                    )
                 elif mode == "values" and isinstance(payload, dict):
                     final_state = payload
         except GraphInterrupt:
@@ -519,6 +531,71 @@ async def invoke_subagent(
 #: `_project_message` was written to eliminate. Head-retained: the opening of a
 #: thought says what it is about; the tail is where it repeats itself.
 _REASONING_CAP_CHARS = 4000
+
+
+def _emit_reasoning_chunk(
+    writer: Any,
+    payload: Any,
+    build: SubagentBuild,
+    call_id: str,
+    acc: list[str],
+    seen_ids: set[str],
+) -> None:
+    """Emit reasoning as it arrives, one event per model call that produced any.
+
+    Sends the **cumulative** list every time rather than a delta, so the event
+    is idempotent and interchangeable with the durable `activity_log` entry:
+    the frontend reducer replaces on both, and a replayed or duplicated event
+    cannot double a thought up.
+
+    Deduped on message id, because the same message can legitimately reach the
+    stream more than once.
+    """
+    if writer is None or not isinstance(payload, tuple):
+        return
+    parts = cast("tuple[Any, ...]", payload)
+    if len(parts) < 1:
+        return
+    chunk: Any = parts[0]
+    mid_any: Any = getattr(chunk, "id", None)
+    mid = mid_any if isinstance(mid_any, str) else None
+    if mid is not None and mid in seen_ids:
+        return
+
+    blocks, _ = _reasoning_from_messages([cast("BaseMessage", chunk)])
+    if not blocks:
+        return
+    if mid is not None:
+        seen_ids.add(mid)
+
+    # Respect the same budget the durable record uses, so the live view can
+    # never show more than the turn will keep.
+    for text_val in blocks:
+        used = sum(len(t) for t in acc)
+        if used >= _REASONING_CAP_CHARS:
+            break
+        room = _REASONING_CAP_CHARS - used
+        acc.append(text_val[:room] + "…" if len(text_val) > room else text_val)
+
+    try:
+        writer(
+            {
+                "kind": "subagent_reasoning",
+                "ts": _now_iso_dispatch(),
+                "call_id": call_id,
+                "agent_name": build.name,
+                "agent_id": build.id,
+                "blocks": list(acc),
+            }
+        )
+    except Exception:  # pragma: no cover - defensive
+        pass
+
+
+def _now_iso_dispatch() -> str:
+    from datetime import UTC, datetime
+
+    return datetime.now(UTC).isoformat()
 
 
 def _reasoning_from_messages(

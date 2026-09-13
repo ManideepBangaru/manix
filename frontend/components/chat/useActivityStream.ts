@@ -203,6 +203,23 @@ function coerceCustomEvent(data: unknown): ActivityCustomEvent | null {
     }
     return null;
   }
+  if (o.kind === "subagent_reasoning") {
+    if (
+      typeof o.call_id === "string" &&
+      typeof o.agent_name === "string" &&
+      typeof o.agent_id === "string" &&
+      Array.isArray(o.blocks)
+    ) {
+      return {
+        kind: "subagent_reasoning",
+        call_id: o.call_id,
+        agent_name: o.agent_name,
+        agent_id: o.agent_id,
+        blocks: o.blocks.filter((b): b is string => typeof b === "string"),
+      };
+    }
+    return null;
+  }
   if (o.kind === "subagent_tool_call") {
     if (
       typeof o.call_id === "string" &&

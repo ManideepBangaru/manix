@@ -2604,3 +2604,42 @@ establish by elimination.
 API), `docs/adr/0015-reasoning-in-the-activity-panel.md`.
 
 **Classification.** Tweak — one function moved, one log field added.
+
+---
+
+### 2026-09-13 — Reasoning fills in during the dispatch, not only at the end
+
+Reasoning appeared all at once when a dispatch finished, because it was read
+off the subagent's final state. On a 36-second turn the panel sat empty and
+then filled.
+
+**A spike settled whether a live path was even possible**, and corrected the
+earlier ones: previous spikes used hand-rolled `StateGraph`s, but the thing we
+run is `create_deep_agent`. Built against the real topology — a deepagent with a
+scripted model returning reasoning plus a tool call, streamed exactly as
+`_drive` streams it — the messages channel **does** carry reasoning, one event
+per model call, each at the moment it happens.
+
+(That leaves the earlier production run where the identical stream carried
+nothing still unexplained. Which is why the live path is additive only.)
+
+- `_emit_reasoning_chunk` emits a `subagent_reasoning` custom event whenever a
+  streamed message carries reasoning blocks, deduped on message id.
+- **The event is cumulative, not a delta.** That makes it idempotent and
+  interchangeable with the durable `activity_log` entry: the reducer replaces on
+  both, so a replayed or duplicated event cannot double a thought up, and the
+  live and durable paths cannot disagree.
+- It respects the same 4 KB budget, so the live view can never show more than
+  the turn will keep.
+- **The durable record is unchanged** — still read from the final state at
+  dispatch end. Per ADR-0015 the live event is an optimisation, never the
+  record. If the stream carries nothing, as it did in that one production run,
+  the panel behaves exactly as it did before rather than regressing.
+
+**Files.** `backend/src/harness/subagent_dispatch.py`,
+`backend/tests/test_nostream_reasoning_reach.py` (+3 tests),
+`frontend/components/chat/activityReducer.ts`,
+`frontend/components/chat/useActivityStream.ts`,
+`frontend/components/chat/__tests__/activityReducer.test.ts` (+3 tests).
+
+**Classification.** Tweak — one additive event on an existing channel.

@@ -1077,3 +1077,93 @@ describe("reasoning", () => {
     expect(reduceActivity(log, []).get(IN_FLIGHT)!.subagents[0].reasoning).toHaveLength(1);
   });
 });
+
+describe("live reasoning", () => {
+  const started: CustomEvent = {
+    kind: "subagent_started",
+    call_id: "c1",
+    agent_name: "movie-agent",
+    agent_id: "a1",
+    task: "recommend films",
+    stage: 0,
+    ts: ts(10),
+  };
+  const log: ActivityLogEntry[] = [
+    { kind: "router_decided", ts: ts(0), mode: "delegate", rationale: "r" },
+  ];
+
+  it("fills in mid-run, before the dispatch has finished", () => {
+    const t = reduceActivity(log, [
+      started,
+      {
+        kind: "subagent_reasoning",
+        call_id: "c1",
+        agent_name: "movie-agent",
+        agent_id: "a1",
+        blocks: ["First thought."],
+      },
+    ]).get(IN_FLIGHT)!;
+    expect(t.subagents[0].reasoning).toEqual(["First thought."]);
+  });
+
+  it("replaces on each event, because the event is cumulative", () => {
+    // A delta would double up on replay; the cumulative shape makes the live
+    // event and the durable entry interchangeable.
+    const t = reduceActivity(log, [
+      started,
+      {
+        kind: "subagent_reasoning",
+        call_id: "c1",
+        agent_name: "movie-agent",
+        agent_id: "a1",
+        blocks: ["First thought."],
+      },
+      {
+        kind: "subagent_reasoning",
+        call_id: "c1",
+        agent_name: "movie-agent",
+        agent_id: "a1",
+        blocks: ["First thought.", "Second thought."],
+      },
+    ]).get(IN_FLIGHT)!;
+    expect(t.subagents[0].reasoning).toEqual([
+      "First thought.",
+      "Second thought.",
+    ]);
+  });
+
+  it("agrees with the durable entry rather than doubling it", () => {
+    const t = reduceActivity(
+      [
+        ...log,
+        {
+          kind: "subagent_started",
+          ts: ts(10),
+          call_id: "c1",
+          agent_name: "movie-agent",
+          agent_id: "a1",
+          task: "recommend films",
+          stage: 0,
+        },
+        {
+          kind: "subagent_reasoning",
+          ts: ts(15),
+          call_id: "c1",
+          agent_name: "movie-agent",
+          agent_id: "a1",
+          blocks: ["First thought.", "Second thought."],
+        },
+      ],
+      [
+        {
+          kind: "subagent_reasoning",
+          call_id: "c1",
+          agent_name: "movie-agent",
+          agent_id: "a1",
+          blocks: ["First thought.", "Second thought."],
+        },
+      ],
+    ).get(IN_FLIGHT)!;
+    expect(t.subagents[0].reasoning).toHaveLength(2);
+  });
+});
