@@ -1945,3 +1945,41 @@ hand. `Chat.tsx` now pins the scroll container to the bottom.
 **Files.** `frontend/components/chat/Chat.tsx`.
 
 **Classification.** Tweak — one component, no schema or topology change.
+
+---
+
+### 2026-09-13 — Activity Panel: tool calls become expandable rows (tweak)
+
+Tool calls rendered as `JSON.stringify(args)` truncated to 80 characters inside
+a pill, with the full string only as a `title` tooltip — unreadable, and the
+interesting half was usually the half that got cut. There was no way to expand
+one.
+
+Reworked to follow the AI Elements `Tool` / `ToolHeader` / `ToolInput` anatomy
+(the pattern the LangChain frontend docs point at for tool-call rendering):
+
+- `ToolChip` now carries the **raw `args`** rather than a pre-stringified
+  preview — a JSON blob cannot be split back into labelled rows.
+- New exported `toolArgRows(args)` in `activityReducer.ts` flattens a call's
+  arguments into `{ key, value, block }` rows: scalars inline, objects and
+  arrays pretty-printed and flagged `block` for a `<pre>`. A non-object arg
+  (some tools send a bare string) becomes a single `input` row instead of being
+  dropped.
+- `ActivityPanel` renders each call as a native `<details>` — collapsed shows
+  the tool *name* and a parameter count, never the arguments; expanded shows
+  the labelled rows. Native disclosure, so it is keyboard-accessible and holds
+  no state.
+- `.rf-toolstrip` is therefore a **column** of rows, not a wrapped strip of
+  pills. The `.rf-tool-chip` rules and the already-dead `.rf-tool-spinner` are
+  gone.
+- `.rf-child-task` (sub-sub-agent sub-task) clamps to two wrapped lines instead
+  of one ellipsised line.
+
+**Inputs only.** Tool outputs stay out of the panel — they are answer text by
+another name, and ADR-0001 keeps the panel on the *how*.
+
+**Files.** `frontend/components/chat/activityReducer.ts`,
+`frontend/components/chat/ActivityPanel.tsx`, `frontend/app/globals.css`,
+`frontend/components/chat/__tests__/activityReducer.test.ts` (+3 tests).
+
+**Classification.** Tweak — two components and a stylesheet, no schema change.

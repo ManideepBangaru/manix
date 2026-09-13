@@ -1122,7 +1122,9 @@ kbd {
 .rf-child-name { font-weight: 550; color: var(--fg-muted); white-space: nowrap; }
 .rf-child-task {
   color: var(--fg-faint); min-width: 0;
-  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  overflow: hidden;
+  display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2;
+  line-height: 1.45;
 }
 
 /* "waiting on you" — the row is parked on an ask_user card. Accent-coloured
@@ -1147,36 +1149,52 @@ kbd {
 .rf-sa-elapsed { font-size: 11px; color: var(--fg-subtle); font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
 .rf-sa-task { display: flex; gap: 6px; color: var(--fg-muted); font-size: 12.5px; line-height: 1.45; }
 .rf-sa-task .arrow { color: var(--fg-faint); font-family: var(--font-mono); flex-shrink: 0; }
-.rf-toolstrip { display: flex; flex-wrap: wrap; gap: 6px; }
-.rf-tool-chip {
-  display: inline-flex; align-items: center; gap: 5px;
-  padding: 3px 8px 3px 6px;
-  background: var(--bg-elev);
+/* Tool calls: a vertical list of expandable rows, not a wrapped strip of
+ * pills with a JSON tail. Collapsed shows the tool name; the parameters are
+ * labelled rows on expand (AI Elements `Tool` / `ToolInput` anatomy). */
+.rf-toolstrip { display: flex; flex-direction: column; gap: 3px; }
+.rf-tool {
   border: 1px solid var(--line-soft);
-  border-radius: 999px;
-  font-size: 11px;
+  border-radius: 8px;
+  background: var(--bg-elev);
+  font-size: 11.5px;
+  overflow: hidden;
+}
+.rf-tool > summary {
+  display: flex; align-items: center; gap: 6px;
+  padding: 5px 8px;
+  cursor: pointer;
   color: var(--fg-muted);
-  max-width: 320px; min-width: 0;
+  list-style: none;
+  user-select: none;
 }
-.rf-tool-chip[data-status="running"] {
-  border-color: color-mix(in oklab, var(--accent) 38%, transparent);
-  color: var(--fg);
+.rf-tool > summary::-webkit-details-marker { display: none; }
+.rf-tool > summary:hover { background: color-mix(in oklab, var(--fg) 4%, transparent); }
+.rf-tool > summary > svg { color: var(--fg-subtle); flex-shrink: 0; }
+.rf-tool .tn { font-weight: 550; color: var(--fg); font-family: var(--font-mono); }
+.rf-tool .tc { color: var(--fg-faint); font-variant-numeric: tabular-nums; }
+.rf-tool .tw { display: inline-flex; color: var(--fg-subtle); transition: transform 160ms ease; }
+.rf-tool[open] .tw { transform: rotate(90deg); }
+.rf-tool-args {
+  margin: 0; padding: 2px 8px 8px;
+  border-top: 1px solid var(--line-soft);
+  display: flex; flex-direction: column; gap: 5px;
 }
-.rf-tool-chip[data-status="error"] {
-  border-color: color-mix(in oklab, var(--err) 40%, transparent);
-  color: var(--err);
+.rf-tool-args > div { display: grid; grid-template-columns: minmax(60px, auto) 1fr; gap: 10px; align-items: baseline; }
+.rf-tool-args dt {
+  color: var(--fg-subtle); font-family: var(--font-mono); font-size: 11px;
+  overflow-wrap: anywhere;
 }
-.rf-tool-chip .tn { font-weight: 500; color: var(--fg); }
-.rf-tool-chip .ta { font-family: var(--font-mono); color: var(--fg-faint); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
-.rf-tool-chip[data-status="running"] .ta { color: var(--fg-subtle); }
-.rf-tool-chip[data-status="running"] svg { color: var(--accent); }
-.rf-tool-spinner {
-  width: 9px; height: 9px; border-radius: 999px;
-  border: 1.5px solid color-mix(in oklab, var(--accent) 30%, transparent);
-  border-top-color: var(--accent);
-  animation: spin 0.8s linear infinite;
-  margin-left: 2px;
+.rf-tool-args dd { margin: 0; color: var(--fg); min-width: 0; overflow-wrap: anywhere; }
+.rf-tool-args pre {
+  margin: 0; padding: 6px 8px;
+  background: var(--bg); border: 1px solid var(--line-soft); border-radius: 6px;
+  font-family: var(--font-mono); font-size: 10.5px; line-height: 1.5;
+  max-height: 220px; overflow: auto; white-space: pre;
 }
+.rf-tool-empty { margin: 0; padding: 2px 8px 8px; color: var(--fg-faint); border-top: 1px solid var(--line-soft); }
+@media (prefers-reduced-motion: reduce) { .rf-tool .tw { transition: none; } }
+
 
 /* HITL approval card */
 .rf-hitl {

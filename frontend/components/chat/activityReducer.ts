@@ -174,7 +174,18 @@ export type CustomEvent =
 export interface ToolChip {
   toolCallId: string | null;
   toolName: string;
-  argsPreview: string;
+  /** Raw call arguments, shaped for display by `toolArgRows`. Kept as the
+   *  original object rather than a pre-stringified preview: the panel renders
+   *  one labelled row per parameter, and a JSON blob cannot be split back up. */
+  args: unknown;
+}
+
+/** One parameter of a tool call, ready to render as a label/value pair. */
+export interface ToolArgRow {
+  key: string;
+  value: string;
+  /** Objects and arrays are pretty-printed and want a <pre>, not a <span>. */
+  block: boolean;
 }
 
 /**
@@ -227,8 +238,6 @@ export interface ActivityTimeline {
 }
 
 export const IN_FLIGHT = "__in_flight__";
-
-const ARGS_PREVIEW_MAX = 80;
 
 // ---------------------------------------------------------------------------
 // Reducer
@@ -464,7 +473,7 @@ export function reduceActivity(
         row.tools.push({
           toolCallId: ev.tool_call_id,
           toolName: ev.tool_name,
-          argsPreview: previewArgs(ev.args),
+          args: ev.args ?? null,
         });
       }
     }
@@ -502,16 +511,40 @@ function parseTs(ts: string): number {
   return Number.isFinite(n) ? n : Date.now();
 }
 
-function previewArgs(args: unknown): string {
-  if (args == null) return "";
-  let s: string;
-  try {
-    s = typeof args === "string" ? args : JSON.stringify(args);
-  } catch {
-    return "";
+/**
+ * Flatten a tool call's arguments into labelled rows.
+ *
+ * The panel used to render `JSON.stringify(args)` truncated to 80 characters
+ * inside a pill — unreadable, and the interesting half was usually the half
+ * that got cut. Following the AI Elements `Tool` anatomy instead: collapsed
+ * shows the tool name, expanded shows one labelled row per parameter.
+ *
+ * Scalars render inline; objects and arrays are pretty-printed and marked
+ * `block` so the view puts them in a <pre>. Non-object args (a bare string,
+ * which some tools do send) become a single "input" row rather than being
+ * dropped.
+ */
+export function toolArgRows(args: unknown): ToolArgRow[] {
+  if (args == null || args === "") return [];
+  if (typeof args !== "object" || Array.isArray(args)) {
+    return [{ key: "input", value: stringifyArg(args), block: false }];
   }
-  if (s.length <= ARGS_PREVIEW_MAX) return s;
-  return s.slice(0, ARGS_PREVIEW_MAX - 1) + "…";
+  const out: ToolArgRow[] = [];
+  for (const [key, value] of Object.entries(args as Record<string, unknown>)) {
+    if (value === undefined) continue;
+    const block = value !== null && typeof value === "object";
+    out.push({ key, value: stringifyArg(value), block });
+  }
+  return out;
+}
+
+function stringifyArg(value: unknown): string {
+  if (typeof value === "string") return value;
+  try {
+    return JSON.stringify(value, null, 2) ?? String(value);
+  } catch {
+    return String(value);
+  }
 }
 
 /**
@@ -591,7 +624,7 @@ function extractToolsFromTranscript(transcript: unknown[]): ToolChip[] {
       chips.push({
         toolCallId: id,
         toolName: name,
-        argsPreview: previewArgs(c?.args),
+        args: c?.args ?? null,
       });
     }
   }

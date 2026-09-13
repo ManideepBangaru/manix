@@ -2,11 +2,12 @@
 
 import { memo, useEffect, useMemo, useState } from "react";
 import { Icons } from "@/components/icons";
-import type {
-  ActivityTimeline,
-  ChildRow,
-  SubagentRow,
-  ToolChip,
+import {
+  toolArgRows,
+  type ActivityTimeline,
+  type ChildRow,
+  type SubagentRow,
+  type ToolChip,
 } from "./activityReducer";
 
 interface Props {
@@ -150,7 +151,7 @@ function SubagentRowView({ row, live }: { row: SubagentRow; live: boolean }) {
       {row.tools.length > 0 ? (
         <div className="rf-toolstrip">
           {row.tools.map((t, i) => (
-            <ToolChipView key={`tc-${t.toolCallId ?? `${t.toolName}-${i}`}`} chip={t} />
+            <ToolRowView key={`tc-${t.toolCallId ?? `${t.toolName}-${i}`}`} chip={t} />
           ))}
         </div>
       ) : null}
@@ -180,13 +181,48 @@ function ChildRowView({ child }: { child: ChildRow }) {
   );
 }
 
-function ToolChipView({ chip }: { chip: ToolChip }) {
+/**
+ * One tool call, expandable.
+ *
+ * Modelled on the AI Elements `Tool` / `ToolHeader` / `ToolInput` anatomy:
+ * the collapsed row is the tool *name* — never its arguments — and the
+ * parameters appear as labelled rows on expand. Native <details> so the
+ * disclosure is keyboard-accessible and needs no state.
+ *
+ * Inputs only. Tool *outputs* are answer text by another name and stay out of
+ * the panel — ADR-0001.
+ */
+function ToolRowView({ chip }: { chip: ToolChip }) {
+  const rows = useMemo(() => toolArgRows(chip.args), [chip.args]);
+
   return (
-    <span className="rf-tool-chip" data-status="done" title={chip.argsPreview || chip.toolName}>
-      <Icons.Tool size={10} />
-      <span className="tn">{chip.toolName}</span>
-      {chip.argsPreview ? <span className="ta">{chip.argsPreview}</span> : null}
-    </span>
+    <details className="rf-tool">
+      <summary>
+        <Icons.Tool size={10} />
+        <span className="tn">{chip.toolName}</span>
+        <span style={{ flex: 1 }} />
+        {rows.length > 0 ? (
+          <span className="tc">
+            {rows.length} param{rows.length === 1 ? "" : "s"}
+          </span>
+        ) : null}
+        <span className="tw" aria-hidden>
+          <Icons.Chevron size={12} />
+        </span>
+      </summary>
+      {rows.length > 0 ? (
+        <dl className="rf-tool-args">
+          {rows.map((r) => (
+            <div key={r.key}>
+              <dt>{r.key}</dt>
+              <dd>{r.block ? <pre>{r.value}</pre> : r.value}</dd>
+            </div>
+          ))}
+        </dl>
+      ) : (
+        <p className="rf-tool-empty">No parameters</p>
+      )}
+    </details>
   );
 }
 

@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   reduceActivity,
+  toolArgRows,
   IN_FLIGHT,
   type ActivityLogEntry,
   type CustomEvent,
@@ -126,7 +127,9 @@ describe("reduceActivity", () => {
     const timelines = reduceActivity(log, events);
     const row = timelines.get(IN_FLIGHT)!.subagents[0];
     expect(row.tools).toHaveLength(1);
-    expect(row.tools[0].argsPreview).toContain("hi");
+    expect(toolArgRows(row.tools[0].args)).toEqual([
+      { key: "q", value: "hi", block: false },
+    ]);
   });
 
   // NOTE: chitchat timelines are produced by the reducer but **not rendered**
@@ -699,5 +702,28 @@ describe("sub-sub-agent rows", () => {
     expect(t.subagents[0].children).toEqual([
       { toolCallId: "t1", name: "sub-agent", task: "", status: "running" },
     ]);
+  });
+});
+
+describe("toolArgRows", () => {
+  it("splits args into labelled rows, blocking out nested structures", () => {
+    expect(
+      toolArgRows({ query: "tomatoes", limit: 5, filters: { region: "IT" } }),
+    ).toEqual([
+      { key: "query", value: "tomatoes", block: false },
+      { key: "limit", value: "5", block: false },
+      { key: "filters", value: '{\n  "region": "IT"\n}', block: true },
+    ]);
+  });
+
+  it("keeps a non-object arg instead of dropping it", () => {
+    expect(toolArgRows("just a string")).toEqual([
+      { key: "input", value: "just a string", block: false },
+    ]);
+  });
+
+  it("has no rows when there are no args", () => {
+    expect(toolArgRows(null)).toEqual([]);
+    expect(toolArgRows({})).toEqual([]);
   });
 });
