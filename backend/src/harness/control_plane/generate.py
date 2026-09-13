@@ -35,6 +35,12 @@ log = get_logger(__name__)
 _TIMEOUT_SECONDS = 60.0
 _TEMPERATURE = 0.4  # a little room to write prose, still steered by the schema
 
+# Pool size for the empty-chat marquee. Deep enough that the loop does not read
+# as three cards repeating, shallow enough that opening a chat is not a long
+# generation on a large roster.
+_EXAMPLES_PER_AGENT = 4
+_EXAMPLES_TOTAL_CAP = 16
+
 
 # ---------------------------------------------------------------------------
 # Structured-output schemas (the shape the model must return)
@@ -72,7 +78,10 @@ class _ChatExample(BaseModel):
 
 class _ChatExamplesDraft(BaseModel):
     examples: list[_ChatExample] = Field(
-        description="One example per agent, in the order the agents were given."
+        description=(
+            "Several examples per agent, grouped by agent, in the order the "
+            "agents were given."
+        )
     )
 
 
@@ -127,7 +136,10 @@ Rules:
 - Under 80 characters. No trailing period. No quotes. No agent names in the text.
 - Stay inside what the agent's description actually claims. Do not invent \
 capabilities it does not have.
-- Exactly one example per agent, using the agent's name verbatim.
+- Write EXACTLY the requested number of examples for each agent, using the \
+agent's name verbatim.
+- Vary them: different tasks, different phrasings, different lengths. They are \
+shown side by side, so two that read alike are a wasted slot.
 
 Return structured output only."""
 
@@ -273,10 +285,17 @@ async def generate_chat_examples(request: Request) -> Response:
         f"- {r['name']}: {str(r['description'] or '').strip() or '(no description)'}"
         for r in roster
     )
+    # The empty screen scrolls these in two opposing rows, so it needs a pool
+    # deep enough that the loop is not obviously three cards repeating. Per
+    # agent rather than a flat total, so one agent cannot crowd out the rest —
+    # and capped so a large roster does not turn one chat open into a very long
+    # generation.
+    per_agent = max(1, min(_EXAMPLES_PER_AGENT, _EXAMPLES_TOTAL_CAP // len(roster)))
     draft = await _generate(
         user_id,
         _CHAT_EXAMPLES_SYSTEM_PROMPT,
-        f"The user's subagents:\n{listing}",
+        f"The user's subagents:\n{listing}\n\n"
+        f"Write {per_agent} example{'s' if per_agent != 1 else ''} for each agent.",
         _ChatExamplesDraft,
     )
     if isinstance(draft, JSONResponse):
@@ -288,14 +307,18 @@ async def generate_chat_examples(request: Request) -> Response:
     for ex in draft.examples:
         row = by_name.get(ex.agent_name.strip())
         prompt = ex.prompt.strip()
-        # Drop hallucinated agent names and duplicates rather than showing a
-        # card that routes nowhere.
-        if row is None or not prompt or ex.agent_name.strip() in seen:
+        # Drop hallucinated agent names — a card that routes nowhere is worse
+        # than one fewer card — and near-duplicate prompts, which are obvious
+        # when two of them scroll past together.
+        key = prompt.casefold()
+        if row is None or not prompt or key in seen:
             continue
-        seen.add(ex.agent_name.strip())
+        seen.add(key)
         out.append(
             {"agent_id": str(row["id"]), "agent_name": str(row["name"]), "prompt": prompt}
         )
+        if len(out) >= _EXAMPLES_TOTAL_CAP:
+            break
     return ok(out)
 
 

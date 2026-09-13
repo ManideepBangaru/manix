@@ -996,6 +996,49 @@ kbd {
   background: color-mix(in oklab, var(--accent) 4%, var(--bg-elev));
   transform: translateY(-1px);
 }
+/* Two rows of example queries scrolling in opposite directions.
+ *
+ * The track holds each row twice and travels exactly one copy's width, so the
+ * wrap lands on an identical frame and is invisible. Cards are a fixed width
+ * rather than a percentage: the track is `max-content`, so a percentage would
+ * resolve against a width the children themselves determine. */
+.rf-marquee-stack {
+  display: flex; flex-direction: column; gap: 8px;
+  width: 100%; max-width: 720px; margin: 0 auto;
+}
+.rf-marquee {
+  overflow: hidden;
+  /* Fade the cards out at both edges instead of clipping them mid-word. */
+  -webkit-mask-image: linear-gradient(90deg, transparent, #000 7%, #000 93%, transparent);
+  mask-image: linear-gradient(90deg, transparent, #000 7%, #000 93%, transparent);
+}
+.rf-marquee-track {
+  display: flex; gap: 8px; width: max-content;
+  animation-name: rf-marquee-left;
+  animation-timing-function: linear;
+  animation-iteration-count: infinite;
+}
+.rf-marquee-track[data-dir="right"] { animation-name: rf-marquee-right; }
+/* Stop under the cursor so a card can actually be read and clicked. */
+.rf-marquee:hover .rf-marquee-track,
+.rf-marquee:focus-within .rf-marquee-track { animation-play-state: paused; }
+.rf-marquee-track > .rf-suggest { flex: 0 0 clamp(210px, 58vw, 320px); }
+.rf-marquee-static { animation: none; }
+@keyframes rf-marquee-left {
+  from { transform: translateX(0); }
+  /* Half the track is one full copy of the row, plus the gap that follows it. */
+  to { transform: translateX(calc(-50% - 4px)); }
+}
+@keyframes rf-marquee-right {
+  from { transform: translateX(calc(-50% - 4px)); }
+  to { transform: translateX(0); }
+}
+@media (prefers-reduced-motion: reduce) {
+  /* Motion across the whole screen is exactly what this setting is for. The
+     cards stay, parked at the start of the row. */
+  .rf-marquee-track { animation: none; }
+}
+
 /* Placeholder cards while the examples are being drafted. They are generated
  * per empty chat on the owner's default model, so there is a real wait. */
 .rf-suggest-ghost { cursor: default; pointer-events: none; }

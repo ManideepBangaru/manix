@@ -10,7 +10,7 @@
  * state or touches the stream; everything takes props.
  */
 
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { Icons } from "@/components/icons";
 import {
   generateChatExamples,
@@ -22,6 +22,44 @@ import type { BoundAgent } from "./Chat";
 /** Cycled so the cards read as distinct suggestions, not a column of the same
  *  glyph. Purely decorative — an agent has no icon of its own. */
 const SUGGEST_ICONS = [Icons.Tool, Icons.Stack, Icons.Sparkle, Icons.Paper];
+
+/** Enough cards per row that one copy of the track overflows the row, which is
+ *  what makes the wrap invisible. */
+const MIN_MARQUEE_ITEMS = 4;
+
+function ExampleCard({
+  example,
+  index,
+  onPick,
+  duplicate,
+}: {
+  example: ChatExample;
+  index: number;
+  onPick?: (picked: { text: string; agent: BoundAgent }) => void;
+  duplicate: boolean;
+}) {
+  const Icon = SUGGEST_ICONS[index % SUGGEST_ICONS.length];
+  return (
+    <button
+      type="button"
+      className="rf-suggest"
+      aria-hidden={duplicate}
+      tabIndex={duplicate ? -1 : 0}
+      onClick={() =>
+        onPick?.({
+          text: example.prompt,
+          agent: { id: example.agent_id, name: example.agent_name },
+        })
+      }
+    >
+      <span className="rf-suggest-icon"><Icon size={14} /></span>
+      <span>
+        <span className="title">{example.prompt}</span>
+        <div className="sub">{example.agent_name}</div>
+      </span>
+    </button>
+  );
+}
 
 export function EmptyHero({
   agent,
@@ -69,6 +107,19 @@ export function EmptyHero({
   );
   const loading = agentsLoaded && agents.length > 0 && examples === null;
 
+  // Two rows that scroll in opposite directions. Dealt alternately rather than
+  // split down the middle so both rows mix agents. A short pool is repeated
+  // first: with three examples the track would be narrower than the viewport,
+  // and a marquee that never fills its own row reads as broken.
+  const rows = useMemo(() => {
+    if (shown.length === 0) return [];
+    const padded = [...shown];
+    while (padded.length < MIN_MARQUEE_ITEMS * 2) padded.push(...shown);
+    const top = padded.filter((_, i) => i % 2 === 0);
+    const bottom = padded.filter((_, i) => i % 2 === 1);
+    return [top, bottom].filter((r) => r.length > 0);
+  }, [shown]);
+
   return (
     <div className="rf-empty">
       <div className="rf-empty-hero">
@@ -84,41 +135,50 @@ export function EmptyHero({
       </div>
 
       {loading ? (
-        <div className="rf-suggest-grid" aria-hidden>
-          {[0, 1, 2, 3].map((i) => (
-            <div key={i} className="rf-suggest rf-suggest-ghost">
-              <span className="rf-suggest-icon" />
-              <span style={{ flex: 1 }}>
-                <span className="title" />
-                <div className="sub" />
-              </span>
+        <div className="rf-marquee-stack" aria-hidden>
+          {[0, 1].map((r) => (
+            <div key={r} className="rf-marquee">
+              <div className="rf-marquee-track rf-marquee-static">
+                {[0, 1, 2].map((i) => (
+                  <div key={i} className="rf-suggest rf-suggest-ghost">
+                    <span className="rf-suggest-icon" />
+                    <span style={{ flex: 1 }}>
+                      <span className="title" />
+                      <div className="sub" />
+                    </span>
+                  </div>
+                ))}
+              </div>
             </div>
           ))}
         </div>
       ) : shown.length > 0 ? (
-        <div className="rf-suggest-grid">
-          {shown.map((e, i) => {
-            const Icon = SUGGEST_ICONS[i % SUGGEST_ICONS.length];
-            return (
-              <button
-                key={`${e.agent_id}-${i}`}
-                type="button"
-                className="rf-suggest"
-                onClick={() =>
-                  onPick?.({
-                    text: e.prompt,
-                    agent: { id: e.agent_id, name: e.agent_name },
-                  })
-                }
+        <div className="rf-marquee-stack">
+          {rows.map((items, r) => (
+            <div className="rf-marquee" key={r}>
+              {/* The track holds the row twice. The animation travels exactly
+                  one copy's width, so the wrap is invisible — and the second
+                  copy is hidden from assistive tech, which should hear each
+                  example once. */}
+              <div
+                className="rf-marquee-track"
+                data-dir={r % 2 === 0 ? "left" : "right"}
+                style={{ animationDuration: `${Math.max(18, items.length * 7)}s` }}
               >
-                <span className="rf-suggest-icon"><Icon size={14} /></span>
-                <span>
-                  <span className="title">{e.prompt}</span>
-                  <div className="sub">{e.agent_name}</div>
-                </span>
-              </button>
-            );
-          })}
+                {[0, 1].map((copy) =>
+                  items.map((e, i) => (
+                    <ExampleCard
+                      key={`${copy}-${e.agent_id}-${i}`}
+                      example={e}
+                      index={i}
+                      onPick={onPick}
+                      duplicate={copy === 1}
+                    />
+                  )),
+                )}
+              </div>
+            </div>
+          ))}
         </div>
       ) : agentsLoaded && agents.length === 0 ? (
         // First boot, or every agent disabled. The old copy advertised four

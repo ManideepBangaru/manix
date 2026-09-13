@@ -9,6 +9,9 @@ const agents = [
   { id: "a2", name: "fitness-agent" },
 ];
 
+/** Mirrors MIN_MARQUEE_ITEMS in ChatChrome. */
+const MIN_ITEMS = 4;
+
 const examples = [
   { agent_id: "a1", agent_name: "movies-agent", prompt: "Find me a short comedy for tonight" },
   { agent_id: "a2", agent_name: "fitness-agent", prompt: "Plan a 20 minute workout" },
@@ -20,6 +23,37 @@ beforeEach(() => {
 afterEach(() => vi.restoreAllMocks());
 
 describe("EmptyHero", () => {
+  it("lays the pool into two rows that scroll opposite ways", async () => {
+    const { container } = render(
+      <EmptyHero agent={null} agents={agents} agentsLoaded onPick={() => {}} />,
+    );
+    await waitFor(() =>
+      expect(container.querySelectorAll(".rf-marquee-track")).toHaveLength(2),
+    );
+    const [top, bottom] = container.querySelectorAll(".rf-marquee-track");
+    expect(top.getAttribute("data-dir")).toBe("left");
+    expect(bottom.getAttribute("data-dir")).toBe("right");
+  });
+
+  it("repeats a short pool so each row overflows, and duplicates the track", async () => {
+    // Two examples would otherwise leave a track narrower than the row, which
+    // reads as broken rather than as a loop. The duplicate copy is what makes
+    // the wrap invisible, and is hidden from assistive tech and the tab order.
+    const { container } = render(
+      <EmptyHero agent={null} agents={agents} agentsLoaded onPick={() => {}} />,
+    );
+    await waitFor(() =>
+      expect(container.querySelectorAll(".rf-marquee-track")).toHaveLength(2),
+    );
+    const row = container.querySelector(".rf-marquee-track")!;
+    const cards = row.querySelectorAll(".rf-suggest");
+    expect(cards.length).toBeGreaterThanOrEqual(MIN_ITEMS * 2);
+    // Exactly half the track is the duplicate copy.
+    const hidden = row.querySelectorAll('.rf-suggest[aria-hidden="true"]');
+    expect(hidden.length).toBe(cards.length / 2);
+    hidden.forEach((el) => expect(el.getAttribute("tabindex")).toBe("-1"));
+  });
+
   it("shows the drafted example queries, attributed to their agent", async () => {
     const { container } = render(
       <EmptyHero agent={null} agents={agents} agentsLoaded onPick={() => {}} />,
@@ -36,7 +70,9 @@ describe("EmptyHero", () => {
     const { container } = render(
       <EmptyHero agent={null} agents={agents} agentsLoaded onPick={onPick} />,
     );
-    await waitFor(() => expect(container.querySelectorAll("button.rf-suggest")).toHaveLength(2));
+    await waitFor(() =>
+      expect(container.querySelectorAll("button.rf-suggest").length).toBeGreaterThan(0),
+    );
     fireEvent.click(container.querySelectorAll("button.rf-suggest")[0]);
     expect(onPick).toHaveBeenCalledWith({
       text: "Find me a short comedy for tonight",
@@ -65,6 +101,7 @@ describe("EmptyHero", () => {
       expect(container.querySelectorAll(".rf-suggest-ghost")).toHaveLength(0),
     );
     expect(container.querySelectorAll("button.rf-suggest")).toHaveLength(0);
+    expect(container.querySelectorAll(".rf-marquee")).toHaveLength(0);
     expect(container.textContent).not.toMatch(/error|failed/i);
   });
 

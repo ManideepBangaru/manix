@@ -2136,6 +2136,44 @@ Confirmed against the LangChain docs: Anthropic `thinking` blocks and OpenAI
 
 ---
 
+### 2026-09-13 — Empty-chat examples scroll as two opposing marquee rows (tweak)
+
+The example cards now drift: two rows, the top travelling left and the bottom
+right, roughly two cards visible per row.
+
+- **Pool deepened.** `/generate/chat-examples` asks for 4 per agent (capped at
+  16 total) instead of one, so the loop does not read as three cards repeating.
+  Per agent rather than a flat total, so one agent cannot crowd out the rest.
+  Near-duplicate prompts are dropped case-insensitively — two similar cards are
+  obvious when they scroll past together.
+- **The loop is a doubled track.** Each row renders its items twice and the
+  animation travels exactly one copy's width, so the wrap lands on an identical
+  frame. The second copy carries `aria-hidden` and `tabIndex={-1}`: a screen
+  reader should hear each example once, and tabbing should not walk through
+  phantoms.
+- **A short pool is repeated before splitting**, because a track narrower than
+  its row reads as broken rather than as a loop. Rows are dealt alternately, not
+  split down the middle, so both mix agents.
+- **Cards are a fixed width** (`clamp(210px, 58vw, 320px)`), not a percentage:
+  the track is `max-content`, so a percentage would resolve against a width the
+  children themselves determine.
+- **Hover and focus pause the row**, or a card could not be read, let alone
+  clicked. `prefers-reduced-motion` stops the animation entirely — screen-wide
+  drift is exactly what that setting is for — leaving the cards parked and
+  usable.
+
+**Honest limit.** "Infinite" here is a looping pool of up to 16, drafted once
+per empty chat. Genuinely endless would mean refetching on a timer — a model
+call every minute on an idle screen — which was not built.
+
+**Files.** `backend/src/harness/control_plane/generate.py`,
+`frontend/components/chat/ChatChrome.tsx`, `frontend/app/globals.css`,
+`frontend/components/chat/__tests__/EmptyHero.test.tsx` (8 tests).
+
+**Classification.** Tweak — one component, one stylesheet, one prompt change.
+
+---
+
 ### 2026-09-13 — Empty-chat cards are generated example queries (tweak)
 
 Supersedes the entry below, from an hour earlier. That one replaced four
