@@ -277,3 +277,36 @@ def test_openai_reasoning_families() -> None:
         assert _openai_model_reasons(name) is True, name
     for name in ("gpt-4o", "gpt-4.1", "chatgpt-4o-latest", ""):
         assert _openai_model_reasons(name) is False, name
+
+
+def test_openai_summaries_normalise_to_reasoning_blocks() -> None:
+    """OpenAI and Anthropic put reasoning on the wire differently.
+
+    Anthropic sends `{"type": "thinking", "thinking": "..."}`; OpenAI sends
+    `{"type": "reasoning", "summary": [{"type": "summary_text", "text": ...}]}`
+    — note `summary`, not a string, which is what `_message_text`'s docstring
+    warns about. LangChain flattens both into `{"type": "reasoning",
+    "reasoning": "..."}`, one block per summary entry, so `_collect_reasoning`
+    reading `.get("reasoning")` is right for both. If a LangChain upgrade stops
+    flattening, this fails instead of the panel going quietly empty on OpenAI.
+    """
+    from harness.subagent_dispatch import _collect_reasoning
+
+    msg = AIMessage(
+        content=[
+            {
+                "type": "reasoning",
+                "id": "rs_1",
+                "summary": [
+                    {"type": "summary_text", "text": "Checking this week's AI news."},
+                    {"type": "summary_text", "text": "Then grouping by topic."},
+                ],
+            },
+            {"type": "text", "text": "Here is the news."},
+        ],
+        response_metadata={"model_provider": "openai"},
+    )
+
+    out: list[str] = []
+    _collect_reasoning(out, (msg, {}))
+    assert out == ["Checking this week's AI news.", "Then grouping by topic."]
