@@ -11,6 +11,7 @@ import {
   useState,
 } from "react";
 import { Icons } from "@/components/icons";
+import { announceNewChat } from "@/lib/chat-nav";
 import {
   deleteThread,
   listAgents,
@@ -159,7 +160,14 @@ export function AdminShell({ children }: { children: ReactNode }) {
     >
       {!isMobile ? (
         <nav className="rf-rail">
-          <Link href="/chat" className="rf-logo" title="Manix">M</Link>
+          <Link
+            href="/chat"
+            className="rf-logo"
+            title="Manix — home"
+            onClick={announceNewChat}
+          >
+            M
+          </Link>
           <RailButton
             icon={<Icons.Chat size={17} />}
             label="Chat"
@@ -245,7 +253,10 @@ export function AdminShell({ children }: { children: ReactNode }) {
           onOpenPalette={() => setPaletteOpen(true)}
           onToggleSettings={toggleSettings}
           onOpenDrawer={openDrawer}
-          onBack={() => router.push("/chat")}
+          onBack={() => {
+            announceNewChat();
+            router.push("/chat");
+          }}
         />
         <div className="fade-in" style={{ flex: 1, minHeight: 0, display: "flex", flexDirection: "column" }}>
           {children}
@@ -505,7 +516,7 @@ function ChatsPanel({ activeId }: { activeId?: string }) {
       setConfirmingId(null);
       window.dispatchEvent(new CustomEvent("harness:thread-deleted", { detail: id }));
       if (activeId === id) {
-        window.dispatchEvent(new CustomEvent("harness:new-chat"));
+        announceNewChat();
         router.push("/chat");
       }
     } catch (e) {
@@ -529,7 +540,7 @@ function ChatsPanel({ activeId }: { activeId?: string }) {
           // The href alone is a no-op when the open thread got its URL from
           // `history.replaceState` — Chat is still mounted under the `/chat`
           // segment, so there is nothing for the router to change.
-          onClick={() => window.dispatchEvent(new CustomEvent("harness:new-chat"))}
+          onClick={announceNewChat}
         >
           <Icons.Plus size={12} /> New
         </Link>

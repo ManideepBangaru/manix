@@ -6,6 +6,7 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { env } from "@/lib/env";
 import { listAgents, titleThread } from "@/lib/control-plane";
 import { toast } from "@/components/ui/Toast";
+import { NEW_CHAT_EVENT } from "@/lib/chat-nav";
 import { Icons } from "@/components/icons";
 import { Composer } from "./Composer";
 import { MessageBubble, type DisplayMessage, type SiblingNav } from "./MessageBubble";
@@ -134,8 +135,8 @@ export function Chat({ threadId }: Props) {
       setFreshKey((n) => n + 1);
       stickRef.current = true;
     }
-    window.addEventListener("harness:new-chat", onNew);
-    return () => window.removeEventListener("harness:new-chat", onNew);
+    window.addEventListener(NEW_CHAT_EVENT, onNew);
+    return () => window.removeEventListener(NEW_CHAT_EVENT, onNew);
     // Chat is never remounted on thread navigation, so `threadId` in the
     // handler's closure is only fresh if the listener is re-bound with it.
   }, [threadId]);

@@ -1,6 +1,7 @@
 "use client";
 
 import Link from "next/link";
+import { announceNewChat } from "@/lib/chat-nav";
 import { useEffect, useState } from "react";
 import { threadAgentVersions, type StaleAgent } from "@/lib/control-plane";
 
@@ -38,7 +39,7 @@ export function ConfigDriftBanner({ threadId }: Props) {
     <div className="rf-drift-banner" role="status">
       <span style={{ flex: 1, wordBreak: "break-word" }}>
         {`The ${names} ${noun} been updated since this chat started — this thread is still using the older version. `}
-        <Link href="/chat" className="rf-drift-link">
+        <Link href="/chat" className="rf-drift-link" onClick={announceNewChat}>
           Start a new chat
         </Link>
         {" to use the latest."}

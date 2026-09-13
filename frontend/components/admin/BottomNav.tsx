@@ -3,6 +3,7 @@
 import Link from "next/link";
 import type { ComponentType } from "react";
 import { Icons } from "@/components/icons";
+import { announceNewChat } from "@/lib/chat-nav";
 
 type Section = "chat" | "agents" | "skills" | "settings";
 
@@ -34,6 +35,9 @@ export function BottomNav({ activeSection }: { activeSection: Section | null }) 
           href={href}
           className="rf-bottomnav-tab"
           data-active={activeSection === section}
+          // The Chat tab is a <Link href="/chat"> like the logo, and hits the
+          // same stale-tree no-op on a replaceState'd thread.
+          onClick={section === "chat" ? announceNewChat : undefined}
           aria-current={activeSection === section ? "page" : undefined}
         >
           <Icon size={20} />

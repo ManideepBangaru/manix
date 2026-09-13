@@ -1353,12 +1353,22 @@ kbd {
 /* The specialist's brief. Two lines closed, full text open — the clamp is
  * lifted on the same <summary>, so the text exists once. */
 .rf-sa-thought > summary {
-  display: flex; gap: 6px; cursor: pointer; list-style: none;
+  /* `align-items: flex-start` is load-bearing, not cosmetic. The default is
+   * `stretch`, which made the arrow a FULL-HEIGHT flex item — so `rotate(90deg)`
+   * spun it about the centre of a five-line box and threw the glyph into the
+   * middle of the paragraph. Collapsed at two lines the offset was small enough
+   * to look intentional. */
+  display: flex; align-items: flex-start; gap: 6px;
+  cursor: pointer; list-style: none;
   color: var(--fg-muted); font-size: 12.5px; line-height: 1.45;
 }
 .rf-sa-thought > summary::-webkit-details-marker { display: none; }
 .rf-sa-thought .arrow {
-  color: var(--fg-faint); font-family: var(--font-mono); flex-shrink: 0;
+  color: var(--fg-faint); font-family: var(--font-mono);
+  /* Fixed box: the glyph sits on the first line whatever the brief's length,
+   * and rotating it cannot nudge the text beside it. */
+  flex: none; display: inline-block; width: 9px; text-align: center;
+  line-height: 1.45;
   transition: transform 160ms ease;
 }
 .rf-sa-thought[open] .arrow { transform: rotate(90deg); }

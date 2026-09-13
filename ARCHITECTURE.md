@@ -2365,3 +2365,38 @@ in behind the panel on a capped stagger, and the chevron rotates.
 `frontend/components/chat/__tests__/RouteChip.test.tsx` (new, 5 tests).
 
 **Classification.** Tweak — one component and a stylesheet.
+
+---
+
+### 2026-09-13 — Brief chevron rotation origin; every chat-home link works (tweak)
+
+**1. Expanding the brief threw its chevron into the paragraph.**
+`.rf-sa-thought > summary` is `display: flex` with the default
+`align-items: stretch`, which made the arrow a **full-height** flex item — so
+`rotate(90deg)` spun the glyph about the centre of a five-line box and landed it
+in the middle of the text. Collapsed at two lines the offset was small enough to
+read as intentional, which is why it shipped. Fixed with
+`align-items: flex-start` plus a fixed 9px box on the arrow, so the glyph sits
+on the first line whatever the brief's length and rotating it cannot nudge the
+text beside it.
+
+**2. The logo did nothing while a fresh thread was open** — the same stale-tree
+no-op as the "New" button: a thread's URL comes from `history.replaceState`, so
+the rendered tree is still `app/chat/page.tsx` and a `<Link href="/chat">`
+resolves to the segment already mounted.
+
+Rather than a fourth copy of `window.dispatchEvent(new CustomEvent(...))`, the
+event name and its dispatcher now live once in **`lib/chat-nav.ts`**
+(`NEW_CHAT_EVENT`, `announceNewChat`). Every site that navigates to `/chat` uses
+it: the rail logo, the New button, the topbar back button, the ⌘K palette entry,
+the **mobile bottom-nav Chat tab** (same bug, never reported), the drift banner,
+and the delete-active-thread path. `Chat` listens via the same constant.
+
+**Files.** `frontend/lib/chat-nav.ts` (new), `frontend/app/globals.css`,
+`frontend/components/chat/Chat.tsx`,
+`frontend/components/chat/ConfigDriftBanner.tsx`,
+`frontend/components/admin/AdminShell.tsx`,
+`frontend/components/admin/BottomNav.tsx`,
+`frontend/components/admin/CommandPalette.tsx`.
+
+**Classification.** Tweak — one new two-export module, no schema change.
