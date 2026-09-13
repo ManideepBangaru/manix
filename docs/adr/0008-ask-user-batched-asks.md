@@ -5,7 +5,27 @@
 **Amends:** [ADR-0007](0007-ask-user-hitl-via-builtin-tool.md) — specifically
 the "One question at a time. Never bundle." rule. Everything else in 0007
 (default-on, builtin tool, interrupt/resume primitive, hard cap as safety
-net, contextvars binding, sub-sub-agents excluded) stands.
+net, contextvars binding, sub-sub-agents excluded) stands. *[The
+sub-sub-agent exclusion was amended in v1.12 — see
+[ADR-0007](0007-ask-user-hitl-via-builtin-tool.md).]*
+
+> **Amendment (2026-09-13, v1.12) — the batch budget is per *task*, not per turn.**
+>
+> `ASK_USER_BATCH_CAP` is keyed on `call_id`, which the supervisor mints per plan
+> task. A five-task plan therefore grants five budgets. Four separate strings —
+> the instruction block, the tool description, the cap-reached message and this
+> ADR's framing — said "per turn", naming a scope the code has never enforced.
+>
+> **Per-task is the correct behaviour and the code is unchanged**; the wording
+> moved. Three specialists working three independent tasks legitimately have
+> three independent clarifications, and collapsing them to one shared budget
+> would mean whichever agent happened to reach the tool first silenced the
+> others. The per-batch ceiling of 3 questions is untouched, so a single
+> specialist still cannot produce a questionnaire.
+>
+> A sub-agent shares its parent's `call_id` and therefore spends the parent's
+> budget — see the amendment on
+> [ADR-0007](0007-ask-user-hitl-via-builtin-tool.md).
 
 ## Context
 
@@ -380,7 +400,9 @@ suffix) so the dominant case has no visual change.
 >   change your answer, ask one. Two related ones, ask two. Three is the
 >   ceiling, not the goal. Padding to fill the cap is a UX harm.
 > - **One batch per turn.** You have one batch per dispatch. Use it
->   well or skip it.
+>   well or skip it. *[Amended v1.12: the shipped prompt says "per task",
+>   which is what the `call_id`-keyed cap has always enforced. See the note
+>   at the top of this ADR.]*
 > - **Open-ended answers still go in prose.** Movie titles, names,
 >   anything from an unbounded set — ask in your final answer, not via
 >   `ask_user`, even alongside a chip batch.

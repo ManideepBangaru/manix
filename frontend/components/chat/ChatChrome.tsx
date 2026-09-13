@@ -1,0 +1,177 @@
+"use client";
+
+/**
+ * The presentational pieces of the chat surface — empty state, queue banner,
+ * typing indicator, loading skeleton, and the notice for an ask payload this
+ * bundle is too new to render.
+ *
+ * Split out of `Chat.tsx`, which was 900 lines of container logic with six
+ * components and a set of type guards buried at the bottom. Nothing here holds
+ * state or touches the stream; everything takes props.
+ */
+
+import { Icons } from "@/components/icons";
+import type { AskUserPayloadV1 } from "@/lib/control-plane";
+import type { BoundAgent } from "./Chat";
+
+export function EmptyHero({ agent }: { agent: BoundAgent | null }) {
+  const suggestions = [
+    { icon: Icons.Tool, title: "Trace a backend regression", sub: "Engineer reads the repo, follows the call graph, proposes a patch." },
+    { icon: Icons.Stack, title: "Query the warehouse", sub: "Analyst opens a read-only session, writes SQL, charts the result." },
+    { icon: Icons.Sparkle, title: "Research a topic with citations", sub: "Researcher does the deep web reads. You get a summary with footnotes." },
+    { icon: Icons.Paper, title: "Draft an internal doc", sub: "Writer turns your notes into a structured first draft with sections." },
+  ];
+  return (
+    <div className="rf-empty">
+      <div className="rf-empty-hero">
+        <div className="rf-empty-icon">
+          <Icons.Sparkle size={26} />
+        </div>
+        <h1>{agent ? `What should ${agent.name} work on?` : "What should we work on?"}</h1>
+        <p className="sub">
+          {agent
+            ? `Talking to ${agent.name} directly — no routing, no supervisor in between. You stay in the loop and approve anything risky.`
+            : "The supervisor will pick a subagent and brief them. You stay in the loop and approve anything risky."}
+        </p>
+      </div>
+      <div className="rf-suggest-grid">
+        {suggestions.map((s) => (
+          <div key={s.title} className="rf-suggest">
+            <span className="rf-suggest-icon"><s.icon size={14} /></span>
+            <span>
+              <span className="title">{s.title}</span>
+              <div className="sub">{s.sub}</div>
+            </span>
+          </div>
+        ))}
+      </div>
+      <div className="rf-empty-foot">
+        <span>{agent ? `Direct to ${agent.name}` : "Manix routes to your subagents"}</span>
+        <span className="dotsep" />
+        <span><kbd>⌘K</kbd> for everything</span>
+      </div>
+    </div>
+  );
+}
+
+/**
+ * Shown above the active card when more than one subagent is paused at once
+ * (ADR-0013). Answering the visible card resumes only that branch; the next
+ * question arrives on the following stream update, so the user is told a queue
+ * exists rather than being surprised by a second card appearing.
+ */
+export function InterruptQueueBanner({
+  depth,
+  waitingNames,
+}: {
+  depth: number;
+  waitingNames: string[];
+}) {
+  const others = depth - 1;
+  // Naming them matters: with a parallel stage you cannot otherwise tell
+  // whether the queue is one specialist asking twice or three asking once.
+  const who =
+    waitingNames.length > 0 ? ` Still waiting: ${waitingNames.join(", ")}.` : "";
+  return (
+    <div className="rf-drift-banner" role="status">
+      <span style={{ flex: 1, wordBreak: "break-word" }}>
+        {`${depth} specialists need your input. Answering this one keeps the rest running — ${
+          others === 1 ? "1 more question" : `${others} more questions`
+        } after this.${who}`}
+      </span>
+    </div>
+  );
+}
+
+/**
+ * Shown when the paused interrupt carries the pre-batch (ADR-0007) ask_user
+ * shape — i.e. the backend is older than this bundle. Its resume contract
+ * differs from the batched one, so answering here would corrupt the run.
+ * The card occupies the AskUser slot (composer stays gated via
+ * interruptPending) and tells the user how to recover.
+ */
+export function AskUserStaleShapeCard({ payload }: { payload: AskUserPayloadV1 }) {
+  return (
+    <div className="rf-askuser slide-up">
+      <div className="rf-askuser-head">
+        <span className="rf-askuser-glyph"><Icons.Sparkle size={15} /></span>
+        <div style={{ minWidth: 0, flex: 1 }}>
+          <div className="rf-askuser-title">
+            {payload.agent} asked: “{payload.question}”
+          </div>
+          <div className="rf-askuser-sub">
+            This question was produced by an older backend build and can’t be
+            answered from this page. Restart the backend (or redeploy it to
+            match this UI), then refresh — the question will render as an
+            answerable card.
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+/**
+ * Wrapper around AssistantTypingDots. Unmounts the moment `active` flips
+ * false — the panel or streaming bubble that replaces the dots already
+ * fades itself in, so there's no value in keeping the dots around for an
+ * exit transition (it just reads as lag once content has started rendering).
+ */
+export function TypingIndicatorSlot({ active }: { active: boolean }) {
+  if (!active) return null;
+  return <AssistantTypingDots />;
+}
+
+/**
+ * Lightweight "assistant is typing" indicator: three staggered pulsing dots
+ * in a chip the same shape as a real assistant bubble. Fires on every turn
+ * (not just the first) while the supervisor is between user submit and
+ * either router_decided (delegate path → ActivityPanel takes over) or the
+ * first AIMessageChunk landing (chitchat path → streaming bubble takes over).
+ */
+export function AssistantTypingDots() {
+  return (
+    <div
+      className="rf-msg-row asst fade-in"
+      aria-live="polite"
+      aria-label="Assistant is responding"
+    >
+      <div className="rf-typing">
+        <span className="d" style={{ animationDelay: "0ms" }} />
+        <span className="d" style={{ animationDelay: "150ms" }} />
+        <span className="d" style={{ animationDelay: "300ms" }} />
+      </div>
+    </div>
+  );
+}
+
+export function ThreadLoadingSkeleton() {
+  const rows: Array<{ side: "right" | "left"; widths: string[] }> = [
+    { side: "right", widths: ["55%"] },
+    { side: "left", widths: ["80%", "65%", "45%"] },
+    { side: "right", widths: ["38%"] },
+    { side: "left", widths: ["75%", "60%"] },
+    { side: "left", widths: ["55%", "40%", "30%"] },
+  ];
+  return (
+    <div aria-busy="true" aria-label="Loading thread">
+      {rows.map((row, i) => (
+        <div key={i} className="rf-msg-row" style={{ justifyContent: row.side === "right" ? "flex-end" : "flex-start" }}>
+          <div
+            style={{
+              width: "78%",
+              padding: "12px 14px",
+              borderRadius: row.side === "right" ? "16px 16px 4px 16px" : "4px 16px 16px 16px",
+              background: row.side === "right" ? "color-mix(in oklab, var(--accent) 20%, var(--bg-elev))" : "var(--bg-elev)",
+              border: "1px solid var(--line-soft)",
+            }}
+          >
+            {row.widths.map((w, j) => (
+              <div key={j} className="shimmer" style={{ height: 10, width: w, marginBottom: 8 }} />
+            ))}
+          </div>
+        </div>
+      ))}
+    </div>
+  );
+}

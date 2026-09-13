@@ -49,7 +49,6 @@ from harness.control_plane._helpers import ok
 from harness.logging_setup import configure_logging, get_logger
 from harness.migrate import run as run_migrations
 from harness.seed import seed_default_agent, seed_example_skill
-from harness.skill_import import import_legacy_skill_folders
 
 log = get_logger(__name__)
 
@@ -84,7 +83,6 @@ async def lifespan(_app: Starlette) -> AsyncIterator[None]:
     # fail the boot loudly rather than degrading.
     await run_migrations()
     await load_app_config()
-    await _boot_step("skill_import", import_legacy_skill_folders())
     await _boot_step("seed_default_agent", seed_default_agent())
     await _boot_step("seed_example_skill", seed_example_skill())
     log.info("harness.ready", boot_errors=sorted(_boot_errors))

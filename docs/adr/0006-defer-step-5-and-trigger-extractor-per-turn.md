@@ -20,6 +20,29 @@
 > OpenAI** (`OPENAI_API_KEY`, optional) — similarity recall degrades without it,
 > but fact extraction/storage no longer depends on it.
 
+> **Amendment (2026-09-13, v1.12) — two corrections to Consequences.**
+>
+> 1. **"The call runs on the memory server (OpenAI) … so it does not inflate
+>    supervisor latency" is no longer true**, and has not been since the v1.9
+>    amendment above moved the extraction LLM call into the harness. It runs on
+>    the user's default catalog model, in the harness process, scheduled
+>    fire-and-forget from `emit_final` / `chitchat` (and, since v1.12, from the
+>    direct graph's `emit`). Latency-to-first-*token* is still unaffected because
+>    the call is scheduled after the answer is emitted, but the claim as written
+>    named the wrong reason.
+> 2. **The `source` cursor is no longer the storage mechanism for the
+>    high-water mark**, only its label. See the amendment on
+>    [ADR-0004](0004-extractor-in-process-no-redis.md): the thread mark lives in
+>    `extraction_cursors` and advances on every apply, zero facts included. The
+>    "free-form values are forbidden" rule is now enforced rather than stated —
+>    `runner.parse_source` rejects anything that is not one of the two formats.
+>
+> Also: seeded facts shipped at confidence 0.95 while the extraction prompts cap
+> the model at 0.95 and supersession requires *strictly* greater — making every
+> seeded fact immortal. A fresh install shipped fabricated preferences that
+> permanently outranked anything the user said. The seed ladder is scaled to
+> 0.8/0.75/0.7, preserving its relative shape.
+
 ## Context
 
 Two questions came up at the start of Step 5 implementation:

@@ -1,10 +1,11 @@
 "use client";
 
-import { memo, useEffect, useRef, useState } from "react";
+import { memo, useEffect, useRef, useState, type ReactNode } from "react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { Icons } from "@/components/icons";
 import { useIsMobile } from "@/lib/useMediaQuery";
+import { tokenize } from "./highlight";
 
 export interface DisplayMessage {
   id?: string;
@@ -226,7 +227,9 @@ function AssistantBubble({
             className={showCaret ? "markdown markdown-streaming" : "markdown"}
             data-fresh={isFresh && !isStreaming ? "" : undefined}
           >
-            <ReactMarkdown remarkPlugins={[remarkGfm]}>{content || ""}</ReactMarkdown>
+            <ReactMarkdown remarkPlugins={[remarkGfm]} components={MD_COMPONENTS}>
+              {content || ""}
+            </ReactMarkdown>
           </div>
         </div>
         <div className="rf-asst-actions">
@@ -256,4 +259,49 @@ function autosize(el: HTMLTextAreaElement) {
  * default shallow compare is exactly right — the only reference-typed props are
  * `siblings` (now a stable Map lookup in Chat) and the `onEdit` closure.
  */
+/**
+ * Markdown element overrides.
+ *
+ * Links come from model output, i.e. from whatever the web handed a research
+ * sub-agent, so they leave this origin: `target="_blank"` keeps the
+ * conversation, and `rel="noopener noreferrer"` is what stops the opened page
+ * reaching back through `window.opener` and reading or navigating this one.
+ * Modern browsers imply `noopener` for `target="_blank"`, but the referrer half
+ * is not implied and older engines do not imply either.
+ *
+ * Fenced blocks are highlighted by `./highlight`, which is ~120 lines and no
+ * dependency — see the note there on why not `highlight.js`. Tokens become
+ * React elements, never an HTML string, so a tokeniser bug is cosmetic and
+ * can never be an injection. Inline code is left alone: colouring a
+ * three-character `foo` mid-sentence is noise.
+ */
+const MD_COMPONENTS = {
+  a: ({ href, children }: { href?: string; children?: ReactNode }) => (
+    <a href={href} target="_blank" rel="noopener noreferrer">
+      {children}
+    </a>
+  ),
+  code: ({ className, children }: { className?: string; children?: ReactNode }) => {
+    const lang = /language-([\w+#-]+)/.exec(className ?? "")?.[1];
+    // No language fence, or content that isn't a plain string (shouldn't
+    // happen, but `children` is typed loosely): render unchanged.
+    if (!lang || typeof children !== "string") {
+      return <code className={className}>{children}</code>;
+    }
+    return (
+      <code className={className} data-lang={lang}>
+        {tokenize(children, lang).map((t, i) =>
+          t.kind === "plain" ? (
+            t.text
+          ) : (
+            <span key={i} data-tok={t.kind}>
+              {t.text}
+            </span>
+          ),
+        )}
+      </code>
+    );
+  },
+};
+
 export const MessageBubble = memo(MessageBubbleImpl);

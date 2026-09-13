@@ -9,15 +9,26 @@ import { toast } from "@/components/ui/Toast";
 import { Icons } from "@/components/icons";
 import { Composer } from "./Composer";
 import { MessageBubble, type DisplayMessage, type SiblingNav } from "./MessageBubble";
-import { HitlApprovalCard, type ToolApprovalPayload } from "./HitlApprovalCard";
+import { HitlApprovalCard } from "./HitlApprovalCard";
+import { AskUserCard } from "./AskUserCard";
 import {
-  AskUserCard,
-  type AskUserPayload,
-  type AskUserPayloadV1,
-} from "./AskUserCard";
+  AskUserStaleShapeCard,
+  AssistantTypingDots,
+  EmptyHero,
+  InterruptQueueBanner,
+  ThreadLoadingSkeleton,
+  TypingIndicatorSlot,
+} from "./ChatChrome";
+import {
+  isAskUser,
+  isAskUserLegacy,
+  isToolApproval,
+  type MessageMetadata,
+} from "./interrupts";
 import { ActivityPanel } from "./ActivityPanel";
 import { ConfigDriftBanner } from "./ConfigDriftBanner";
 import { useActivityStream } from "./useActivityStream";
+import { useInterruptQueue } from "./useInterruptQueue";
 import type { ActivityLogEntry, ActivityTimeline } from "./activityReducer";
 import { errorText, normaliseMessages } from "./messages";
 
@@ -68,8 +79,8 @@ export function Chat({ threadId }: Props) {
   // `!interruptPending` — so the moment you answered, the typing indicator
   // vanished and nothing moved until the subagent's next model call returned.
   // That dead air is the thing that reads as "the chat froze". Answering is
-  // not the same state as being asked, so it gets its own flag.
-  const [resuming, setResuming] = useState(false);
+  // not the same state as being asked, so it gets its own flag — owned by
+  // `useInterruptQueue`, which is what clears it when the run reports back.
 
   // Which agent this thread talks to. `null` = auto-route through the
   // supervisor, which is the historical behaviour and stays the default.
@@ -310,49 +321,20 @@ export function Chat({ threadId }: Props) {
   }, [threadId, messages]);
 
   // Parallel-stage HITL (ADR-0013): more than one subagent can be paused at
-  // once, so read the whole pending list rather than `stream.interrupt` — the
-  // SDK documents that as a convenience alias for `interrupts[0]`.
-  //
+  // once, so the queue is the whole pending list, not `stream.interrupt`.
   // LangGraph's pending list IS the queue; we don't keep one. Render its head,
   // answer keyed by `Interrupt.id`, and resuming that one leaves the others
   // pending — the next head arrives on the following stream update.
-  // Fall back to the singular `interrupt` if `interrupts` is ever absent at
-  // runtime. The access is behind a cast, so a hook that doesn't populate the
-  // plural field would silently yield an empty queue and render NO card at all
-  // — including the single-agent case that works today. `interrupt` is
-  // documented as an alias for `interrupts[0]`, so this degrades to exactly the
-  // pre-ADR-0013 behaviour instead of losing HITL entirely.
-  const s = stream as unknown as {
-    interrupts?: { id?: string; value?: unknown }[];
-    interrupt?: { id?: string; value?: unknown };
-  };
-  const pendingInterrupts = s.interrupts?.length
-    ? s.interrupts
-    : s.interrupt
-      ? [s.interrupt]
-      : [];
-  const headInterrupt = pendingInterrupts[0];
-  const interruptValue = headInterrupt?.value;
-  const queueDepth = pendingInterrupts.length;
-  const approval = isToolApproval(interruptValue) ? interruptValue : null;
-  const askUser = isAskUser(interruptValue) ? interruptValue : null;
-  const askUserLegacy =
-    !askUser && isAskUserLegacy(interruptValue) ? interruptValue : null;
-  // Gate on the QUEUE, not on whether we recognised the head's shape. A payload
-  // we can't render still holds the run paused; treating it as "not pending"
-  // would re-enable the composer and — now that answers drain a queue — hide
-  // every question behind it forever.
-  const interruptPending = pendingInterrupts.length > 0;
-
-  // Clear the resume flag once the run reports back — either it finished, or
-  // the queue advanced to a different question.
-  const headInterruptId = headInterrupt?.id;
-  useEffect(() => {
-    if (!stream.isLoading) setResuming(false);
-  }, [stream.isLoading]);
-  useEffect(() => {
-    setResuming(false);
-  }, [headInterruptId]);
+  const {
+    head: headInterrupt,
+    depth: queueDepth,
+    pending: interruptPending,
+    approval,
+    askUser,
+    askUserLegacy,
+    resuming,
+    setResuming,
+  } = useInterruptQueue(stream, stream.isLoading);
 
   // Specialists still parked on a question, minus the one on screen. Read from
   // the live timeline rather than the interrupt list because only the timeline
@@ -361,11 +343,11 @@ export function Chat({ threadId }: Props) {
   const waitingNames = useMemo(() => {
     const rows = activity.inFlight?.subagents ?? [];
     const shownCallId =
-      (interruptValue as { call_id?: string } | undefined)?.call_id;
+      (headInterrupt?.value as { call_id?: string } | undefined)?.call_id;
     return rows
       .filter((r) => r.status === "awaiting" && r.callId !== shownCallId)
       .map((r) => r.agentName);
-  }, [activity.inFlight, interruptValue]);
+  }, [activity.inFlight, headInterrupt]);
 
   // `agent_id` rides in run config for the graph to read, and in metadata so
   // it lands on the thread — that is what makes the binding survive a reload.
@@ -535,7 +517,18 @@ export function Chat({ threadId }: Props) {
             — re-playing fade-in on every message, restarting the typewriter,
             shifting layout. Prop-level keying changes only on actual route
             navigation, which is when we *do* want the fade. */}
-        <div key={threadId ?? "new"} className="fade-in rf-chat-inner">
+        {/* role="log" so a screen reader announces arriving messages instead of
+            leaving the user to poll. "polite", not "assertive": an answer is
+            not an alert, and assertive would interrupt whatever is being read.
+            `relevant="additions"` keeps re-renders of existing bubbles quiet. */}
+        <div
+          key={threadId ?? "new"}
+          className="fade-in rf-chat-inner"
+          role="log"
+          aria-live="polite"
+          aria-relevant="additions"
+          aria-label="Conversation"
+        >
           <ConfigDriftBanner threadId={threadId} />
           {showInitialSkeleton ? <ThreadLoadingSkeleton /> : null}
           {showEmpty ? <EmptyHero agent={boundAgent} /> : null}
@@ -693,208 +686,5 @@ export function Chat({ threadId }: Props) {
         </div>
       </div>
     </div>
-  );
-}
-
-function EmptyHero({ agent }: { agent: BoundAgent | null }) {
-  const suggestions = [
-    { icon: Icons.Tool, title: "Trace a backend regression", sub: "Engineer reads the repo, follows the call graph, proposes a patch." },
-    { icon: Icons.Stack, title: "Query the warehouse", sub: "Analyst opens a read-only session, writes SQL, charts the result." },
-    { icon: Icons.Sparkle, title: "Research a topic with citations", sub: "Researcher does the deep web reads. You get a summary with footnotes." },
-    { icon: Icons.Paper, title: "Draft an internal doc", sub: "Writer turns your notes into a structured first draft with sections." },
-  ];
-  return (
-    <div className="rf-empty">
-      <div className="rf-empty-hero">
-        <div className="rf-empty-icon">
-          <Icons.Sparkle size={26} />
-        </div>
-        <h1>{agent ? `What should ${agent.name} work on?` : "What should we work on?"}</h1>
-        <p className="sub">
-          {agent
-            ? `Talking to ${agent.name} directly — no routing, no supervisor in between. You stay in the loop and approve anything risky.`
-            : "The supervisor will pick a subagent and brief them. You stay in the loop and approve anything risky."}
-        </p>
-      </div>
-      <div className="rf-suggest-grid">
-        {suggestions.map((s) => (
-          <div key={s.title} className="rf-suggest">
-            <span className="rf-suggest-icon"><s.icon size={14} /></span>
-            <span>
-              <span className="title">{s.title}</span>
-              <div className="sub">{s.sub}</div>
-            </span>
-          </div>
-        ))}
-      </div>
-      <div className="rf-empty-foot">
-        <span>{agent ? `Direct to ${agent.name}` : "Manix routes to your subagents"}</span>
-        <span className="dotsep" />
-        <span><kbd>⌘K</kbd> for everything</span>
-      </div>
-    </div>
-  );
-}
-
-/**
- * Shown above the active card when more than one subagent is paused at once
- * (ADR-0013). Answering the visible card resumes only that branch; the next
- * question arrives on the following stream update, so the user is told a queue
- * exists rather than being surprised by a second card appearing.
- */
-function InterruptQueueBanner({
-  depth,
-  waitingNames,
-}: {
-  depth: number;
-  waitingNames: string[];
-}) {
-  const others = depth - 1;
-  // Naming them matters: with a parallel stage you cannot otherwise tell
-  // whether the queue is one specialist asking twice or three asking once.
-  const who =
-    waitingNames.length > 0 ? ` Still waiting: ${waitingNames.join(", ")}.` : "";
-  return (
-    <div className="rf-drift-banner" role="status">
-      <span style={{ flex: 1, wordBreak: "break-word" }}>
-        {`${depth} specialists need your input. Answering this one keeps the rest running — ${
-          others === 1 ? "1 more question" : `${others} more questions`
-        } after this.${who}`}
-      </span>
-    </div>
-  );
-}
-
-/**
- * Shown when the paused interrupt carries the pre-batch (ADR-0007) ask_user
- * shape — i.e. the backend is older than this bundle. Its resume contract
- * differs from the batched one, so answering here would corrupt the run.
- * The card occupies the AskUser slot (composer stays gated via
- * interruptPending) and tells the user how to recover.
- */
-function AskUserStaleShapeCard({ payload }: { payload: AskUserPayloadV1 }) {
-  return (
-    <div className="rf-askuser slide-up">
-      <div className="rf-askuser-head">
-        <span className="rf-askuser-glyph"><Icons.Sparkle size={15} /></span>
-        <div style={{ minWidth: 0, flex: 1 }}>
-          <div className="rf-askuser-title">
-            {payload.agent} asked: “{payload.question}”
-          </div>
-          <div className="rf-askuser-sub">
-            This question was produced by an older backend build and can’t be
-            answered from this page. Restart the backend (or redeploy it to
-            match this UI), then refresh — the question will render as an
-            answerable card.
-          </div>
-        </div>
-      </div>
-    </div>
-  );
-}
-
-/**
- * Wrapper around AssistantTypingDots. Unmounts the moment `active` flips
- * false — the panel or streaming bubble that replaces the dots already
- * fades itself in, so there's no value in keeping the dots around for an
- * exit transition (it just reads as lag once content has started rendering).
- */
-function TypingIndicatorSlot({ active }: { active: boolean }) {
-  if (!active) return null;
-  return <AssistantTypingDots />;
-}
-
-/**
- * Lightweight "assistant is typing" indicator: three staggered pulsing dots
- * in a chip the same shape as a real assistant bubble. Fires on every turn
- * (not just the first) while the supervisor is between user submit and
- * either router_decided (delegate path → ActivityPanel takes over) or the
- * first AIMessageChunk landing (chitchat path → streaming bubble takes over).
- */
-function AssistantTypingDots() {
-  return (
-    <div
-      className="rf-msg-row asst fade-in"
-      aria-live="polite"
-      aria-label="Assistant is responding"
-    >
-      <div className="rf-typing">
-        <span className="d" style={{ animationDelay: "0ms" }} />
-        <span className="d" style={{ animationDelay: "150ms" }} />
-        <span className="d" style={{ animationDelay: "300ms" }} />
-      </div>
-    </div>
-  );
-}
-
-function ThreadLoadingSkeleton() {
-  const rows: Array<{ side: "right" | "left"; widths: string[] }> = [
-    { side: "right", widths: ["55%"] },
-    { side: "left", widths: ["80%", "65%", "45%"] },
-    { side: "right", widths: ["38%"] },
-    { side: "left", widths: ["75%", "60%"] },
-    { side: "left", widths: ["55%", "40%", "30%"] },
-  ];
-  return (
-    <div aria-busy="true" aria-label="Loading thread">
-      {rows.map((row, i) => (
-        <div key={i} className="rf-msg-row" style={{ justifyContent: row.side === "right" ? "flex-end" : "flex-start" }}>
-          <div
-            style={{
-              width: "78%",
-              padding: "12px 14px",
-              borderRadius: row.side === "right" ? "16px 16px 4px 16px" : "4px 16px 16px 16px",
-              background: row.side === "right" ? "color-mix(in oklab, var(--accent) 20%, var(--bg-elev))" : "var(--bg-elev)",
-              border: "1px solid var(--line-soft)",
-            }}
-          >
-            {row.widths.map((w, j) => (
-              <div key={j} className="shimmer" style={{ height: 10, width: w, marginBottom: 8 }} />
-            ))}
-          </div>
-        </div>
-      ))}
-    </div>
-  );
-}
-
-interface MessageMetadata {
-  branch?: string;
-  branchOptions?: string[];
-  firstSeenState?: {
-    parent_checkpoint?: {
-      thread_id?: string;
-      checkpoint_id: string;
-      checkpoint_ns: string;
-      checkpoint_map: Record<string, unknown>;
-    } | null;
-  };
-}
-
-function isToolApproval(v: unknown): v is ToolApprovalPayload {
-  return (
-    typeof v === "object" &&
-    v !== null &&
-    (v as { type?: unknown }).type === "tool_approval"
-  );
-}
-
-/** Batched shape (ADR-0008): top-level `questions[]`. */
-function isAskUser(v: unknown): v is AskUserPayload {
-  if (typeof v !== "object" || v === null) return false;
-  const obj = v as { type?: unknown; questions?: unknown };
-  return obj.type === "ask_user" && Array.isArray(obj.questions);
-}
-
-/** Pre-batch shape (ADR-0007): top-level `question` string. Only reachable
- * when the backend predates the batched contract — its resume payload
- * differs, so we surface a restart notice instead of an interactive card. */
-function isAskUserLegacy(v: unknown): v is AskUserPayloadV1 {
-  if (typeof v !== "object" || v === null) return false;
-  const obj = v as { type?: unknown; question?: unknown; options?: unknown };
-  return (
-    obj.type === "ask_user" &&
-    typeof obj.question === "string" &&
-    Array.isArray(obj.options)
   );
 }

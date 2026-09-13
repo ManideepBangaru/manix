@@ -98,6 +98,15 @@ def register(mcp: FastMCP) -> None:
                 ),
             ),
         ] = None,
+        limit: Annotated[
+            int,
+            Field(
+                default=semantic.DEFAULT_RECALL_LIMIT,
+                ge=1,
+                le=200,
+                description="Max facts to return, highest-confidence first.",
+            ),
+        ] = semantic.DEFAULT_RECALL_LIMIT,
     ) -> list[dict[str, object]]:
         """Return the authenticated user's semantic facts, filtered by namespace.
 
@@ -109,6 +118,7 @@ def register(mcp: FastMCP) -> None:
             owner_user_id=owner,
             scope=scope,
             agent_id=agent_id,
+            limit=limit,
         )
         return [f.to_jsonable() for f in facts]
 

@@ -68,6 +68,13 @@ the one the existing chip already implied.
 - Post-turn memory extraction had to be re-provided. It is scheduled from
   `chitchat_node` and `emit_final_node`, neither of which runs here, so a direct
   thread would otherwise have silently stopped learning.
+- **No `MISSING:` marker reaches a direct agent.** The task string is the raw
+  user message, so the router's under-specification marker — which `ask_user`'s
+  strategy block reads as its ask/don't-ask switch — is never present here. The
+  block therefore treats an absent marker as "nobody checked", not as "the
+  request is complete", and falls back to the agent's own judgement. A rule that
+  said "no marker, don't ask" would have made a direct agent unable to clarify
+  anything, ever.
 - A thread cannot change mode after its first message. Stated in the UI as a
   disabled chip with a tooltip rather than left to be discovered.
 - The two dead composer buttons were removed rather than left. Three inert

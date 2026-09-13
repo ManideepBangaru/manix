@@ -4,6 +4,28 @@
 **Status:** Accepted
 **Classification:** Refactor (overturns a v1.0 locked decision; additive schema, callers rewired)
 
+> **Amendment (2026-09-13, v1.12) — "hard-enforced" was write-time only.**
+>
+> The catalog rule was enforced on agent create/edit, the test panel and the
+> supervisor model — all write paths — but **not at dispatch time**.
+> `build_chat_model` never checked `is_enabled`, and on a miss fell back to any
+> keyed model for the same provider. So a model disabled or deleted from the
+> catalog kept answering, silently, through every existing agent. It now raises
+> `UnknownModelError`, which the supervisor's build isolation turns into that one
+> agent being absent rather than chat being down for everyone.
+>
+> Two related gaps closed in the same pass, both reachable from the test panel
+> with no DB write: `model_params` was splatted into `init_chat_model`
+> unvalidated, so `{"base_url": …}` shipped the decrypted key to an arbitrary
+> host — it is now an allowlist per provider. And `/models` probe fetched a
+> caller-supplied `base_url` with `follow_redirects=True` and echoed the body
+> back; it now rejects link-local targets, refuses redirects, and refuses a
+> non-default `base_url` when an `api_key` is present.
+>
+> **Known exception to "never infer a provider from a name":** the OpenAI
+> *transport* prefix list in `model_registry`. It decides Responses-vs-Chat
+> transport, not the provider, and is on the list to become a catalog column.
+
 ## Context
 
 v1.0 locked two things about secrets and the model catalog:

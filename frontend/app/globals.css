@@ -1,6 +1,267 @@
-@tailwind base;
-@tailwind components;
-@tailwind utilities;
+/* ─────────────────────────────────────────────────────────────
+   Base reset — vendored from Tailwind Preflight v3.4.19 (MIT),
+   which is itself derived from normalize.css.
+
+   Tailwind is no longer a dependency. Its `utilities` and `components`
+   layers really were unused — the app is styled entirely by the semantic
+   `.rf-*` classes below and by inline styles. `@tailwind base` was NOT
+   unused: it is Preflight, and 183 of its declarations were doing work
+   that nothing else in this file replaced. The two that would have been
+   most visible:
+
+     * `svg { display: block }` — every icon in the app is an inline
+       <svg>. As `display: inline` they pick up baseline descender space
+       and shift vertical alignment inside every button, chip and row.
+     * `h3`-`h6` font-size/weight reset to `inherit` — which is what
+       react-markdown emits for `###` and below in every agent answer.
+
+   So the rules are here verbatim rather than reimplemented, with the
+   `theme()` calls resolved against the config that was deleted with it:
+   fontFamily.sans/mono → var(--font-sans)/var(--font-mono), their
+   [1].fontFeatureSettings → normal (the arrays have one entry),
+   borderColor.DEFAULT → currentColor, colors.gray.400 → #9ca3af.
+   `--tw-content` on ::before/::after is dropped: it is read only by
+   Tailwind's own `content-*` utilities, which no longer exist.
+
+   The app's own overrides start at "design tokens" below and win by
+   source order, exactly as they did when this block was `@tailwind base`.
+   ───────────────────────────────────────────────────────────── */
+
+*,
+::before,
+::after {
+  box-sizing: border-box;
+  border-width: 0;
+  border-style: solid;
+  border-color: currentColor;
+}
+
+html,
+:host {
+  line-height: 1.5;
+  -webkit-text-size-adjust: 100%;
+  -moz-tab-size: 4;
+  tab-size: 4;
+  font-family: var(--font-sans);
+  font-feature-settings: normal;
+  font-variation-settings: normal;
+  -webkit-tap-highlight-color: transparent;
+}
+
+body {
+  margin: 0;
+  line-height: inherit;
+}
+
+hr {
+  height: 0;
+  color: inherit;
+  border-top-width: 1px;
+}
+
+abbr:where([title]) {
+  text-decoration: underline dotted;
+}
+
+h1,
+h2,
+h3,
+h4,
+h5,
+h6 {
+  font-size: inherit;
+  font-weight: inherit;
+}
+
+a {
+  color: inherit;
+  text-decoration: inherit;
+}
+
+b,
+strong {
+  font-weight: bolder;
+}
+
+code,
+kbd,
+samp,
+pre {
+  font-family: var(--font-mono);
+  font-feature-settings: normal;
+  font-variation-settings: normal;
+  font-size: 1em;
+}
+
+small {
+  font-size: 80%;
+}
+
+sub,
+sup {
+  font-size: 75%;
+  line-height: 0;
+  position: relative;
+  vertical-align: baseline;
+}
+
+sub {
+  bottom: -0.25em;
+}
+
+sup {
+  top: -0.5em;
+}
+
+table {
+  text-indent: 0;
+  border-color: inherit;
+  border-collapse: collapse;
+}
+
+button,
+input,
+optgroup,
+select,
+textarea {
+  font-family: inherit;
+  font-feature-settings: inherit;
+  font-variation-settings: inherit;
+  font-size: 100%;
+  font-weight: inherit;
+  line-height: inherit;
+  letter-spacing: inherit;
+  color: inherit;
+  margin: 0;
+  padding: 0;
+}
+
+button,
+select {
+  text-transform: none;
+}
+
+button,
+input:where([type='button']),
+input:where([type='reset']),
+input:where([type='submit']) {
+  -webkit-appearance: button;
+  background-color: transparent;
+  background-image: none;
+}
+
+:-moz-focusring {
+  outline: auto;
+}
+
+:-moz-ui-invalid {
+  box-shadow: none;
+}
+
+progress {
+  vertical-align: baseline;
+}
+
+::-webkit-inner-spin-button,
+::-webkit-outer-spin-button {
+  height: auto;
+}
+
+[type='search'] {
+  -webkit-appearance: textfield;
+  outline-offset: -2px;
+}
+
+::-webkit-search-decoration {
+  -webkit-appearance: none;
+}
+
+::-webkit-file-upload-button {
+  -webkit-appearance: button;
+  font: inherit;
+}
+
+summary {
+  display: list-item;
+}
+
+blockquote,
+dl,
+dd,
+h1,
+h2,
+h3,
+h4,
+h5,
+h6,
+hr,
+figure,
+p,
+pre {
+  margin: 0;
+}
+
+fieldset {
+  margin: 0;
+  padding: 0;
+}
+
+legend {
+  padding: 0;
+}
+
+ol,
+ul,
+menu {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+dialog {
+  padding: 0;
+}
+
+textarea {
+  resize: vertical;
+}
+
+input::placeholder,
+textarea::placeholder {
+  opacity: 1;
+  color: #9ca3af;
+}
+
+button,
+[role="button"] {
+  cursor: pointer;
+}
+
+:disabled {
+  cursor: default;
+}
+
+img,
+svg,
+video,
+canvas,
+audio,
+iframe,
+embed,
+object {
+  display: block;
+  vertical-align: middle;
+}
+
+img,
+video {
+  max-width: 100%;
+  height: auto;
+}
+
+[hidden]:where(:not([hidden="until-found"])) {
+  display: none;
+}
 
 /* ─────────────────────────────────────────────────────────────
    Manix · Refined — design tokens
@@ -316,6 +577,16 @@ kbd {
   position: relative;
 }
 .rf-thread-row:hover { background: color-mix(in oklab, var(--fg) 5%, transparent); color: var(--fg); }
+/* The row's link is a stretched overlay rather than a wrapper, so the delete
+   button can be a sibling instead of a <button> nested inside an <a>. The
+   controls sit above the overlay; `.tick` and `.lbl` sit under it and are
+   therefore part of the click target, which is what you want. */
+.rf-thread-row .rf-row-hit { position: absolute; inset: 0; border-radius: 6px; }
+.rf-thread-row .rf-row-hit:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+.rf-thread-row .rf-row-controls { position: relative; z-index: 1; }
 .rf-thread-row[data-active="true"] {
   background: var(--bg-elev);
   color: var(--fg);
@@ -829,6 +1100,30 @@ kbd {
 }
 .rf-askuser-answered-row .q { color: var(--fg-faint); flex: 1; min-width: 0; }
 .rf-askuser-answered-row .a { color: var(--accent); font-weight: 550; text-align: right; }
+
+/* Sub-sub-agent rows, nested under the specialist that delegated to them.
+ * Several `running` at once is the visible proof of parallel delegation. */
+.rf-childstrip {
+  display: flex; flex-direction: column; gap: 4px;
+  margin: 6px 0 0 10px; padding-left: 10px;
+  border-left: 1px solid var(--line-soft);
+}
+.rf-child { display: flex; align-items: baseline; gap: 7px; font-size: 12px; min-width: 0; }
+.rf-child-dot {
+  flex: none; width: 12px; height: 12px; border-radius: 50%;
+  display: inline-flex; align-items: center; justify-content: center;
+  background: color-mix(in oklab, var(--fg) 8%, transparent); color: var(--fg-faint);
+}
+.rf-child-dot[data-status="running"] { color: var(--accent); }
+.rf-child-dot .inner {
+  width: 5px; height: 5px; border-radius: 50%; background: currentColor;
+  animation: rf-await-pulse 1.4s ease-in-out infinite;
+}
+.rf-child-name { font-weight: 550; color: var(--fg-muted); white-space: nowrap; }
+.rf-child-task {
+  color: var(--fg-faint); min-width: 0;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
 
 /* "waiting on you" — the row is parked on an ask_user card. Accent-coloured
  * and gently pulsing so a paused specialist reads as needing attention rather
@@ -1632,3 +1927,26 @@ kbd {
   .rf-section-grid { grid-template-columns: 1fr; gap: 8px; }
   .rf-seg { flex-wrap: wrap; }
 }
+
+/* Fenced code blocks announce their language instead of being syntax
+   highlighted. A highlighter is hundreds of KB of JavaScript for a chat
+   bubble; the language is the part that actually carries information. */
+.markdown pre { position: relative; }
+.markdown pre code[data-lang]::before {
+  content: attr(data-lang);
+  position: absolute;
+  top: 6px; right: 8px;
+  font-size: 10px;
+  letter-spacing: .04em;
+  text-transform: uppercase;
+  color: var(--fg-faint);
+}
+
+/* Fenced-block syntax colours. Four token kinds is all a chat bubble needs —
+   enough for the eye to find strings and comments, not a full theme. Driven by
+   `components/chat/highlight.ts`, which emits React spans rather than markup,
+   so nothing here depends on parsing being correct for safety. */
+.markdown pre code [data-tok="comment"] { color: var(--fg-faint); font-style: italic; }
+.markdown pre code [data-tok="string"]  { color: var(--ok); }
+.markdown pre code [data-tok="number"]  { color: var(--warn); }
+.markdown pre code [data-tok="keyword"] { color: var(--accent); }

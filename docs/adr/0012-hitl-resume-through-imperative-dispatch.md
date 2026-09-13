@@ -5,6 +5,31 @@
 [ADR-0007](0007-ask-user-hitl-via-builtin-tool.md) and
 [ADR-0008](0008-ask-user-batched-asks.md).
 
+> **Amendment (2026-09-13, v1.12) — what this bridge rests on.**
+>
+> The bridge depends on LangGraph propagating its private `__pregel_*` config
+> keys from the dispatching node into the subagent's run, which is what makes a
+> nested `interrupt()` surface at supervisor level and a `Command(resume=…)` find
+> the paused namespace. **None of that is documented API.** It is verified
+> against `langgraph 1.1.10` by the integration tests and nothing else, so treat
+> a version bump as requiring a re-run of `tests/test_hitl_dispatch.py` rather
+> than as routine. Re-evaluate at 1.2, which adds `TimeoutPolicy` and
+> `error_handler` and is the first release likely to move this machinery.
+>
+> Two things have changed since this was written. **Parallel stages are no
+> longer excluded** — see [ADR-0013](0013-parallel-stage-hitl.md); the "graceful
+> note rather than pause" fallback is gone. And the bridge is now shared with the
+> direct-agent graph ([ADR-0014](0014-direct-to-agent-mode.md)) through
+> `_run_guarded`, so fault isolation, the per-dispatch deadline and interrupt
+> handling cannot drift between the two entry points.
+>
+> Verified in v1.12: an interrupt raised **two** levels down — a sub-agent
+> invoked through deepagents' `task` tool, not the agent itself — pauses and
+> resumes correctly. Nothing in the bridge is level-aware and it did not need to
+> be. The card is attributed to the agent rather than the helper, because
+> `ask_user` stamps its payload from dispatch-scoped contextvars, which is the
+> right answer for a user who has never heard of the helper.
+
 ## Context
 
 The v1.5 supervisor is an explicit `StateGraph`. Its `run_subagent` node

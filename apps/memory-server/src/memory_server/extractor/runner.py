@@ -6,14 +6,24 @@ source text comes from, (b) how the `source` cursor is computed, and (c)
 how they handle errors — the document path is fire-and-forget per ADR-0004,
 the thread path is awaitable per ADR-0006 so callers know memory is fresh.
 
-`source` cursor format (locked in ADR-0006):
-  * `doc:{interaction_id}` — one extraction per interaction, ever. We
-    check for the existence of any row with this source; if any exists,
-    we skip the LLM call entirely (idempotent re-run).
-  * `thread:{thread_id}:up_to_msg:{message_id}` — monotonic per thread.
-    Before extracting, we look up the largest existing cursor for the
-    thread, slice the transcript to messages strictly after it, and only
-    call the LLM if the slice is non-trivial.
+`source` cursor format (locked in ADR-0006), parsed and validated by
+:func:`parse_source` — `apply_extracted` is reachable as an MCP tool, so the
+string arrives from a client and is not trusted:
+  * `doc:{interaction_id}` — one extraction per interaction, ever. Idempotency
+    is an existence check on `semantic_facts.source`: a document summary is
+    immutable, so "have we ever done this" is the whole question.
+  * `thread:{thread_id}:up_to_msg:{message_id}` — monotonic per thread. The
+    high-water mark lives in `extraction_cursors` (migration 004) and advances
+    on every apply including one that produced zero facts. It used to be
+    recovered from the `source` of the last inserted fact, so a zero-fact
+    extraction — which the prompt says is the common outcome — left it
+    unmoved and the same growing slice was re-sent every turn, forever.
+
+Retrying a *failed* extraction is a different thing and is deliberately kept:
+the cursor only advances on a successful apply, so the next turn re-sends the
+slice plus whatever is new. That converges as soon as one call succeeds, and it
+costs at most one LLM call per user turn — the budget the design already
+assumes — because extraction is triggered per turn, not on a timer.
 """
 
 from __future__ import annotations
@@ -29,6 +39,44 @@ from ..storage import semantic
 from . import llm
 
 log = structlog.get_logger(__name__)
+
+_THREAD_CURSOR_MID = ":up_to_msg:"
+
+
+@dataclass(frozen=True, slots=True)
+class ParsedSource:
+    """A `source` cursor broken into its parts.
+
+    ADR-0006 locks exactly two formats and `apply_extraction` is an MCP tool —
+    it accepted any string at all, including one that had already been applied,
+    so a retry double-inserted every fact in the batch. Parsing is both the
+    validation and the "have we done this already?" key.
+    """
+
+    kind: Literal["thread", "doc"]
+    #: Thread path only: the two halves of `thread:<tid>:up_to_msg:<mid>`.
+    thread_id: str = ""
+    last_msg_id: str = ""
+
+
+def parse_source(source: str) -> ParsedSource | None:
+    """Return the parts of a valid ADR-0006 source, or None if malformed."""
+    if source.startswith("doc:"):
+        return ParsedSource(kind="doc") if source[4:].strip() else None
+    if not source.startswith("thread:"):
+        return None
+    rest = source[len("thread:"):]
+    # rsplit, not split: a thread id containing the separator would otherwise
+    # truncate silently, and the message id is the tail by construction.
+    head, sep, msg_id = rest.rpartition(_THREAD_CURSOR_MID)
+    if not sep or not head.strip() or not msg_id.strip():
+        return None
+    return ParsedSource(kind="thread", thread_id=head, last_msg_id=msg_id)
+
+
+def thread_source(thread_id: str, last_msg_id: str) -> str:
+    return f"thread:{thread_id}{_THREAD_CURSOR_MID}{last_msg_id}"
+
 
 # Cheap pre-LLM guards (ADR-0006).
 _MIN_NEW_MESSAGES = 2
@@ -117,10 +165,7 @@ async def run_for_document(
         # Idempotency: if we've ever derived facts from this interaction,
         # don't re-run. The doc summary is immutable; no cursor concept
         # like the thread path needs.
-        already = await semantic.find_last_source_cursor(
-            owner_user_id=owner_user_id, source_prefix=source
-        )
-        if already is not None:
+        if await semantic.source_exists(owner_user_id=owner_user_id, source=source):
             log.debug("extractor.doc.skip_already_done", interaction_id=interaction_id)
             return
 
@@ -160,14 +205,9 @@ async def prepare_thread_slice(
     if not thread_id:
         return PrepareResult(skipped=True, skip_reason="missing thread_id")
 
-    cursor_prefix = f"thread:{thread_id}:up_to_msg:"
-    last_cursor = await semantic.find_last_source_cursor(
-        owner_user_id=owner_user_id,
-        source_prefix=cursor_prefix,
+    last_msg_id = await semantic.get_thread_cursor(
+        owner_user_id=owner_user_id, thread_id=thread_id
     )
-    last_msg_id: str | None = None
-    if last_cursor and last_cursor.startswith(cursor_prefix):
-        last_msg_id = last_cursor[len(cursor_prefix):] or None
 
     # Slice the transcript to messages strictly after the cursor.
     if last_msg_id is None:
@@ -209,8 +249,7 @@ async def prepare_thread_slice(
     _last_extract_ts[rate_key] = now
 
     # Cursor for THIS extraction = the id of the last message in the slice.
-    new_cursor = slice_msgs[-1].id
-    source = f"{cursor_prefix}{new_cursor}"
+    source = thread_source(thread_id, slice_msgs[-1].id)
 
     existing_facts = await semantic.recall_facts(owner_user_id=owner_user_id, scope="global")
     existing_payload = [
@@ -235,11 +274,32 @@ async def apply_extracted(
 
     Re-reads current facts so the strictly-higher-confidence supersede
     adjudication uses truth as of apply time, not prepare time.
+
+    This is an MCP tool surface, so `source` arrives from a client and is
+    checked here rather than trusted: malformed sources are rejected, and one
+    that has already been applied short-circuits. Without that, any retry of a
+    successful apply — a dropped response, a caller with its own retry loop —
+    inserted every fact in the batch a second time.
     """
+    parsed = parse_source(source)
+    if parsed is None:
+        log.warning("extractor.apply.bad_source", source=source)
+        return ExtractionResult(skipped=True, skip_reason="bad_source")
+
+    if parsed.kind == "thread":
+        applied_through = await semantic.get_thread_cursor(
+            owner_user_id=owner_user_id, thread_id=parsed.thread_id
+        )
+        if applied_through == parsed.last_msg_id:
+            return ExtractionResult(skipped=True, skip_reason="already_applied")
+    elif await semantic.source_exists(owner_user_id=owner_user_id, source=source):
+        return ExtractionResult(skipped=True, skip_reason="already_applied")
+
     existing_facts = await semantic.recall_facts(owner_user_id=owner_user_id, scope="global")
     return await _apply_payload(
         owner_user_id=owner_user_id,
         source=source,
+        parsed=parsed,
         existing_facts=existing_facts,
         payload={"new_facts": list(new_facts), "supersedes": list(supersedes)},
     )
@@ -318,9 +378,12 @@ async def _extract_and_apply(
         source_text=source_text,
         existing_facts=existing_payload,
     )
+    parsed = parse_source(source)
+    assert parsed is not None, f"internal source is always well-formed: {source}"
     return await _apply_payload(
         owner_user_id=owner_user_id,
         source=source,
+        parsed=parsed,
         existing_facts=existing_facts,
         payload=payload,
     )
@@ -330,6 +393,7 @@ async def _apply_payload(
     *,
     owner_user_id: str,
     source: str,
+    parsed: ParsedSource,
     existing_facts: list[Any],
     payload: dict[str, Any],
 ) -> ExtractionResult:
@@ -350,12 +414,13 @@ async def _apply_payload(
     # adjudication.
     existing_by_id = {f.id: f for f in existing_facts}
 
-    # 1. Insert new facts. Track the new ids by index so `supersedes` can
-    #    reference them via `new_fact_index`.
-    inserted_ids: list[str | None] = []
-    for entry in new_facts_raw:
+    # 1. Normalise the LLM's facts. `accepted_index` maps a position in the
+    #    model's `new_facts` list to a position in what we will actually
+    #    insert, so `supersedes.new_fact_index` still resolves after rejects.
+    to_insert: list[tuple[str, float]] = []
+    accepted_index: dict[int, int] = {}
+    for i, entry in enumerate(new_facts_raw):
         if not isinstance(entry, dict):
-            inserted_ids.append(None)
             continue
         fact_text = entry.get("fact")
         confidence = entry.get("confidence")
@@ -366,46 +431,31 @@ async def _apply_payload(
             or not isinstance(confidence, (int, float))
             or scope != "global"
         ):
-            inserted_ids.append(None)
             continue
-        new_id = await semantic.insert_fact(
-            owner_user_id=owner_user_id,
-            scope="global",
-            agent_id="*",
-            fact=fact_text.strip(),
-            confidence=float(confidence),
-            source=source,
-        )
-        inserted_ids.append(new_id)
+        accepted_index[i] = len(to_insert)
+        to_insert.append((fact_text.strip(), float(confidence)))
 
-    # 2. Apply supersession judgments. Enforce STRICTLY higher confidence
-    #    server-side — the prompt asks for it but the server is the
-    #    authority (advisor #6 + ADR-0006).
-    superseded_ids: list[str] = []
-    for s in supersedes_raw:
-        if not isinstance(s, dict):
+    # 2. Adjudicate supersession BEFORE writing anything. The server is the
+    #    authority on the strictly-higher-confidence rule (advisor #6 +
+    #    ADR-0006) — the prompt asks for it, the model does not decide it.
+    #    Doing it up front is what lets the write be one dumb transaction.
+    resolved: list[tuple[str, int]] = []
+    for entry_raw in supersedes_raw:
+        if not isinstance(entry_raw, dict):
             continue
-        old_id = s.get("old_fact_id")
-        new_idx = s.get("new_fact_index")
+        old_id = entry_raw.get("old_fact_id")
+        new_idx = entry_raw.get("new_fact_index")
         if not isinstance(old_id, str) or not isinstance(new_idx, int):
             continue
-        if new_idx < 0 or new_idx >= len(inserted_ids):
-            continue
-        new_id = inserted_ids[new_idx]
-        if new_id is None:
+        if new_idx not in accepted_index:
             continue
         old = existing_by_id.get(old_id)
         if old is None:
-            # Either an unknown id or one already superseded — both
-            # benign. Don't crash; future runs may catch up.
+            # Either an unknown id or one already superseded — both benign.
+            # Don't crash; future runs may catch up.
             continue
         old_conf = old.confidence if old.confidence is not None else 0.0
-        new_entry = new_facts_raw[new_idx]
-        new_conf = (
-            float(new_entry.get("confidence") or 0.0)
-            if isinstance(new_entry, dict)
-            else 0.0
-        )
+        new_conf = to_insert[accepted_index[new_idx]][1]
         if new_conf <= old_conf:
             log.debug(
                 "extractor.supersede.skipped_low_confidence",
@@ -414,15 +464,23 @@ async def _apply_payload(
                 new_conf=new_conf,
             )
             continue
-        ok = await semantic.mark_superseded(
-            owner_user_id=owner_user_id,
-            loser_id=old_id,
-            winner_id=new_id,
-        )
-        if ok:
-            superseded_ids.append(old_id)
+        resolved.append((old_id, accepted_index[new_idx]))
 
-    inserted_actual = [i for i in inserted_ids if i is not None]
+    # 3. One transaction: inserts, supersedes and the cursor. Previously three
+    #    kinds of auto-committing call, so a crash between them could leave a
+    #    superseded pair half-applied — two rows both claiming current truth.
+    #    The cursor moves even when `to_insert` is empty, which is the common
+    #    outcome and the entire reason migration 004 exists.
+    inserted_actual, superseded_ids = await semantic.write_extraction(
+        owner_user_id=owner_user_id,
+        source=source,
+        new_facts=to_insert,
+        supersedes=resolved,
+        thread_cursor=(
+            (parsed.thread_id, parsed.last_msg_id) if parsed.kind == "thread" else None
+        ),
+    )
+
     log.info(
         "extractor.applied",
         source=source,
@@ -453,11 +511,14 @@ def _render_transcript(messages: Sequence[TranscriptMessage]) -> str:
 
 __all__ = [
     "ExtractionResult",
+    "ParsedSource",
     "PrepareResult",
     "TranscriptMessage",
     "apply_extracted",
+    "parse_source",
     "prepare_thread_slice",
     "reset_rate_limit_for_tests",
     "run_for_document",
     "run_for_thread",
+    "thread_source",
 ]

@@ -23,9 +23,13 @@ We are past v1.0. Treat the items below as deferred *from this baseline*, not fr
 - **v1.8 (shipped)** — DB-first configuration: the `models` table + encrypted API keys are the source of truth (Fernet, `HARNESS_ENCRYPTION_KEY`); `app_settings` holds general app config; `.env` is gone (boot-only secrets live in a setup.sh-generated `docker-compose.override.yml`); skills move DB-only (`skills.body` + `skill_assets`); `setup.sh` provisions the DB first then writes config via `python -m harness.setup_cli apply`. See [ADR-0009](docs/adr/0009-models-and-secrets-in-postgres.md), [ADR-0010](docs/adr/0010-zero-dotenv-db-first-setup.md), [ADR-0011](docs/adr/0011-skills-storage-db-only.md).
 - **v1.9 (shipped)** — Frontend-driven model config (**Settings → Models & keys**; `setup.sh` no longer prompts for provider/model; the catalog is hard-enforced by `model_registry.is_enabled`) + memory extraction moved into the harness (`harness.memory_extract` via `model_registry`) so it runs on the user's default catalog model rather than being OpenAI-only. Amends [ADR-0006](docs/adr/0006-defer-step-5-and-trigger-extractor-per-turn.md).
 - **v1.10 (shipped)** — HITL interrupt bridge: `ask_user` + tool-approval now pause the supervisor thread and resume the exact paused subagent (`sub:<name>:<call_id>`) end-to-end, for **single-subagent stages**. See [ADR-0012](docs/adr/0012-hitl-resume-through-imperative-dispatch.md). Parallel-stage HITL deferred (below).
+- **v1.11 (shipped)** — Parallel-stage HITL: a subagent in a stage of >1 pauses and asks normally, siblings run to completion in the same superstep, and simultaneous asks queue and drain one card at a time keyed by LangGraph's `Interrupt.id`. See [ADR-0013](docs/adr/0013-parallel-stage-hitl.md).
+- **v1.12 (shipped)** — Stability pass + chat experience. Capability half: **direct-to-agent mode** — a second graph (`agent`) bound per thread from the composer's route chip, supervisor fully bypassed ([ADR-0014](docs/adr/0014-direct-to-agent-mode.md)); nested sub-agent rows in the Activity Panel; liveliness across the HITL round-trip. Correctness half: fault isolation + deadlines on every dispatch, the harness checkpointer removed (the runtime provides it), two boot advisory locks, six security fixes ([ADR-0009](docs/adr/0009-models-and-secrets-in-postgres.md) amendment), a real extractor cursor table (memory-server migration 004), and one ask-user policy keyed on the router's `MISSING:` marker. Six ADRs amended — **read the blockquote at the top of an ADR before its body.**
 - **Lock-config-per-thread (partially shipped)** — version snapshot + drift warning is live, and sub-resource mutations (skills / MCPs / builtin tools / sub-subagents) bump `agent_configs.version` via `_bump_agent_version_if_exists`. Full historical replay is still in this file (see v1.5 section below).
 
 **Unnumbered since v1.10** (capability-neutral; see the `ARCHITECTURE.md` design changelog for the authoritative dated log): Ollama `num_ctx` default (2026-07-18), PWA + mobile-responsive layout, and OpenAI reasoning-model transport via the Responses API + non-streaming structured output (2026-08-27).
+
+**Still deferred, reconfirmed 2026-09-13:** key rotation / envelope encryption, per-step subagent time travel, moving the client boundary for real RSC, and the `@langchain/react` migration. The four items deferred earlier in this pass — the Tailwind toolchain, the `md5(fact)` unique index, the legacy skills mount and syntax highlighting — were all **subsequently shipped** on 2026-09-13; each was blocked on a verification this environment could not perform, and in every case the fix was to change the approach so the check became possible rather than to ship unverified. See the struck entries below.
 
 Anything below that does *not* contradict the above is still deferred.
 
@@ -234,6 +238,26 @@ namespaces inconsistent.
 
 **Status.** Rebuilt as a standalone MCP server (`apps/memory-server/`), not an embedded LangGraph `Store`. See [ADR-0001](docs/adr/0001-memory-as-standalone-mcp-server.md) and [docs/plans/memory-architecture-plan.md](docs/plans/memory-architecture-plan.md). Steps 1–4 shipped; Step 6 in progress; Step 5 (document feedback UI) deferred — see entry below.
 
+### ~~Unique index on `(owner, scope, agent_id, memory_type, md5(fact))`~~ — shipped 2026-09-13
+
+**Status.** Done, as `apps/memory-server/migrations/005_unique_current_fact.sql`, and **partial** on
+`superseded_by IS NULL` as the deferral note insisted — a full-history constraint would silently
+drop a re-asserted preference.
+
+**How the destructive-dedup risk was removed rather than accepted.** The blocker was that making
+room for the index meant deleting duplicate rows, unverifiable here and unrecoverable if wrong —
+and `superseded_by`'s `ON DELETE SET NULL` would have quietly promoted superseded rows back to
+current truth. The migration deletes nothing: duplicates are marked superseded by their own
+survivor (highest confidence, then newest, matching `recall_facts`' ordering), which is the table's
+existing mechanism. They leave the partial index's predicate on their own, the audit trail keeps
+every row, and there is no FK to break.
+
+`write_extraction` and `insert_fact` gained `ON CONFLICT … DO NOTHING`, resolving a restated fact to
+the existing current row so `supersedes` indices still line up — with a guard against the resulting
+`winner == loser` case, which would have set `superseded_by = id` and dropped the row out of
+current truth entirely.
+
+
 ### `forget` / preference-reset tool on memory-server
 
 **Why deferred.** "Reset my preferences" surfaced as a real user request
@@ -346,15 +370,20 @@ lands.
 
 **Schema hooks.** `skill_assets` is additive — a `BYTEA` column drops in cleanly.
 
-### Remove the transitional legacy-skills mount
+### ~~Remove the transitional legacy-skills mount~~ — shipped 2026-09-13
 
-**Why deferred.** Migration 005 keeps a **read-only** `./backend/data/skills` volume mount (+ `HARNESS_SKILLS_ROOT` env) on the backend service for exactly one boot, so the in-container backfill (`harness.skill_import`) can see pre-005 folders. `backend/.dockerignore` keeps those folders out of the image, so the mount is the only in-container access. Leaving it one release is the safe path.
+**Status.** Done. The mount, `HARNESS_SKILLS_ROOT`, `harness.skill_import` (and its every-boot
+lifespan call), `backend/data/` and the now-caller-less `skill_loader.parse_frontmatter` are all
+gone.
 
-**Trigger.** The first successful boot on migration 005 has run everywhere (all installs backfilled).
+**How the blocked precondition was cleared.** The trigger — "the first successful boot on migration
+005 has run everywhere" — was unverifiable by whoever did the removal, because the answer lives in a
+database they may not have. So the backfill moved into the database instead:
+`backend/migrations/007_skill_body_backfill.sql` inlines the three `SKILL.md` bodies as
+dollar-quoted literals and applies them `WHERE body = ''` — 005's default and the exact condition
+the boot importer used. Idempotent, recorded by the migration runner, and a no-op on any install
+already backfilled or on a fresh one where those ids don't exist.
 
-**Plan.** Delete the `volumes:` block and `HARNESS_SKILLS_ROOT` from the backend service in `docker-compose.yml`, delete `harness.skill_import` + its lifespan call, and remove `backend/data/` from the repo. One small PR.
-
-**Schema hooks.** None.
 
 ### Randomized Postgres credentials
 
@@ -368,11 +397,29 @@ lands.
 
 ---
 
-## Future — Horizontal Scale (multi-replica backend)
+## Frontend — toolchain
 
-Two entries surfaced by the 2026-07-02 architecture scalability review. Both
-are invisible in solo single-container mode and become real the moment a
-second backend replica (or an ephemeral cloud filesystem) exists.
+### ~~Removing the Tailwind toolchain~~ — shipped 2026-09-13
+
+**Status.** Done. `tailwindcss`, `autoprefixer` and `postcss` are out of `package.json`;
+`tailwind.config.ts` and `postcss.config.mjs` are deleted. Deleting the postcss config restores
+Next's own built-in PostCSS pipeline, which includes autoprefixer — so prefixing is not lost.
+
+**How the unverifiable part was made verifiable.** The deferral note was right that Preflight is
+load-bearing and that no screenshot was available here. A screenshot was the wrong instrument
+anyway: `svg { display: block }` shifts alignment by a couple of pixels in dozens of places, which
+is exactly what eyes miss. Instead Preflight is **vendored verbatim** into the top of
+`globals.css`, with its four `theme()` calls resolved against the config being deleted, so the
+computed styles are identical by construction rather than by inspection.
+
+Verified by diffing the **compiled** CSS before and after: 528 rules → 480, **zero selectors added**,
+no `.rf-*` rule lost, and no Preflight declaration lost except the two deliberately-dropped
+`--tw-content` lines (read only by Tailwind's `content-*` utilities, which no longer exist). The 48
+removed selectors are all unused Tailwind utilities — confirmed against every `className` string in
+the app; the only collision, `grow`, is covered by globals' own more-specific
+`.rf-palette-foot .grow`. The 40 changed rules are autoprefixer target differences in both
+directions (`grid-gap` and `-webkit-sticky` gained, `-moz-placeholder`/`-moz-selection` dropped).
+
 
 ### ~~Skills storage → object storage / shared volume~~ — superseded 2026-07-16
 

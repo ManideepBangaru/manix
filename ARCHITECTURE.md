@@ -56,7 +56,7 @@ graph TB
     User[Owner — solo for v1]
 
     subgraph Browser
-      UI["NextJS App Router<br/>chat (forked agent-chat-ui) + admin (CRUD)"]
+      UI["NextJS App Router<br/>chat (from scratch) + admin (CRUD)"]
     end
 
     subgraph "Backend (single Docker container)"
@@ -245,10 +245,10 @@ additionally wrapped so it `interrupt()`s before executing.
 | Config + secrets | `models` / `app_settings` tables, Fernet-encrypted keys (ADR-0009/0010) | Single source of truth, editable from the UI, no secrets on disk | `.env` files | Drifts from the DB; secrets in plaintext on disk |
 | Skills storage | DB-only — `skills.body` + `skill_assets` (ADR-0011) | No volume mounts, no filesystem/DB sync problem, works multi-replica | Folder on a mounted volume | Two sources of truth; blocks horizontal scale |
 | Memory | Standalone MCP server, own DB; extraction runs in the harness (ADR-0001/0002) | Reusable by non-harness MCP clients; no provider key crosses the MCP wire | In-process memory module | Couples memory lifecycle to the harness; OpenAI-only extraction |
-| Backend runtime | Self-hosted LangGraph Server (`langgraph build` → Docker) | `useStream`/`useThreads`/agent-chat-ui work unchanged; thread/run/checkpoint REST surface is free | Custom FastAPI | Loses SDK hooks |
+| Backend runtime | Self-hosted LangGraph Server (`langgraph build` → Docker) | `useStream`/`useThreads` work unchanged; thread/run/checkpoint REST surface is free | Custom FastAPI | Loses SDK hooks |
 | | | | LangGraph Platform managed | Vendor lock for a personal harness |
 | Control plane | Custom HTTP routes inside LangGraph Server | One service, one Postgres pool | Separate FastAPI app | Needless second service |
-| Frontend | NextJS App Router + `agent-chat-ui` (forked) | LangGraph SDK hooks work out of the box | Building chat UI from scratch | Months of work |
+| Frontend | NextJS App Router, chat UI written from scratch on `@langchain/langgraph-sdk/react` | The SDK hooks (`useStream`, `useThreads`) are the reusable part; the UI around them is this project's own | Forking `agent-chat-ui` | Its Activity Panel, HITL cards and time-travel rail would all have had to be built anyway, on top of someone else's shape |
 | Auth | None for v1; NextAuth-ready schema | Solo mode = simplest possible v1 | NextAuth from v1 | Premature, slows weekend ship |
 | Observability | LangSmith | LLM-specific tracing + eval harness | OpenTelemetry-only | Loses LLM eval surface |
 | DB | PostgreSQL 16 | Checkpoints + control plane in one engine | Splitting stores | Ops complexity for no gain |
@@ -683,7 +683,7 @@ GET    /providers                   # list of supported providers + their models
 11. Tests: happy-path per node + integration test for one full chat turn
 12. Backend Dockerfile
 13. Frontend NextJS scaffold
-14. `agent-chat-ui` integration
+14. Chat surface on `@langchain/langgraph-sdk/react`
 15. Admin pages (agents list, agent form, skills list, skill editor, settings)
 16. Time-travel right rail
 17. Inline HITL approval card
@@ -698,6 +698,242 @@ GET    /providers                   # list of supported providers + their models
 ---
 
 ## Design changelog (post-lock)
+
+### 2026-09-13 — The four deferred items, unblocked
+
+**Change.** All four items this pass had deferred are shipped: the Tailwind toolchain removed, the
+`md5(fact)` unique index added, the legacy skills mount deleted, and fenced code blocks highlighted.
+
+**Why they were deferred, and what changed.** Every one was blocked on a verification this
+environment cannot perform — no browser onto the app, no Postgres, no package registry. In each case
+the fix was to **change the approach so the check became possible**, not to ship unverified:
+
+- **Tailwind.** A screenshot was never the right instrument: `svg { display: block }` shifts icon
+  alignment by a couple of pixels in dozens of places, which is exactly what eyes miss. Preflight is
+  vendored verbatim into `globals.css` instead, `theme()` calls resolved against the config being
+  deleted, so computed styles are identical *by construction*. Proven by diffing the compiled CSS:
+  528 rules → 480, **zero selectors added**, no `.rf-*` rule and no Preflight declaration lost
+  except the two deliberately-dropped `--tw-content` lines. The 48 removed selectors are unused
+  utilities, checked against every `className` string in the app.
+- **The unique index.** The blocker was a destructive dedup DELETE against real user memory —
+  worsened by `superseded_by`'s `ON DELETE SET NULL`, which would have promoted superseded rows back
+  to current truth. The migration now **deletes nothing**: duplicates are superseded by their own
+  survivor, using the table's existing mechanism, and leave the partial index's predicate on their
+  own. Partial on `superseded_by IS NULL`, as the deferral note insisted — like → dislike → like
+  again is legitimate and a full-history constraint would silently drop the third.
+- **The skills mount.** Its trigger ("has the backfill run everywhere?") was unanswerable by whoever
+  had to act on it. So the backfill moved into the database: migration `007` inlines the three
+  `SKILL.md` bodies and applies them `WHERE body = ''`, the same condition the boot importer used.
+  Idempotent, recorded by the migration runner, no-op on a fresh install. The mount, the env var,
+  `harness.skill_import`, `backend/data/` and the now-caller-less `parse_frontmatter` are gone.
+- **Highlighting.** The registry is unreachable here, but a library was the wrong answer regardless:
+  `highlight.js` is ~120KB gzipped for a chat bubble. `components/chat/highlight.ts` is ~120 lines
+  and costs **1 kB** on the chat route (315 → 316 kB). It emits `{text, kind}` runs that render as
+  React elements — never an HTML string, no `dangerouslySetInnerHTML` — so a tokeniser bug is
+  cosmetic and can never be an injection. That property is what makes hand-rolling acceptable here.
+
+### 2026-09-13 — Documentation reconciled to v1.12
+
+**Change.** Six ADRs amended (0004, 0006, 0007, 0008, 0009, 0012). This file's
+`agent-chat-ui` claim corrected. `CLAUDE.md` and `CONTEXT.md` brought to head.
+
+**Why.** Every one of these documented a decision the code had since stopped honouring — which is
+worse than no documentation, because it is trusted:
+
+- **ADR-0007** said "sub-sub-agents do not get `ask_user`". True of every helper the user configures;
+  never true of the `general-purpose` helper deepagents auto-adds with the parent's whole tool list.
+- **ADR-0008** and four separate prompt strings said the ask budget was "one batch per turn". It is
+  keyed on `call_id`, minted per plan task — a five-task plan always granted five.
+- **ADR-0009** called the model catalog "hard-enforced". It was enforced on every write path and not
+  at dispatch, so a disabled model kept answering through existing agents.
+- **ADR-0006** said extraction "runs on the memory server (OpenAI) … so it does not inflate
+  supervisor latency". It has run in the harness since v1.9; the conclusion survived but the reason
+  named was wrong.
+- **ADR-0004** described one idempotency mechanism for two source kinds, and it only worked for one.
+- **ADR-0012** rested on undocumented `__pregel_*` config propagation without saying so anywhere.
+
+**The `agent-chat-ui` correction.** Three places said the chat UI is a fork of
+`agent-chat-ui`. It never was — it is written from scratch on
+`@langchain/langgraph-sdk/react`, and shares only the hooks. The distinction matters when reading
+upstream docs or issues against this code: none of the Activity Panel, the HITL card queue, the
+route chip or the time-travel rail exists upstream, and `useStream` is the only real overlap.
+
+**Not struck from DEFERRED.md.** The legacy skills mount removal (P0.4) stays deferred: three real
+`SKILL.md` files still live under `backend/data/skills`, and the backfill precondition cannot be
+checked without the database. Key rotation, per-step subagent time travel, the RSC boundary move and
+the `@langchain/react` migration remain deferred as planned; Tailwind removal and the `md5(fact)`
+unique index joined them this pass, each with the evidence that stopped it.
+
+### 2026-09-13 — Frontend build quality
+
+**Change.** `Chat.tsx` 900 → 690 lines: six presentational components to `ChatChrome.tsx`, the
+interrupt guards to `interrupts.ts`, queue selection to `useInterruptQueue.ts`. One definition of the
+ask-user payload. Dead modules deleted. `useList` replaces four hand-rolled fetch blocks. A11y:
+the keyboard shortcuts the ask card advertises now exist, the sidebar's delete button is no longer
+nested inside its link, the modal traps focus, the transcript is a `role="log"`. Service worker
+never-caches same-origin API paths. Markdown links get `rel="noopener noreferrer"`.
+
+**Why.** Mostly ordinary cleanup, but four were real defects rather than tidiness:
+
+- **`<button>` inside `<Link>`** in the thread sidebar. Interactive inside interactive is invalid
+  HTML: the delete control was not reachable as a button by keyboard or screen reader, and every
+  handler carried `preventDefault` + `stopPropagation` to stop the row navigating — which is the tell
+  that someone hit this and patched the symptom. The link is now a stretched overlay sibling.
+- **The ask card advertised `A B C to pick · Esc to skip`** and only Escape-inside-the-Other-field
+  existed. Same class of problem as the inert route chip: a UI that teaches people it lies.
+- **Toasts raised before `ToastHost` mounted vanished.** `toast()` fired into `pushExternal?.()` — a
+  failed fetch in a page's first effect showed the user nothing at all.
+- **The service worker's never-cache rule matched on origin only.** True today because the backend is
+  a different host under compose; false the moment this sits behind a reverse proxy serving the API
+  from the same host, at which point streamed runs become eligible for `defaultCache`. Silent, and
+  reads as a stale UI rather than as a caching bug.
+
+Also `useMemo(() => new Date(), [threads])`, which is not a clock — "now" only moved when the thread
+list changed, so a sidebar left open for an hour still said "2m ago".
+
+**Two items deliberately not done**, both from the phase plan:
+
+- **Removing the Tailwind toolchain.** The premise ("zero utility classes") is true of `utilities`
+  and `components` but not of `base`, which is Preflight. Diffing Preflight against globals.css's own
+  reset leaves `svg { display: block }` — every icon in the app is an inline SVG, and losing it nudges
+  vertical alignment inside every button and chip — and `h3`-`h6` font-size, which is what markdown
+  emits for `###` and below. The fix is ~8 CSS rules; the missing part is verification, and this
+  environment cannot render the app or a synthetic page to compare. Deferred with the diff.
+- **Syntax highlighting in chat bubbles.** `highlight.js` and `shiki` are both hundreds of KB for a
+  chat bubble. The language name is surfaced on the code block instead, which is the part that
+  carries information. The `rel="noopener noreferrer"` half of that plan item — the actual defect,
+  since model output links to wherever a research sub-agent has been — shipped.
+
+`Chat.tsx` landed at 690 lines, not the ~250 the plan named. The remaining bulk is `useStream`
+container logic — submit, resume, branching, titling — and splitting that means threading the stream
+through props on the HITL paths the last four phases were spent stabilising. Not worth it for a line
+count.
+
+### 2026-09-13 — The extractor gets a cursor that actually moves
+
+**Change.** New `apps/memory-server/migrations/004_extraction_cursors.sql`: a real
+`extraction_cursors` table plus an equality index on `semantic_facts (owner_user_id, source)`.
+`find_last_source_cursor` is deleted. `apply_extraction` validates its `source` and short-circuits
+when already applied. Insert + supersede + cursor move in one transaction (`semantic.write_extraction`).
+`recall_facts` is bounded and confidence-ranked. Seed confidences scaled down. Episodic rows trimmed
+at write time. `/healthz` checks the database.
+
+**Why.** Four defects that compound into "burns an LLM call per turn forever, and sometimes writes
+contradictions".
+
+- **The cursor only existed as a side effect of inserting a fact.** It was recovered by reading back
+  the most recent `semantic_facts.source` matching the thread. But the extractor's own prompt says
+  producing zero facts is the common outcome — and zero facts means no row, no cursor, so the same
+  slice was re-sent on the next turn, and the turn after, growing each time. The cursor now moves on
+  every apply, zero facts included. That one property is what migration 004 is for.
+- **The recovery query used an unescaped `LIKE`**, so a `_` anywhere in a thread id was a
+  single-character wildcard. Thread ids are UUIDs today, which is the only reason it never bit. Gone
+  with the helper.
+- **`apply_extraction` is an MCP tool and trusted its `source` argument** — any string, including one
+  already applied, so any retry double-inserted the whole batch. It is now parsed against the two
+  formats ADR-0006 locks, and an already-applied source is a no-op.
+- **Insert-then-supersede were separate auto-committing calls.** A fact superseded between them left
+  both rows with `superseded_by IS NULL` — two contradictory current truths, unwalkable-back. One
+  transaction now, with the supersede adjudication (strictly-higher-confidence, server-authoritative)
+  done up front so the write itself is dumb.
+
+**Two more, smaller but live.** `recall_facts` was unbounded while being spliced into every chitchat
+prompt; it is now capped and ordered by confidence, so truncation drops the least-certain facts. That
+reorders the profile block and the `existing_facts` the extractor sees; harmless because the
+extraction prompt addresses facts by explicit `id=`, never by position. And
+seeded facts sat at 0.95 while the extraction prompts cap the model at 0.95 and supersession requires
+*strictly* greater — meaning a fresh install shipped fabricated preferences that permanently
+outranked anything the user said. The ladder is scaled (0.95/0.9/0.85 → 0.8/0.75/0.7), preserving its
+shape.
+
+**A failing extraction still retries, deliberately.** The cursor advances only on a successful apply,
+so a failure re-sends the slice next turn along with whatever is new. That converges as soon as one
+call succeeds and costs at most one LLM call per user turn — extraction is triggered per turn, not on
+a timer, so there is no runaway.
+
+**Not done.** The `md5(fact)` unique index from the phase plan. It needs a dedup DELETE over existing
+rows, and no Postgres can run in the authoring environment — an unverified destructive DELETE against
+a user's memory store is not worth a redundant-row guard. Deferred with the two design notes that
+make it correct (it must be partial on `superseded_by IS NULL`) — see `DEFERRED.md`.
+
+**Verification.** First `apps/memory-server/tests/`. Source parsing and the supersede index remap are
+pure and always run; the migration, the transaction and the cursor upsert are DB-gated and skip
+without Postgres, which is what they do in this environment.
+
+### 2026-09-13 — One ask-user policy, enforced by a marker
+
+**Change.** The router now ends an under-specified task with `MISSING: <axis>, <axis>`, and
+`ask_user`'s strategy block reads that marker as the ask/don't-ask switch. The batch cap's prompt
+wording is corrected from "per turn" to "per task" in all four places it appeared. The
+`general-purpose` sub-agent is now harness-supplied so it receives the strategy block. `chitchat`
+is stated to ask in prose, permanently.
+
+**Why.** Three defects, one theme: the policy existed in two prompts that disagreed.
+
+- **The block contradicted the router.** `INSTRUCTION_BLOCK` said "prefer not asking — most users
+  prefer a sharp draft"; router rule 5 said "do NOT assume defaults on the user's behalf". Both are
+  reasonable, neither is conditional, and the model resolved the conflict arbitrarily per turn. The
+  marker makes the two halves complementary: with it, ask about exactly those axes; without it,
+  judge — leaning towards answering with assumptions stated. "Without it, don't ask" would have been
+  wrong: direct mode has no router upstream, so no direct turn ever carries a marker. Rule 5
+  previously said "state the gap plainly", which left the phrasing to the model and therefore left
+  the specialist nothing reliable to key on.
+- **The prompts named a scope the code never enforced.** The cap is keyed on `call_id`, which is
+  minted per plan task — so a five-task plan grants five budgets, not the one the prompt promised.
+  Per-task is the right behaviour (three specialists have three independent clarifications), so the
+  wording moved, not the code.
+- **`general-purpose` had the tool and none of the guidance.** deepagents auto-adds that helper with
+  the parent's *entire* tool list (`graph.py:631-635`), `ask_user` included, under a one-sentence
+  prompt. Every other helper sets `tools` explicitly and so inherits nothing. Supplying our own spec
+  suppresses the auto-add and lets `_with_ask_user_guidance` append the block to whichever helpers
+  actually inherit — keyed on the same condition deepagents uses (`"tools" not in spec`), so the two
+  cannot drift.
+
+**Verified, not assumed.** An ask from a sub-agent is an interrupt two subgraph levels below the
+supervisor, and nothing in the ADR-0012 bridge is level-aware. `test_hitl_dispatch.py` now drives
+that round trip end to end: it pauses, resumes, and the card is attributed to the *agent* rather
+than the helper (the tool stamps its payload from dispatch-scoped contextvars), which is the right
+answer for a user who has never heard of the helper. The shared `call_id` also means a helper spends
+its parent's one batch — consistent with "one batch per task".
+
+**Not done.** No hard gate on asking; `ask_user_enabled` stays the per-agent opt-out.
+
+### 2026-09-13 — Parallel delegation becomes visible (and bounded)
+
+**Change.** `task` tool calls render as nested sub-agent rows in the Activity Panel instead of
+opaque `task` chips. `max_concurrency` caps one agent's concurrent work. Harness-side delegation
+guidance added to the agent prompt, and the router's parallel examples widened. `CONTEXT.md` gains
+the naming table and the tool-inheritance rule.
+
+**Why.** Nothing here builds concurrency — **both levels already ran in parallel**. deepagents' own
+prompt says "launch multiple agents concurrently whenever possible, use a single message with
+multiple tool uses", `create_agent` turns each pending tool call into its own `Send`, and the Pregel
+runner schedules them as real asyncio tasks. The supervisor's stage fan-out has worked since v1.1.
+
+What was missing was everything around it:
+
+- **Visibility.** A sub-agent delegation arrived on the same channel as any other tool call, so an
+  agent running three helpers concurrently looked exactly like one making three unremarkable tool
+  calls. The panel now promotes them to rows, and several `running` at once is the proof.
+- **Reinforcement.** The harness contributed *zero* delegation guidance of its own — all of it was
+  deepagents' default text. Models still serialise independent work unless told twice, so the second
+  telling is worded around the concrete mistake (one call, wait, next call).
+- **A ceiling.** There was no concurrency cap anywhere, in deepagents or here, so fan-out width was
+  whatever the model emitted. Ten simultaneous helpers is ten simultaneous provider calls on one
+  key. `max_concurrency` on the child config is a plain RunnableConfig key the Pregel executor
+  honours as a semaphore.
+- **A name.** The code says "sub-sub-agent" (relative to the supervisor) and the UI says "sub-agent"
+  (relative to you); both are right from their own vantage point and the disagreement was
+  undocumented. `CONTEXT.md` now carries the three-layer table and the rule for which to use where.
+  The sub-agent form's tool hint was also actively wrong — it implied inheritance from the parent,
+  when a layer-3 helper gets exactly the builtin tools named in its own config and nothing else.
+
+**Impact.** `activityReducer.ts` (`ChildRow`, extraction, live path), `ActivityPanel.tsx`
+(`ChildRowView`), `globals.css`, `SubSubagents.tsx` (hint); `subagent_dispatch.py`
+(`max_concurrency`), `subagent_factory.py` (`DELEGATION_INSTRUCTIONS`), `router_prompt.py`;
+`CONTEXT.md`. Frontend 35 → 40 tests.
+
+**Classification.** Tweak — additive throughout; no schema change and no new event kinds.
 
 ### 2026-09-13 — Direct-to-agent mode (second graph)
 

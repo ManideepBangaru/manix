@@ -19,7 +19,6 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any
 
-import yaml
 from langchain_core.tools import StructuredTool
 from pydantic import BaseModel
 from sqlalchemy import text
@@ -111,31 +110,6 @@ async def _fetch_assets(
     for r in rows:
         out.setdefault(r["skill_id"], {})[r["path"]] = r["content"]
     return out
-
-
-def parse_frontmatter(raw: str) -> tuple[str, str, str, str]:
-    """Parse a SKILL.md string → (name, description, version, body).
-
-    Retained for the one-time legacy folder backfill (harness.skill_import).
-    """
-    if not raw.startswith("---"):
-        raise ValueError("SKILL.md must start with YAML frontmatter (---)")
-    parts = raw.split("---", 2)
-    if len(parts) < 3:
-        raise ValueError("SKILL.md frontmatter not terminated")
-    fm_text, body = parts[1], parts[2]
-    fm: Any = yaml.safe_load(fm_text) or {}
-    if not isinstance(fm, dict):
-        raise ValueError("SKILL.md frontmatter must be a YAML mapping")
-    try:
-        return (
-            str(fm["name"]),
-            str(fm.get("description", "")),
-            str(fm.get("version", "1.0.0")),
-            body.lstrip("\n"),
-        )
-    except KeyError as e:
-        raise ValueError(f"SKILL.md frontmatter missing key: {e.args[0]}") from e
 
 
 # ---------------------------------------------------------------------------

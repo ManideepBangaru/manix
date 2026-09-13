@@ -54,3 +54,7 @@ line-length = 100
 pythonVersion = "3.12"
 typeCheckingMode = "strict"
 include = ["src", "tests"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+testpaths = ["tests"]

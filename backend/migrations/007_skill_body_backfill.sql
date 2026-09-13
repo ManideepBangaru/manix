@@ -1,20 +1,29 @@
----
-name: movie-tvseries-recommender-skill
-description: "Curate personalized movie and TV series recommendations backed by the\
-  \ memory-server MCP. Use this skill whenever the user asks for ANYTHING to watch\
-  \ \u2014 \"recommend a movie\", \"what should I watch tonight\", \"I'm in the mood\
-  \ for X\", \"anything good on [streaming service]\", \"find me a film/show/series\"\
-  , \"I'm bored, suggest something\" \u2014 even casual one-line asks. Also triggers\
-  \ for follow-ups about prior recommendations: where to watch a title, finding similar\
-  \ picks, or reactions (\"I loved that\", \"that sucked\", \"couldn't finish it\"\
-  ). The skill records every recommendation and writes back reactions; the memory-server\
-  \ auto-extracts taste facts from each pick into the user's profile, so future picks\
-  \ lean on real history, not generic critical consensus. Do NOT skip this skill just\
-  \ because the request is short \u2014 short asks for \"a movie\" or \"a show\" are\
-  \ exactly when it's most useful."
-version: 1.2.0
----
+-- =============================================================================
+-- 007_skill_body_backfill.sql — finish migration 005's backfill in the database.
+--
+-- 005 moved skills from `data/skills/<owner>/<skill_id>/SKILL.md` into
+-- `skills.body`, and the import ran at boot from a read-only volume mount
+-- (`HARNESS_SKILLS_ROOT`) reading the repo's own folders. That left three
+-- coupled things alive well past their purpose: a mount, an env var, and
+-- `harness.skill_import` running on every single boot to do nothing.
+--
+-- Removing them was blocked on a precondition nobody could check — "has the
+-- backfill actually run on this install?" — because the answer lives in a
+-- database the person doing the removal may not have.
+--
+-- So the backfill moves here instead, where it is checkable by construction.
+-- The migration runner records what it has applied; `body = ''` is 005's
+-- default and the same condition the importer used, so this is idempotent and
+-- a no-op on any install where the boot importer already did the work. On a
+-- fresh install the three ids below simply do not exist and nothing happens.
+--
+-- Bodies are inlined as dollar-quoted literals rather than read from disk:
+-- the point is to stop depending on the filesystem, and a migration that
+-- reads a mount would have the same problem it is here to remove.
+-- =============================================================================
 
+-- movie-tvseries-recommender-skill
+UPDATE skills SET body = $skill$
 # Movie & TV Series Recommender
 
 A taste-aware curation skill backed by the **memory-server** MCP. Every recommendation made through this skill is recorded as a Tier-3 document interaction; every detected reaction is written back as feedback. The server auto-extracts semantic facts from each recommendation's summary into the user's Tier-2 profile, so a growing taste profile emerges from real usage — not from generic critical consensus.
@@ -308,3 +317,27 @@ e.g., "What do you think of Oppenheimer?" — answer directly. Do **not** invoke
 - **Calling `extract_now` manually in normal flow.** The harness handles this. Only invoke directly in unusual situations where you've produced a transcript chunk that absolutely must be extracted before the next read.
 - **Writing feedback on unclear reactions.** When in doubt, ask. NULL is a valid state.
 - **Thin doc_summaries.** A weak summary degrades both similarity search and fact extraction simultaneously. Spend the tokens.
+$skill$
+WHERE id = '5df5dda8-6c37-4326-80e6-f9ed8da83b7b'::uuid AND body = '';
+
+-- movie-tvseries-recommender
+UPDATE skills SET body = $skill$
+This skill needs to be used whenever the user is asking about any recommendation related to his entertainment.
+
+Always follow the below structure while you are providing any recommendation
+
+1) Maintain a proper structure
+2) For every recommendation, give a short summary too of the highlights
+3) also show the ott platform that is available in to watch
+$skill$
+WHERE id = '6f16574f-52dc-4640-9dbd-b70be6921432'::uuid AND body = '';
+
+-- movie-recommender
+UPDATE skills SET body = $skill$
+You are an expert a providing recommendations for the user
+
+Understand the user taste by asking him questions and recommend him
+
+Provide a structured repsonse along with some good detail, which will help user to prioritze on the options.
+$skill$
+WHERE id = 'd6403ca6-fb78-43cf-b781-63744c73ef3c'::uuid AND body = '';

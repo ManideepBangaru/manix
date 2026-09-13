@@ -25,6 +25,13 @@ from ..db import connection
 
 Feedback = Literal["like", "dislike", "neutral"]
 
+#: Rows kept per (owner, agent). The store had no retention at all, so it grew
+#: without bound — and every row carries a 1536-dim embedding, which is the
+#: expensive part. Trimmed at write time rather than by a sweeper: there is no
+#: scheduler in this process and adding one for this is not worth a container.
+#: ponytail: fixed count, switch to age- or size-based if the shape changes.
+EPISODIC_RETENTION_PER_AGENT = 500
+
 
 @dataclass(frozen=True, slots=True)
 class DocInteraction:
@@ -126,6 +133,23 @@ async def insert_doc_interaction(
             )
             row = await cur.fetchone()
             assert row is not None
+
+            # Same transaction as the insert, so the store can never sit above
+            # the ceiling even briefly. `IN (SELECT ... OFFSET)` rather than a
+            # window function: the index on (owner, agent, created_at DESC)
+            # makes the offset scan cheap at these sizes.
+            await cur.execute(
+                """
+                DELETE FROM document_interactions
+                WHERE id IN (
+                    SELECT id FROM document_interactions
+                    WHERE owner_user_id = %s AND agent_id = %s
+                    ORDER BY created_at DESC
+                    OFFSET %s
+                )
+                """,
+                (owner_user_id, agent_id, EPISODIC_RETENTION_PER_AGENT),
+            )
             await conn.commit()
             return row[0]
 
