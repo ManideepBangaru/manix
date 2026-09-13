@@ -21,6 +21,7 @@ import {
   type ThreadSummary,
 } from "@/lib/control-plane";
 import { toast } from "@/components/ui/Toast";
+import { useList } from "@/lib/useList";
 import { CommandPalette } from "@/components/admin/CommandPalette";
 import { BottomNav } from "@/components/admin/BottomNav";
 import { useTweaks } from "@/components/admin/TweaksProvider";
@@ -466,7 +467,16 @@ function ChatsPanel({ activeId }: { activeId?: string }) {
     return () => { clearTimeout(t); document.removeEventListener("click", onDocClick); };
   }, [confirmingId]);
 
-  const now = useMemo(() => new Date(), [threads]);
+  // A real clock. This was `useMemo(() => new Date(), [threads])`, which is not
+  // a clock at all — "now" only moved when the thread list changed, so every
+  // relative timestamp froze at whatever it read on load and a sidebar left
+  // open for an hour still said "2m ago". A minute is the resolution relTime
+  // renders, so it is the right tick.
+  const [now, setNow] = useState(() => new Date());
+  useEffect(() => {
+    const id = setInterval(() => setNow(new Date()), 60_000);
+    return () => clearInterval(id);
+  }, []);
 
   const rows: ChatRow[] = useMemo(() => {
     if (!threads) return [];
@@ -565,12 +575,20 @@ function ThreadRowSB({
   confirming: boolean; deleting: boolean;
   onConfirm: () => void; onCancel: () => void; onDelete: () => void;
 }) {
+  // A row is a link PLUS its own delete control. Nesting the button inside the
+  // <Link> — which is what this was — is invalid HTML: an interactive element
+  // inside an interactive element. Browsers render it, but the button is not
+  // reachable as a button by keyboard or screen reader, and every handler
+  // needed `preventDefault` + `stopPropagation` to stop the row navigating,
+  // which was the tell. The link is now a stretched overlay sibling, so the
+  // whole row is still clickable and the controls are real siblings above it.
   return (
-    <Link
-      href={`/chat/${t.id}`}
-      className="rf-thread-row"
-      data-active={active}
-    >
+    <div className="rf-thread-row" data-active={active}>
+      <Link
+        href={`/chat/${t.id}`}
+        className="rf-row-hit"
+        aria-label={t.title ? `Open ${t.title}` : "Open thread"}
+      />
       <span className="tick">{t.branch ? <Icons.Branch size={11} /> : null}</span>
       {t.title ? (
         <span className="lbl">{t.title}</span>
@@ -581,32 +599,32 @@ function ThreadRowSB({
       )}
       {confirming ? (
         <span
-          onClick={(e) => { e.preventDefault(); e.stopPropagation(); }}
+          className="rf-row-controls"
           style={{
             display: "inline-flex", gap: 4, alignItems: "center",
             background: "var(--bg-elev)", border: "1px solid color-mix(in oklab, var(--err) 40%, var(--line))",
             borderRadius: 6, padding: "2px 6px", fontSize: 11,
           }}
         >
-          <button onClick={(e) => { e.preventDefault(); onDelete(); }} disabled={deleting} style={{ color: "var(--err)", fontWeight: 600 }}>
+          <button onClick={onDelete} disabled={deleting} style={{ color: "var(--err)", fontWeight: 600 }}>
             {deleting ? "…" : "Delete?"}
           </button>
           <span style={{ color: "var(--fg-subtle)" }}>·</span>
-          <button onClick={(e) => { e.preventDefault(); onCancel(); }} style={{ color: "var(--fg-muted)" }}>Cancel</button>
+          <button onClick={onCancel} style={{ color: "var(--fg-muted)" }}>Cancel</button>
         </span>
       ) : (
         <>
           <span className="time">{relTime(t.updated, now)}</span>
           <button
-            className="row-delete"
-            aria-label="Delete thread"
-            onClick={(e) => { e.preventDefault(); e.stopPropagation(); onConfirm(); }}
+            className="row-delete rf-row-controls"
+            aria-label={t.title ? `Delete ${t.title}` : "Delete thread"}
+            onClick={onConfirm}
           >
             <Icons.Trash size={12} />
           </button>
         </>
       )}
-    </Link>
+    </div>
   );
 }
 
@@ -614,11 +632,7 @@ function ThreadRowSB({
 
 function AgentsPanel({ activeId }: { activeId?: string }) {
   const [q, setQ] = useState("");
-  const [agents, setAgents] = useState<Agent[] | null>(null);
-
-  useEffect(() => {
-    listAgents().then(setAgents).catch((e) => toast(String(e), "err"));
-  }, []);
+  const { data: agents } = useList(listAgents);
 
   const list = useMemo(
     () => (agents ?? []).filter((a) =>
@@ -689,11 +703,7 @@ function AgentsPanel({ activeId }: { activeId?: string }) {
 
 function SkillsPanel({ activeId }: { activeId?: string }) {
   const [q, setQ] = useState("");
-  const [skills, setSkills] = useState<Skill[] | null>(null);
-
-  useEffect(() => {
-    listSkills().then(setSkills).catch((e) => toast(String(e), "err"));
-  }, []);
+  const { data: skills } = useList(listSkills);
 
   const list = useMemo(
     () => (skills ?? []).filter((s) =>

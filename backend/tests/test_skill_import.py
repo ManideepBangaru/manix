@@ -6,41 +6,17 @@ DB-backed; skips when Postgres is unreachable. Sync tests drive async work via
 
 from __future__ import annotations
 
-import asyncio
-import os
-from collections.abc import Coroutine
 from pathlib import Path
-from typing import Any
 
-import psycopg
 import pytest
 from sqlalchemy import text
 
+from tests.dbutil import requires_db
+from tests.dbutil import sync_run as _sync
 
-def _postgres_reachable() -> bool:
-    url = os.environ.get("DATABASE_URL", "postgresql://harness:harness@localhost:5432/harness")
-    sync_url = url.replace("postgresql+asyncpg://", "postgresql://", 1)
-    try:
-        with psycopg.connect(sync_url, connect_timeout=2) as conn:
-            conn.execute("SELECT 1")
-        return True
-    except Exception:
-        return False
-
-
-pytestmark = pytest.mark.skipif(
-    not _postgres_reachable(),
-    reason="Postgres unreachable — start it with `docker compose up -d postgres`",
-)
+pytestmark = requires_db
 
 _NAME = "import-test-skill"
-
-
-def _sync(coro: Coroutine[Any, Any, Any]) -> Any:
-    from harness.db import get_engine
-
-    get_engine.cache_clear()
-    return asyncio.run(coro)
 
 
 @pytest.fixture(scope="module", autouse=True)

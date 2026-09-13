@@ -33,6 +33,7 @@ from langchain_mcp_adapters.client import MultiServerMCPClient
 
 from harness.app_config import load_app_config
 from harness.logging_setup import get_logger
+from harness.mcp_connection import build_connection
 
 log = get_logger(__name__)
 
@@ -58,9 +59,12 @@ _cache: dict[tuple[str, str | None], _CacheEntry] = {}
 _client: MultiServerMCPClient | None = None
 _client_lock = asyncio.Lock()
 
-
-def _detect_transport(url: str) -> str:
-    return "sse" if url.rstrip("/").endswith("/sse") else "streamable_http"
+# Memory deadlines. Recall runs BEFORE the first token of a chitchat reply
+# (`supervisor.chitchat_node`), so a stalled memory server delayed the user's
+# whole turn. The existing try/except only ever caught a *dead* server; a slow
+# one was indistinguishable from a slow model.
+_CONNECT_TIMEOUT_S = 5.0
+_READ_TIMEOUT_S = 30.0
 
 
 async def _get_client() -> MultiServerMCPClient:
@@ -76,16 +80,31 @@ async def _get_client() -> MultiServerMCPClient:
     async with _client_lock:
         if _client is None:
             cfg = await load_app_config()
-            entry: dict[str, Any] = {
-                "url": cfg.memory_server_url,
-                "transport": _detect_transport(cfg.memory_server_url),
-            }
-            if cfg.memory_server_bearer_token:
-                entry["headers"] = {
-                    "Authorization": f"Bearer {cfg.memory_server_bearer_token}"
-                }
+            headers = (
+                {"Authorization": f"Bearer {cfg.memory_server_bearer_token}"}
+                if cfg.memory_server_bearer_token
+                else None
+            )
+            entry = build_connection(
+                cfg.memory_server_url,
+                headers=headers,
+                timeout_s=_CONNECT_TIMEOUT_S,
+                read_timeout_s=_READ_TIMEOUT_S,
+            )
             _client = MultiServerMCPClient({"memory": entry})
     return _client
+
+
+async def reset_client() -> None:
+    """Drop the cached client so the next call rebuilds it from app config.
+
+    ``_client`` is a process-wide global built once, and ``invalidate()`` only
+    clears the *fact* cache — so a changed memory URL, bearer token, or timeout
+    previously took effect only after a process restart, with nothing saying so.
+    """
+    global _client
+    async with _client_lock:
+        _client = None
 
 
 def _unwrap_mcp_result(raw: Any) -> list[dict[str, Any]]:

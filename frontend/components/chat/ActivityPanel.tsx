@@ -1,8 +1,13 @@
 "use client";
 
-import { useEffect, useMemo, useState } from "react";
+import { memo, useEffect, useMemo, useState } from "react";
 import { Icons } from "@/components/icons";
-import type { ActivityTimeline, SubagentRow, ToolChip } from "./activityReducer";
+import type {
+  ActivityTimeline,
+  ChildRow,
+  SubagentRow,
+  ToolChip,
+} from "./activityReducer";
 
 interface Props {
   timeline: ActivityTimeline;
@@ -10,7 +15,7 @@ interface Props {
   defaultOpen?: boolean;
 }
 
-export function ActivityPanel({ timeline, forceActive, defaultOpen }: Props) {
+function ActivityPanelImpl({ timeline, forceActive, defaultOpen }: Props) {
   const isLive = forceActive || timeline.status === "active";
   const [userToggled, setUserToggled] = useState<boolean | null>(null);
 
@@ -97,7 +102,9 @@ export function ActivityPanel({ timeline, forceActive, defaultOpen }: Props) {
 function SubagentRowView({ row, live }: { row: SubagentRow; live: boolean }) {
   const elapsedMs = useElapsed(
     row.startedAt,
-    row.status === "running" && live ? null : row.finishedAt,
+    (row.status === "running" || row.status === "awaiting") && live
+      ? null
+      : row.finishedAt,
   );
   const elapsedLabel = formatElapsed(elapsedMs);
 
@@ -107,10 +114,15 @@ function SubagentRowView({ row, live }: { row: SubagentRow; live: boolean }) {
         <span className="rf-sa-dot" data-status={row.status}>
           {row.status === "complete" ? <Icons.Check size={10} /> : null}
           {row.status === "running" ? <span className="inner" /> : null}
+          {row.status === "awaiting" ? <Icons.Sparkle size={10} /> : null}
           {row.status === "error" ? <span style={{ fontSize: 10 }}>✕</span> : null}
         </span>
         <span className="rf-sa-name">{row.agentName}</span>
-        <span className="rf-sa-stage">stage {row.stage + 1}</span>
+        {row.status === "awaiting" ? (
+          <span className="rf-sa-awaiting">waiting on you</span>
+        ) : (
+          <span className="rf-sa-stage">stage {row.stage + 1}</span>
+        )}
         <span style={{ flex: 1 }} />
         <span className="rf-sa-elapsed">{elapsedLabel}</span>
       </div>
@@ -125,6 +137,16 @@ function SubagentRowView({ row, live }: { row: SubagentRow; live: boolean }) {
           }}>{row.task}</span>
         </div>
       ) : null}
+      {row.children.length > 0 ? (
+        <div className="rf-childstrip">
+          {row.children.map((c, i) => (
+            <ChildRowView
+              key={`ch-${c.toolCallId ?? `${c.name}-${i}`}`}
+              child={c}
+            />
+          ))}
+        </div>
+      ) : null}
       {row.tools.length > 0 ? (
         <div className="rf-toolstrip">
           {row.tools.map((t, i) => (
@@ -132,6 +154,28 @@ function SubagentRowView({ row, live }: { row: SubagentRow; live: boolean }) {
           ))}
         </div>
       ) : null}
+    </div>
+  );
+}
+
+/**
+ * One sub-sub-agent, nested under the specialist that delegated to it.
+ *
+ * deepagents runs several of these genuinely concurrently — its own prompt
+ * tells the model to "launch multiple agents concurrently whenever possible",
+ * `create_agent` turns each tool call into its own `Send`, and the Pregel runner
+ * schedules them as real asyncio tasks. None of that was visible: they rendered
+ * as identical `task` chips, so three children in parallel looked like three
+ * unremarkable tool calls.
+ */
+function ChildRowView({ child }: { child: ChildRow }) {
+  return (
+    <div className="rf-child" data-status={child.status}>
+      <span className="rf-child-dot" data-status={child.status}>
+        {child.status === "complete" ? <Icons.Check size={9} /> : <span className="inner" />}
+      </span>
+      <span className="rf-child-name">{child.name}</span>
+      {child.task ? <span className="rf-child-task">{child.task}</span> : null}
     </div>
   );
 }
@@ -166,3 +210,7 @@ function formatElapsed(ms: number): string {
   const rs = Math.round(s - m * 60);
   return `${m}m ${rs}s`;
 }
+
+/** Memoised — see MessageBubble. The panel drives a 100ms interval while live,
+ *  so without this every tick re-rendered every other panel in the thread. */
+export const ActivityPanel = memo(ActivityPanelImpl);

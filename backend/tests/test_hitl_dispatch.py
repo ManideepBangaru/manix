@@ -31,6 +31,7 @@ from langgraph.types import Command, Send, interrupt
 from harness import subagent_dispatch
 from harness.subagent_dispatch import invoke_subagent
 from harness.subagent_factory import SubagentBuild
+from harness.tools.ask_user import build_ask_user_tool
 
 
 @pytest.fixture(autouse=True)
@@ -313,3 +314,84 @@ async def test_parallel_asks_keep_their_own_identity() -> None:
     assert by_call["call-b"]["agent"] == "restaurant-picker"
     assert by_call["call-a"]["agent_id"] == "agent-1"
     assert by_call["call-b"]["agent_id"] == "agent-2"
+
+
+# ---------------------------------------------------------------------------
+# Two-level HITL: a sub-agent (deepagents helper) asks, not the agent itself.
+#
+# P9.2 gives the auto-added `general-purpose` helper the ask_user strategy
+# block, which makes this path *likely* rather than merely possible — so it
+# needs to be proven. deepagents' `task` tool invokes the helper graph from
+# inside a tool call on the agent, so an ask from there is an interrupt two
+# subgraph levels below the supervisor. The bridge reads the agent's persisted
+# state at `checkpoint_ns = sub:<name>:<call_id>` to tell fresh-from-resume;
+# nothing about that is level-aware, and this is what confirms it doesn't have
+# to be.
+# ---------------------------------------------------------------------------
+
+
+def _make_delegating_subagent() -> Any:
+    """An agent whose helper — not itself — calls the real ``ask_user`` tool.
+
+    The delegate node mirrors what deepagents' `task` tool does: invoke the
+    child graph directly, passing no config, so the run context (and with it
+    ``ask_user``'s contextvars) is inherited.
+    """
+    tool = build_ask_user_tool()
+
+    async def helper_node(state: _SubState) -> dict[str, Any]:
+        rendered = await tool.ainvoke(
+            {
+                "questions": [
+                    {
+                        "question": "Genre?",
+                        "options": [
+                            {"id": "action", "label": "Action"},
+                            {"id": "scifi", "label": "Sci-Fi"},
+                        ],
+                        "allow_other": True,
+                        "multi_select": False,
+                    }
+                ],
+                "rationale": "the helper needs it",
+            }
+        )
+        return {"messages": [AIMessage(content=f"helper got: {rendered}")]}
+
+    helper: StateGraph = StateGraph(_SubState)
+    helper.add_node("ask", helper_node)
+    helper.add_edge(START, "ask")
+    helper.add_edge("ask", END)
+    child = helper.compile()
+
+    async def delegate_node(state: _SubState) -> dict[str, Any]:
+        out = await child.ainvoke({"messages": [HumanMessage(content="sub-task")]})
+        return {"messages": [AIMessage(content=out["messages"][-1].content)]}
+
+    g: StateGraph = StateGraph(_SubState)
+    g.add_node("delegate", delegate_node)
+    g.add_edge(START, "delegate")
+    g.add_edge("delegate", END)
+    return g.compile()
+
+
+async def test_sub_subagent_ask_user_pauses_and_resumes() -> None:
+    parent = _make_parent(_build(_make_delegating_subagent()))
+    cfg = {"configurable": {"thread_id": str(uuid.uuid4())}}
+
+    paused = await parent.ainvoke(
+        {"messages": [HumanMessage(content="hi")]}, config=cfg
+    )
+    assert "__interrupt__" in paused
+    payload = paused["__interrupt__"][0].value
+    assert payload["type"] == "ask_user"
+    # Attribution is the *agent*, not the helper: `ask_user` stamps the payload
+    # from contextvars bound once per dispatch. That is the right answer for
+    # the card — the user knows "movie-recommender", not its internal helpers.
+    assert payload["agent"] == "movie-recommender"
+
+    done = await parent.ainvoke(
+        Command(resume={"answers": [{"selected": ["action"]}]}), config=cfg
+    )
+    assert "__interrupt__" not in done
+    assert "Genre? → Action" in done["result"]["content"]

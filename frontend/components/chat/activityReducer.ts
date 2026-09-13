@@ -27,7 +27,8 @@
 export type RouterDecidedEntry = {
   kind: "router_decided";
   ts: string;
-  mode: "chitchat" | "delegate";
+  /** "direct" = a direct-to-agent turn, no supervisor in the loop. */
+  mode: "chitchat" | "delegate" | "direct";
   rationale: string;
   /** Older backends copied the whole plan in here. Never read — each task is
    *  already carried per-agent in `subagent_started.task`. Optional so
@@ -72,6 +73,17 @@ export type SubagentFinishedEntry = {
   transcript: unknown[];
   transcript_truncated: boolean;
   duration_ms: number;
+  /** Present only when the dispatch failed — a timeout, a provider error, or
+   *  an agent that vanished between plan and dispatch. Carries the technical
+   *  string (`"RuntimeError: ..."`) for the panel and the logs; the
+   *  user-facing note lives in the message content, deliberately separate
+   *  because a provider error can embed the raw response body.
+   *
+   *  An ADDITIVE field on this existing kind rather than a new
+   *  `subagent_failed` kind: `isActivityLogEntry` is an allowlist with
+   *  `default: return false`, and the switch below has no exhaustiveness
+   *  check, so an unknown kind would be dropped before the reducer saw it. */
+  error?: string;
 };
 
 export type ChitchatRepliedEntry = {
@@ -85,7 +97,8 @@ export type FinalEmittedEntry = {
   kind: "final_emitted";
   ts: string;
   message_id: string;
-  mode: "chitchat" | "delegate";
+  /** "direct" = a direct-to-agent turn, no supervisor in the loop. */
+  mode: "chitchat" | "delegate" | "direct";
   source_agents: string[];
 };
 
@@ -129,7 +142,30 @@ export type SubagentToolCallEvent = {
   args: unknown;
 };
 
-export type CustomEvent = SubagentStartedEvent | SubagentToolCallEvent;
+/** The subagent paused to ask the user (ADR-0007/0008). */
+export type SubagentAskedUserEvent = {
+  kind: "subagent_asked_user";
+  call_id: string;
+  agent_name: string;
+  agent_id: string;
+  request_id: string;
+  questionCount: number;
+};
+
+/** The user answered; the subagent is resuming. */
+export type SubagentUserRespondedEvent = {
+  kind: "subagent_user_responded";
+  call_id: string;
+  agent_name: string;
+  agent_id: string;
+  request_id: string;
+};
+
+export type CustomEvent =
+  | SubagentStartedEvent
+  | SubagentToolCallEvent
+  | SubagentAskedUserEvent
+  | SubagentUserRespondedEvent;
 
 // ---------------------------------------------------------------------------
 // Output shapes (consumed by <ActivityPanel/>).
@@ -141,28 +177,52 @@ export interface ToolChip {
   argsPreview: string;
 }
 
+/**
+ * A sub-sub-agent this specialist delegated to.
+ *
+ * deepagents exposes delegation as a tool named `task`, so these arrive on the
+ * same channel as every other tool call — they were previously rendered as an
+ * opaque `task` chip, which is why a specialist running three children in
+ * parallel looked identical to one running none.
+ */
+export interface ChildRow {
+  toolCallId: string | null;
+  /** `subagent_type` — which sub-agent was asked. */
+  name: string;
+  /** `description` — the sub-task it was given. */
+  task: string;
+  status: "running" | "complete";
+}
+
 export interface SubagentRow {
   callId: string;
   stage: number;
   agentName: string;
   agentId: string;
   task: string;
-  status: "running" | "complete" | "error";
+  /** "awaiting" = paused on an ask_user card, waiting for the person. */
+  status: "running" | "awaiting" | "complete" | "error";
   startedAt: number; // ms epoch
   finishedAt: number | null;
   durationMs: number | null;
   tools: ToolChip[];
+  /** Sub-sub-agents this row delegated to, in the order they were dispatched.
+   *  Several `running` at once is the visible proof of parallel delegation. */
+  children: ChildRow[];
 }
 
 export interface ActivityTimeline {
   turnId: string; // final_emitted/chitchat_replied.message_id, else IN_FLIGHT
   status: "active" | "collapsed"; // collapsing is a transient UI-only state
-  mode: "chitchat" | "delegate" | "unknown";
+  mode: "chitchat" | "delegate" | "direct" | "unknown";
   rationale: string;
   startedAt: number; // ms epoch — first router_decided.ts
   finishedAt: number | null; // final_emitted.ts (or chitchat_replied.ts)
   subagents: SubagentRow[];
   toolCount: number;
+  /** Specialists currently parked on an ask_user card. Drives the queue
+   *  banner's "who else is waiting" copy. */
+  awaitingCount: number;
   agentCount: number;
 }
 
@@ -243,6 +303,7 @@ export function reduceActivity(
           finishedAt: null,
           durationMs: null,
           tools: [],
+          children: [],
         };
         if (!current.subagentsByCallId.has(entry.call_id)) {
           current.subagentOrder.push(entry.call_id);
@@ -253,7 +314,11 @@ export function reduceActivity(
       case "subagent_finished": {
         const existing = current.subagentsByCallId.get(entry.call_id);
         if (existing) {
-          existing.status = "complete";
+          // `error` is present only when the dispatch failed — a timeout, a
+          // provider error, or an agent that vanished between plan and
+          // dispatch. It carries the technical string for the panel; the
+          // user-facing note is in the message itself.
+          existing.status = entry.error ? "error" : "complete";
           existing.finishedAt = parseTs(entry.ts);
           existing.durationMs = entry.duration_ms;
           // Persisted transcript carries tool calls — project them in if the
@@ -261,6 +326,13 @@ export function reduceActivity(
           // the live experience by design (ADR-0001).
           if (existing.tools.length === 0) {
             existing.tools = extractToolsFromTranscript(entry.transcript);
+          }
+          if (existing.children.length === 0) {
+            existing.children = extractChildrenFromTranscript(entry.transcript);
+          } else {
+            // Live rows were created as "running"; the parent finishing means
+            // every child it spawned has finished too.
+            for (const c of existing.children) c.status = "complete";
           }
         }
         break;
@@ -325,15 +397,62 @@ export function reduceActivity(
           finishedAt: null,
           durationMs: null,
           tools: [],
+          children: [],
         };
         liveTurn.subagentOrder.push(ev.call_id);
         liveTurn.subagentsByCallId.set(ev.call_id, row);
         knownCallIds.add(ev.call_id);
         continue;
       }
+      if (ev.kind === "subagent_asked_user") {
+        // The specialist is parked on a question. Without this the row kept
+        // rendering as "running" with a ticking clock while nothing was
+        // happening and the person was the one being waited on.
+        const row = liveTurn.subagentsByCallId.get(ev.call_id);
+        if (!row) continue;
+        row.status = "awaiting";
+        continue;
+      }
+      if (ev.kind === "subagent_user_responded") {
+        // Answered — back to work. This is what makes the panel move again the
+        // instant you submit, instead of staying frozen for the whole resume
+        // round-trip (which includes the subagent's next model call).
+        const row = liveTurn.subagentsByCallId.get(ev.call_id);
+        if (!row) continue;
+        if (row.status === "awaiting") row.status = "running";
+        continue;
+      }
       if (ev.kind === "subagent_tool_call") {
         const row = liveTurn.subagentsByCallId.get(ev.call_id);
         if (!row) continue;
+
+        // A delegation, not a plain tool call. Rendering it as a `task` chip
+        // made a specialist running three children in parallel look exactly
+        // like one running none — which is the whole reason the concurrency
+        // deepagents already does was invisible.
+        if (ev.tool_name === DELEGATION_TOOL) {
+          if (
+            ev.tool_call_id &&
+            row.children.some((c) => c.toolCallId === ev.tool_call_id)
+          ) {
+            continue;
+          }
+          const { name, task } = asChild(ev.tool_call_id, ev.args);
+          row.children.push({
+            toolCallId: ev.tool_call_id,
+            name,
+            task,
+            // Live events are applied AFTER the durable log, so an event that
+            // arrives late — or replays on a later reduce — can land on a row
+            // that has already finished. A child cannot outlive its parent, so
+            // it inherits the parent's terminal state rather than spinning.
+            status: row.status === "running" || row.status === "awaiting"
+              ? "running"
+              : "complete",
+          });
+          continue;
+        }
+
         // Dedupe by tool_call_id (when present) — backend already dedupes,
         // this is belt-and-braces in case events replay.
         if (
@@ -366,6 +485,7 @@ export function reduceActivity(
       finishedAt: draft.finishedAt,
       subagents,
       toolCount: subagents.reduce((n, r) => n + r.tools.length, 0),
+      awaitingCount: subagents.filter((r) => r.status === "awaiting").length,
       agentCount: subagents.length,
     });
   }
@@ -407,6 +527,49 @@ interface TranscriptMessage {
   tool_calls?: Array<{ id?: string; name?: string; args?: unknown }>;
 }
 
+/** deepagents names its delegation tool `task`. */
+const DELEGATION_TOOL = "task";
+
+function asChild(
+  toolCallId: string | null,
+  args: unknown,
+): { name: string; task: string } {
+  // `args` may arrive as an object or, when the backend capped an oversized
+  // payload, as a truncated JSON string — `_cap_args` degrades that way.
+  const o =
+    args && typeof args === "object" ? (args as Record<string, unknown>) : {};
+  const name =
+    typeof o.subagent_type === "string" && o.subagent_type
+      ? o.subagent_type
+      : "sub-agent";
+  const task = typeof o.description === "string" ? o.description : "";
+  void toolCallId;
+  return { name, task };
+}
+
+function extractChildrenFromTranscript(transcript: unknown[]): ChildRow[] {
+  const rows: ChildRow[] = [];
+  const seen = new Set<string>();
+  for (const raw of transcript) {
+    if (!raw || typeof raw !== "object") continue;
+    const m = raw as TranscriptMessage;
+    const kind = m.role ?? m.type;
+    if (kind !== "ai" && kind !== "AIMessage") continue;
+    for (const c of Array.isArray(m.tool_calls) ? m.tool_calls : []) {
+      if (c?.name !== DELEGATION_TOOL) continue;
+      const id = typeof c?.id === "string" ? c.id : null;
+      const key = id ?? `child:${rows.length}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      const { name, task } = asChild(id, c?.args);
+      // Read from a completed transcript, so the parent is done and every
+      // child with it.
+      rows.push({ toolCallId: id, name, task, status: "complete" });
+    }
+  }
+  return rows;
+}
+
 function extractToolsFromTranscript(transcript: unknown[]): ToolChip[] {
   const chips: ToolChip[] = [];
   const seen = new Set<string>();
@@ -420,6 +583,8 @@ function extractToolsFromTranscript(transcript: unknown[]): ToolChip[] {
       const id = typeof c?.id === "string" ? c.id : null;
       const name = typeof c?.name === "string" ? c.name : "";
       if (!name) continue;
+      // Delegations render as nested rows, not chips — see ChildRow.
+      if (name === DELEGATION_TOOL) continue;
       const key = id ?? `${name}:${chips.length}`;
       if (seen.has(key)) continue;
       seen.add(key);

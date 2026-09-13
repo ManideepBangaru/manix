@@ -4,15 +4,16 @@ A self-hosted multi-agent platform built on LangGraph + deepagents. Single user
 (solo mode) for v1, designed so that flipping it to a multi-tenant subscription
 model later is additive, not a rebuild.
 
-**Status:** **v1.11 shipped.** This is a working system, not a design document —
+**Status:** **v1.12 shipped.** This is a working system, not a design document —
 running under Docker Compose.
 
 **Sources of truth, in priority order:**
 1. `ARCHITECTURE.md` — the full design *and* the **Design changelog** at the
    bottom, which is the authoritative dated diff log. When this file and the
    changelog disagree, the changelog wins.
-2. `docs/adr/` — the decisions with rationale. ADR-0009 through ADR-0012 are
-   the ones most likely to bite you.
+2. `docs/adr/` — the decisions with rationale. ADR-0009 through ADR-0014 are
+   the ones most likely to bite you. **Read the amendment blockquote at the top
+   of an ADR before the body** — several of them reverse a Consequence.
 3. `CONTEXT.md` — the domain glossary. Use its canonical terms.
 4. `DEFERRED.md` — postponed scope. **Read it before building anything** —
    many things are intentionally deferred, with the reasoning recorded.
@@ -68,6 +69,14 @@ via `host.docker.internal:11434`. Containers are cloud-ready.
 
 ## How it actually works
 
+### Two graphs
+
+`langgraph.json` registers **two**: `supervisor` (auto-route, below) and `agent`
+(direct-to-one-agent, `harness/direct.py`, ADR-0014). A thread is bound to one
+of them at its first message and the composer's route chip picks which. They
+share `_run_guarded`, so the deadline, fault isolation and HITL bridge cannot
+drift apart.
+
 ### Supervisor — a 6-node router-plan-dispatch graph
 
 Not a tool-calling agent. `supervisor.py` builds an explicit `StateGraph`:
@@ -100,8 +109,15 @@ skills, MCP servers, builtin tools, sub-sub-agents, `require_tool_approval`,
 `ask_user_enabled`.
 
 **Sub-sub-agents** are user-configurable (`agent_sub_subagents` table, shipped
-v1.5). `tools/defaults.py` supplies `research-agent` + `summarizer` as a
-baseline; `_merge_sub_subagents` layers the user's on top.
+v1.5). `tools/defaults.py` supplies `general-purpose`, `research-agent` and
+`summarizer` as a baseline; `_merge_sub_subagents` layers the user's on top.
+
+**A sub-sub-agent gets exactly the builtin tools its own spec names** — no MCP
+tools, no skills, no `ask_user` — because deepagents falls back to the parent's
+list only when the `tools` key is *absent*, and every spec sets it. The one
+exception is `general-purpose`, whose spec deliberately omits the key so it
+inherits everything; `_with_ask_user_guidance` is what gives it the ask_user
+strategy block to go with the tool. See `CONTEXT.md` → "Sub-agent tools".
 
 ### Activity Panel
 
@@ -121,7 +137,16 @@ Two interrupt types, one mechanism:
 - **`tool_approval`** — per-tool wrapper in `subagent_factory.py` calls
   `interrupt({type: "tool_approval", …})` when `require_tool_approval` is set.
 - **`ask_user`** — builtin tool (`tools/ask_user.py`), 1–3 chip-shaped questions
-  per batch, `ASK_USER_BATCH_CAP = 1` batch per dispatch.
+  per batch, `ASK_USER_BATCH_CAP = 1` batch per dispatch. A dispatch is **one
+  plan task**, so a three-specialist turn has three independent budgets — say
+  "per task", never "per turn".
+
+**When to ask is a contract between two prompts.** The router ends an
+under-specified task with `MISSING: <axis>, <axis>` (rule 5,
+`router_prompt.py`) and the strategy block in `ask_user.py` reads that marker as
+the ask/don't-ask switch. Change the phrasing on one side and the other breaks
+silently. An absent marker means nobody checked — direct-mode turns have no
+router — not that the request is complete.
 
 Both bubble up through the **interrupt bridge** in `subagent_dispatch.py`
 (ADR-0012): the dispatch node reads the subagent's persisted state to tell
@@ -208,10 +233,11 @@ exists. Flipping to multi-user is additive.
 ├─ scripts/setup.sh
 ├─ apps/memory-server/    # standalone memory MCP service, own DB + migrations
 ├─ backend/               # Python via uv
-│  ├─ langgraph.json      # supervisor graph + control-plane http app
+│  ├─ langgraph.json      # supervisor + agent graphs, control-plane http app
 │  ├─ migrations/         # 001_init … 006_model_deployment
 │  ├─ src/harness/
 │  │  ├─ supervisor.py            # the 6-node graph
+│  │  ├─ direct.py                # direct-to-agent graph (ADR-0014)
 │  │  ├─ router_prompt.py         # PlanLLM routing prompt
 │  │  ├─ subagent_factory.py      # build_subagent → create_deep_agent
 │  │  ├─ subagent_dispatch.py     # invoke_subagent + HITL interrupt bridge

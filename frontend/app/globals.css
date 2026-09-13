@@ -136,6 +136,32 @@ p  { margin: 0; }
 .markdown pre { background: var(--bg-sunken); border: 1px solid var(--line-soft); border-radius: var(--radius); padding: 10px 12px; font-size: 12.5px; overflow-x: auto; }
 .markdown pre code { background: transparent; padding: 0; }
 
+/* Post-completion reveal for a freshly-landed assistant answer.
+ *
+ * Replaces a 16ms JS typewriter that re-parsed the entire markdown document on
+ * every tick. This is a compositor-only animation: markdown is parsed once, the
+ * block-level children stagger in, and nothing re-renders.
+ *
+ * `emit_final` lands the delegate answer atomically, so there is no token
+ * stream to follow — this is the "it arrived" cue, not fake progress. */
+.markdown[data-fresh] > * {
+  animation: rf-reveal 340ms cubic-bezier(.22,.61,.36,1) both;
+}
+.markdown[data-fresh] > *:nth-child(1) { animation-delay: 0ms; }
+.markdown[data-fresh] > *:nth-child(2) { animation-delay: 45ms; }
+.markdown[data-fresh] > *:nth-child(3) { animation-delay: 90ms; }
+.markdown[data-fresh] > *:nth-child(4) { animation-delay: 130ms; }
+.markdown[data-fresh] > *:nth-child(n+5) { animation-delay: 165ms; }
+
+@keyframes rf-reveal {
+  from { opacity: 0; transform: translateY(4px); }
+  to   { opacity: 1; transform: none; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .markdown[data-fresh] > * { animation: none; }
+}
+
 .markdown-streaming > p:last-child::after,
 .markdown-streaming > ul:last-child > li:last-child::after,
 .markdown-streaming > ol:last-child > li:last-child::after,
@@ -290,6 +316,16 @@ kbd {
   position: relative;
 }
 .rf-thread-row:hover { background: color-mix(in oklab, var(--fg) 5%, transparent); color: var(--fg); }
+/* The row's link is a stretched overlay rather than a wrapper, so the delete
+   button can be a sibling instead of a <button> nested inside an <a>. The
+   controls sit above the overlay; `.tick` and `.lbl` sit under it and are
+   therefore part of the click target, which is what you want. */
+.rf-thread-row .rf-row-hit { position: absolute; inset: 0; border-radius: 6px; }
+.rf-thread-row .rf-row-hit:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+.rf-thread-row .rf-row-controls { position: relative; z-index: 1; }
 .rf-thread-row[data-active="true"] {
   background: var(--bg-elev);
   color: var(--fg);
@@ -612,6 +648,29 @@ kbd {
 }
 .rf-composer-bar .left { display: flex; gap: 4px; align-items: center; }
 .rf-composer-bar .right { display: flex; align-items: center; gap: 12px; }
+.rf-route-wrap { position: relative; display: inline-flex; }
+.rf-route-chip:disabled { opacity: .8; cursor: default; }
+.rf-route-menu {
+  position: absolute; bottom: calc(100% + 8px); left: 0; z-index: 40;
+  min-width: 264px; max-width: 360px; max-height: 320px; overflow-y: auto;
+  padding: 5px; border-radius: 12px;
+  background: var(--bg-raised); border: 1px solid var(--line);
+  box-shadow: 0 12px 32px rgb(0 0 0 / .28);
+}
+.rf-route-item {
+  display: flex; flex-direction: column; gap: 2px; width: 100%;
+  padding: 7px 9px; border-radius: 8px; border: none; background: none;
+  text-align: left; cursor: pointer; color: var(--fg);
+}
+.rf-route-item:hover { background: color-mix(in oklab, var(--fg) 6%, transparent); }
+.rf-route-item[data-active] { background: color-mix(in oklab, var(--accent) 14%, transparent); }
+.rf-route-item .name { display: inline-flex; align-items: center; gap: 6px; font-size: 12.5px; font-weight: 550; }
+.rf-route-item .sub {
+  font-size: 11.5px; color: var(--fg-faint); line-height: 1.4;
+  overflow: hidden; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2;
+}
+.rf-route-empty { padding: 10px; font-size: 12px; color: var(--fg-faint); }
+
 .rf-route-chip {
   display: inline-flex; align-items: center; gap: 6px;
   padding: 4px 9px 4px 7px;
@@ -770,6 +829,60 @@ kbd {
   background: color-mix(in oklab, var(--line-soft) 70%, transparent);
   text-transform: uppercase;
 }
+/* Answered-state echo inside the ask card, shown during the resume
+ * round-trip so the turn visibly advances instead of sitting on the
+ * unchanged question. */
+.rf-askuser-answered { display: flex; flex-direction: column; gap: 6px; margin: 8px 0 2px; }
+.rf-askuser-answered-row {
+  display: flex; gap: 8px; align-items: baseline;
+  font-size: 12.5px; line-height: 1.45;
+}
+.rf-askuser-answered-row .q { color: var(--fg-faint); flex: 1; min-width: 0; }
+.rf-askuser-answered-row .a { color: var(--accent); font-weight: 550; text-align: right; }
+
+/* Sub-sub-agent rows, nested under the specialist that delegated to them.
+ * Several `running` at once is the visible proof of parallel delegation. */
+.rf-childstrip {
+  display: flex; flex-direction: column; gap: 4px;
+  margin: 6px 0 0 10px; padding-left: 10px;
+  border-left: 1px solid var(--line-soft);
+}
+.rf-child { display: flex; align-items: baseline; gap: 7px; font-size: 12px; min-width: 0; }
+.rf-child-dot {
+  flex: none; width: 12px; height: 12px; border-radius: 50%;
+  display: inline-flex; align-items: center; justify-content: center;
+  background: color-mix(in oklab, var(--fg) 8%, transparent); color: var(--fg-faint);
+}
+.rf-child-dot[data-status="running"] { color: var(--accent); }
+.rf-child-dot .inner {
+  width: 5px; height: 5px; border-radius: 50%; background: currentColor;
+  animation: rf-await-pulse 1.4s ease-in-out infinite;
+}
+.rf-child-name { font-weight: 550; color: var(--fg-muted); white-space: nowrap; }
+.rf-child-task {
+  color: var(--fg-faint); min-width: 0;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+
+/* "waiting on you" — the row is parked on an ask_user card. Accent-coloured
+ * and gently pulsing so a paused specialist reads as needing attention rather
+ * than as a stalled one. */
+.rf-sa-awaiting {
+  font-size: 10px; font-weight: 600; letter-spacing: 0.05em;
+  padding: 2px 7px; border-radius: 999px;
+  color: var(--accent);
+  background: color-mix(in oklab, var(--accent) 14%, transparent);
+  text-transform: uppercase;
+  animation: rf-await-pulse 2s ease-in-out infinite;
+}
+@keyframes rf-await-pulse {
+  0%, 100% { opacity: 1; }
+  50% { opacity: .58; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .rf-sa-awaiting { animation: none; }
+}
+
 .rf-sa-elapsed { font-size: 11px; color: var(--fg-subtle); font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
 .rf-sa-task { display: flex; gap: 6px; color: var(--fg-muted); font-size: 12.5px; line-height: 1.45; }
 .rf-sa-task .arrow { color: var(--fg-faint); font-family: var(--font-mono); flex-shrink: 0; }
@@ -1552,4 +1665,18 @@ kbd {
   .rf-settings { max-width: none; padding: 20px 16px 72px; }
   .rf-section-grid { grid-template-columns: 1fr; gap: 8px; }
   .rf-seg { flex-wrap: wrap; }
+}
+
+/* Fenced code blocks announce their language instead of being syntax
+   highlighted. A highlighter is hundreds of KB of JavaScript for a chat
+   bubble; the language is the part that actually carries information. */
+.markdown pre { position: relative; }
+.markdown pre code[data-lang]::before {
+  content: attr(data-lang);
+  position: absolute;
+  top: 6px; right: 8px;
+  font-size: 10px;
+  letter-spacing: .04em;
+  text-transform: uppercase;
+  color: var(--fg-faint);
 }

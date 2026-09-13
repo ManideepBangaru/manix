@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 from datetime import datetime
 from decimal import Decimal
 from typing import Any
@@ -16,8 +17,28 @@ from harness.app_config import current_app_config
 
 
 def current_user_id(request: Request) -> str:
-    """v1: solo mode — owner from app_settings. v2: NextAuth session lookup."""
-    return request.headers.get("X-Harness-User") or current_app_config().owner_id
+    """v1: solo mode — owner from app_settings. v2: NextAuth session lookup.
+
+    ``X-Harness-User`` is honoured only when ``HARNESS_TRUST_USER_HEADER`` is
+    set. It is a plain request header with nothing behind it, so while it was
+    trusted unconditionally any page open in the browser could address another
+    tenant's data simply by setting it — and every ownership check in the
+    control plane, including the ten routes that just gained one, is only as
+    strong as this function.
+
+    The flag keeps the header available for local multi-user testing without
+    leaving impersonation on by default. Real identity arrives with auth; this
+    is a stopgap that fails closed.
+    """
+    if _trust_user_header():
+        header = request.headers.get("X-Harness-User")
+        if header:
+            return header
+    return current_app_config().owner_id
+
+
+def _trust_user_header() -> bool:
+    return os.environ.get("HARNESS_TRUST_USER_HEADER", "").lower() in ("1", "true", "yes")
 
 
 class _Encoder(json.JSONEncoder):

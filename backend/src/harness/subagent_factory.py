@@ -10,11 +10,12 @@ from __future__ import annotations
 
 import asyncio
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 from uuid import UUID
 
 from deepagents import create_deep_agent
+from deepagents.backends.utils import create_file_data
 from langchain_core.language_models import BaseChatModel
 from langchain_core.tools import BaseTool, StructuredTool
 from langchain_mcp_adapters.client import MultiServerMCPClient
@@ -26,6 +27,7 @@ from harness import model_registry
 from harness.crypto import DecryptionError, decrypt
 from harness.db import connection
 from harness.logging_setup import get_logger
+from harness.mcp_connection import build_connection
 from harness.skill_loader import build_skill_bundle, fetch_skills_for_agent
 from harness.tools.ask_user import INSTRUCTION_BLOCK as ASK_USER_INSTRUCTIONS
 from harness.tools.ask_user import build_ask_user_tool
@@ -36,12 +38,46 @@ log = get_logger(__name__)
 
 _TTL_SECONDS = 300
 
+# MCP deadlines. The SDK's default read timeout is 300s, so an MCP server that
+# accepts a connection and then stalls held a whole turn for five minutes.
+_MCP_CONNECT_TIMEOUT_S = 15.0
+_MCP_READ_TIMEOUT_S = 120.0   # a real tool call can be slow; five minutes is not "slow"
+_MCP_LOAD_TIMEOUT_S = 20.0    # schema fetch at build time — should be fast
+
+#: Harness-side reinforcement of parallel delegation.
+#:
+#: deepagents already says this in its own `task` tool description and system
+#: prompt, and the runtime genuinely executes concurrent `task` calls — each
+#: becomes its own `Send`. The harness contributed nothing of its own, and in
+#: practice models still serialise delegation unless told twice. This is the
+#: second telling, worded around the concrete mistake (one call, wait, next
+#: call) rather than repeating the abstract instruction.
+#:
+#: Concurrency is bounded at dispatch by `max_concurrency`, so an
+#: over-enthusiastic fan-out queues rather than stampeding the provider.
+DELEGATION_INSTRUCTIONS = """\
+## Delegating to your sub-agents
+
+When a request breaks into parts that do not depend on each other, dispatch
+them **in one message, as several `task` calls at once**. They run genuinely
+concurrently.
+
+- Three independent lookups = one message with three `task` calls, not three
+  messages with one each. Sequencing independent work wastes the user's time
+  for no benefit.
+- Only sequence when part B genuinely needs part A's *output*. "Related" is not
+  a dependency.
+- Keep each `description` self-contained: a sub-agent sees only what you write
+  in that call, not your conversation.
+"""
+
 
 @dataclass
 class _CacheEntry:
     graph: Any
     version: int
     expires_at: float
+    initial_files: dict[str, str]
 
 
 _cache: dict[str, _CacheEntry] = {}
@@ -60,6 +96,10 @@ class SubagentBuild:
     description: str
     graph: Any  # CompiledStateGraph
     version: int
+    #: Always-mode skill assets to seed into the deepagent virtual filesystem on
+    #: the first leg of a dispatch. Defaulted so hand-built test instances and
+    #: any external caller keep working.
+    initial_files: dict[str, str] = field(default_factory=dict)
 
 
 async def build_subagent(agent_id: UUID | str) -> SubagentBuild:
@@ -79,10 +119,16 @@ async def build_subagent(agent_id: UUID | str) -> SubagentBuild:
             description=config["description"],
             graph=cached.graph,
             version=config["version"],
+            initial_files=cached.initial_files,
         )
 
-    graph = await _compile(config)
-    _cache[aid] = _CacheEntry(graph=graph, version=config["version"], expires_at=now + _TTL_SECONDS)
+    graph, initial_files = await _compile(config)
+    _cache[aid] = _CacheEntry(
+        graph=graph,
+        version=config["version"],
+        expires_at=now + _TTL_SECONDS,
+        initial_files=initial_files,
+    )
     return SubagentBuild(
         id=aid,
         owner_id=config["owner_id"],
@@ -90,6 +136,7 @@ async def build_subagent(agent_id: UUID | str) -> SubagentBuild:
         description=config["description"],
         graph=graph,
         version=config["version"],
+        initial_files=initial_files,
     )
 
 
@@ -107,7 +154,7 @@ async def hydrate_for_test(agent_id: UUID | str) -> dict[str, Any] | None:
     return await _load_agent_full(str(agent_id))
 
 
-async def build_transient(cfg: dict[str, Any]) -> Any:
+async def build_transient(cfg: dict[str, Any]) -> tuple[Any, dict[str, str]]:
     """Compile a deepagent from an in-memory config dict — no DB, no caching.
 
     Used by ``POST /agents/test`` to iterate on prompts without saving. Forces
@@ -116,7 +163,7 @@ async def build_transient(cfg: dict[str, Any]) -> Any:
     Caller must supply every key :func:`_load_agent_full` returns.
     """
     cfg = {**cfg, "require_tool_approval": False}
-    return await _compile(cfg)
+    return await _compile(cfg)  # (graph, initial_files)
 
 
 # ---------------------------------------------------------------------------
@@ -198,31 +245,53 @@ async def _build_model(
     return await model_registry.build_chat_model(owner_id, provider, model, params)
 
 
+def seed_files(files: dict[str, str]) -> dict[str, Any]:
+    """Graph-input fragment that preloads the virtual filesystem.
+
+    deepagents stores the VFS under a ``files`` state key typed
+    ``dict[str, FileData]`` — a ``{content, encoding, created_at, modified_at}``
+    dict, NOT a bare string (``deepagents.backends.protocol``). The old
+    monkeypatch wrote raw strings, so even the one code path that reached it was
+    writing a shape the backend cannot read.
+    """
+    if not files:
+        return {}
+    return {"files": {path: create_file_data(content) for path, content in files.items()}}
+
+
 async def _build_mcp_tools(mcps: list[dict[str, Any]]) -> list[BaseTool]:
     if not mcps:
         return []
     server_map: dict[str, dict[str, Any]] = {}
     for row in mcps:
-        entry: dict[str, Any] = {"url": row["url"], "transport": _detect_transport(row["url"])}
+        headers: dict[str, str] | None = None
         enc = row.get("auth_token_encrypted")
         if enc:
             try:
-                token = decrypt(enc)
-                entry["headers"] = {"Authorization": f"Bearer {token}"}
+                headers = {"Authorization": f"Bearer {decrypt(enc)}"}
             except DecryptionError:
                 log.warning("mcp.token_decrypt_failed", server=row["name"])
-        server_map[row["name"]] = entry
+        server_map[row["name"]] = build_connection(
+            row["url"],
+            headers=headers,
+            timeout_s=_MCP_CONNECT_TIMEOUT_S,
+            read_timeout_s=_MCP_READ_TIMEOUT_S,
+        )
 
     try:
         client = MultiServerMCPClient(server_map)
-        return await client.get_tools()
+        # Bound the schema fetch too: `get_tools` opens a session per server and
+        # runs at agent-build time, so an unreachable server used to stall the
+        # build — and with it the supervisor build that gathers over every agent.
+        return await asyncio.wait_for(
+            client.get_tools(), timeout=_MCP_LOAD_TIMEOUT_S
+        )
     except Exception as e:  # pragma: no cover - network dependent
-        log.error("mcp.load_failed", error=str(e))
+        # Includes TimeoutError. Degrading to no tools is deliberate: an agent
+        # that answers without its MCP tools beats an agent that cannot answer.
+        # The failure is surfaced, not silent — see the Activity Panel note.
+        log.error("mcp.load_failed", error=str(e), servers=sorted(server_map))
         return []
-
-
-def _detect_transport(url: str) -> str:
-    return "sse" if url.rstrip("/").endswith("/sse") else "streamable_http"
 
 
 def _wrap_for_hitl(tools: list[BaseTool], agent_name: str) -> list[BaseTool]:
@@ -265,7 +334,12 @@ def _wrap_tool(tool: BaseTool, agent_name: str) -> BaseTool:
                 "rationale": inner.description,
             }
         )
-        if decision == "approve" or decision is None:
+        # `None` is NOT approval. It means a malformed or empty resume — no
+        # client we ship sends it, and ADR-0013's partial resume maps leave an
+        # unanswered branch *pending* rather than handing it None. Treating it
+        # as approve meant a bad payload silently executed the very tool the
+        # user asked to gate. Fail closed.
+        if decision == "approve":
             return await inner.ainvoke(kwargs)
         if isinstance(decision, dict) and "edit" in decision:
             return await inner.ainvoke(decision["edit"])
@@ -280,7 +354,7 @@ def _wrap_tool(tool: BaseTool, agent_name: str) -> BaseTool:
     )
 
 
-async def _compile(cfg: dict[str, Any]) -> Any:
+async def _compile(cfg: dict[str, Any]) -> tuple[Any, dict[str, str]]:
     # 1. Skills → instruction appendix + VFS files + discoverable tools
     bundle = build_skill_bundle(cfg["skills"])
 
@@ -302,6 +376,12 @@ async def _compile(cfg: dict[str, Any]) -> Any:
     if ask_user_on:
         tools = [build_ask_user_tool(), *tools]
 
+    # 3c. Sub-sub-agents — resolved before instructions so the delegation
+    # block is only added when the agent has someone to delegate to.
+    sub_subagents = _merge_sub_subagents(
+        default_subagents(), cfg.get("sub_subagents") or []
+    )
+
     # 4. Compose final instructions
     instructions = cfg["system_prompt"].strip()
     if bundle.instruction_appendix:
@@ -311,6 +391,13 @@ async def _compile(cfg: dict[str, Any]) -> Any:
         # Lives in tools.ask_user.INSTRUCTION_BLOCK so the rule and the
         # tool stay co-located — change one, you'll see the other.
         instructions = f"{instructions}\n\n{ASK_USER_INSTRUCTIONS}".strip()
+        sub_subagents = _with_ask_user_guidance(sub_subagents)
+
+    # Only worth saying when the agent actually has someone to delegate to.
+    # `_merge_sub_subagents` always yields at least the two defaults, so this is
+    # effectively always on — but the guard keeps it honest if that changes.
+    if sub_subagents:
+        instructions = f"{instructions}\n\n{DELEGATION_INSTRUCTIONS}".strip()
 
     # 5. Build the deepagent
     # `nostream` tag keeps subagent answer tokens out of the outer messages
@@ -346,14 +433,49 @@ async def _compile(cfg: dict[str, Any]) -> Any:
         tools=tools,
         system_prompt=instructions,
         model=model,
-        subagents=_merge_sub_subagents(default_subagents(), cfg.get("sub_subagents") or []),
+        subagents=sub_subagents,
     )
 
-    # Preload virtual filesystem files via the deepagent's "files" state slot.
-    if bundle.initial_files:
-        graph = _attach_initial_files(graph, bundle.initial_files)
+    # The VFS seed travels with the build rather than being monkeypatched onto
+    # the graph — see `seed_files` and the note on `_attach_initial_files`'s
+    # removal in the changelog.
+    return graph, bundle.initial_files
 
-    return graph
+
+#: The batch budget is keyed on ``call_id``, which a helper shares with the
+#: agent that dispatched it — so the block's "one batch for the task you were
+#: given" is a layer off when the reader is a helper. Say so rather than let it
+#: burn the parent's budget believing it has its own.
+_SHARED_BUDGET_NOTE = (
+    "Your one `ask_user` batch is shared with the agent that delegated to "
+    "you — if it has already asked, yours is refused. Ask only if the "
+    "sub-task genuinely cannot be completed without it."
+)
+
+
+def _with_ask_user_guidance(
+    specs: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Give the ask_user strategy block to helpers that inherit the tool.
+
+    deepagents hands a helper the parent's tools only when its spec omits the
+    ``tools`` key (``spec.get("tools") if "tools" in spec else tools``,
+    deepagents/graph.py:577). Ours always sets it except for
+    ``general-purpose`` — so that is the one helper that receives ``ask_user``,
+    and until now it received the tool with none of the guidance governing it.
+
+    Returns new dicts: the caller's list is rebuilt per compile, but mutating
+    shared spec dicts in place is a landmine that only stays disarmed by
+    accident.
+    """
+    return [
+        (
+            {**spec, "system_prompt": f"{spec.get('system_prompt', '')}\n\n{ASK_USER_INSTRUCTIONS}\n{_SHARED_BUDGET_NOTE}".strip()}
+            if "tools" not in spec
+            else spec
+        )
+        for spec in specs
+    ]
 
 
 def _merge_sub_subagents(
@@ -388,27 +510,6 @@ def _merge_sub_subagents(
         )
     surviving_defaults = [d for d in defaults if d.get("name") not in user_names]
     return [*surviving_defaults, *user_compiled]
-
-
-def _attach_initial_files(graph: Any, files: dict[str, str]) -> Any:
-    """Inject seed files into the deepagent state on first turn.
-
-    deepagents stores virtual-filesystem contents under a ``files`` key in
-    state. We attach a one-shot input transformer that merges these on the
-    initial invocation.
-    """
-    original_invoke = graph.ainvoke
-
-    async def _ainvoke(state: dict[str, Any], config: Any | None = None, **kw: Any) -> Any:
-        if "files" not in state:
-            state = {**state, "files": dict(files)}
-        else:
-            merged = {**files, **state["files"]}
-            state = {**state, "files": merged}
-        return await original_invoke(state, config=config, **kw)
-
-    graph.ainvoke = _ainvoke  # type: ignore[method-assign]
-    return graph
 
 
 # Optional helper: warm the cache on startup ---------------------------------

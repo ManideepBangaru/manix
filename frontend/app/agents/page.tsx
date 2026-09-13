@@ -1,21 +1,17 @@
 "use client";
 
 import Link from "next/link";
-import { useEffect, useMemo, useState } from "react";
+import { useMemo, useState } from "react";
 import { Icons } from "@/components/icons";
 import { listAgents, type Agent } from "@/lib/control-plane";
-import { toast } from "@/components/ui/Toast";
+import { useList } from "@/lib/useList";
 
 type Filter = "all" | "enabled" | "off" | "hitl";
 
 export default function AgentsPage() {
-  const [agents, setAgents] = useState<Agent[] | null>(null);
+  const { data: agents } = useList(listAgents);
   const [q, setQ] = useState("");
   const [filter, setFilter] = useState<Filter>("all");
-
-  useEffect(() => {
-    listAgents().then(setAgents).catch((e) => toast(String(e), "err"));
-  }, []);
 
   const filtered = useMemo(() => {
     const list = (agents ?? []).filter((a) =>

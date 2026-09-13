@@ -1,18 +1,14 @@
 "use client";
 
 import Link from "next/link";
-import { useEffect, useMemo, useState } from "react";
+import { useMemo, useState } from "react";
 import { Icons } from "@/components/icons";
 import { listSkills, type Skill } from "@/lib/control-plane";
-import { toast } from "@/components/ui/Toast";
+import { useList } from "@/lib/useList";
 
 export default function SkillsPage() {
-  const [skills, setSkills] = useState<Skill[] | null>(null);
+  const { data: skills } = useList(listSkills);
   const [q, setQ] = useState("");
-
-  useEffect(() => {
-    listSkills().then(setSkills).catch((e) => toast(String(e), "err"));
-  }, []);
 
   const list = useMemo(
     () => (skills ?? []).filter((s) =>

@@ -23,9 +23,13 @@ We are past v1.0. Treat the items below as deferred *from this baseline*, not fr
 - **v1.8 (shipped)** — DB-first configuration: the `models` table + encrypted API keys are the source of truth (Fernet, `HARNESS_ENCRYPTION_KEY`); `app_settings` holds general app config; `.env` is gone (boot-only secrets live in a setup.sh-generated `docker-compose.override.yml`); skills move DB-only (`skills.body` + `skill_assets`); `setup.sh` provisions the DB first then writes config via `python -m harness.setup_cli apply`. See [ADR-0009](docs/adr/0009-models-and-secrets-in-postgres.md), [ADR-0010](docs/adr/0010-zero-dotenv-db-first-setup.md), [ADR-0011](docs/adr/0011-skills-storage-db-only.md).
 - **v1.9 (shipped)** — Frontend-driven model config (**Settings → Models & keys**; `setup.sh` no longer prompts for provider/model; the catalog is hard-enforced by `model_registry.is_enabled`) + memory extraction moved into the harness (`harness.memory_extract` via `model_registry`) so it runs on the user's default catalog model rather than being OpenAI-only. Amends [ADR-0006](docs/adr/0006-defer-step-5-and-trigger-extractor-per-turn.md).
 - **v1.10 (shipped)** — HITL interrupt bridge: `ask_user` + tool-approval now pause the supervisor thread and resume the exact paused subagent (`sub:<name>:<call_id>`) end-to-end, for **single-subagent stages**. See [ADR-0012](docs/adr/0012-hitl-resume-through-imperative-dispatch.md). Parallel-stage HITL deferred (below).
+- **v1.11 (shipped)** — Parallel-stage HITL: a subagent in a stage of >1 pauses and asks normally, siblings run to completion in the same superstep, and simultaneous asks queue and drain one card at a time keyed by LangGraph's `Interrupt.id`. See [ADR-0013](docs/adr/0013-parallel-stage-hitl.md).
+- **v1.12 (shipped)** — Stability pass + chat experience. Capability half: **direct-to-agent mode** — a second graph (`agent`) bound per thread from the composer's route chip, supervisor fully bypassed ([ADR-0014](docs/adr/0014-direct-to-agent-mode.md)); nested sub-agent rows in the Activity Panel; liveliness across the HITL round-trip. Correctness half: fault isolation + deadlines on every dispatch, the harness checkpointer removed (the runtime provides it), two boot advisory locks, six security fixes ([ADR-0009](docs/adr/0009-models-and-secrets-in-postgres.md) amendment), a real extractor cursor table (memory-server migration 004), and one ask-user policy keyed on the router's `MISSING:` marker. Six ADRs amended — **read the blockquote at the top of an ADR before its body.**
 - **Lock-config-per-thread (partially shipped)** — version snapshot + drift warning is live, and sub-resource mutations (skills / MCPs / builtin tools / sub-subagents) bump `agent_configs.version` via `_bump_agent_version_if_exists`. Full historical replay is still in this file (see v1.5 section below).
 
 **Unnumbered since v1.10** (capability-neutral; see the `ARCHITECTURE.md` design changelog for the authoritative dated log): Ollama `num_ctx` default (2026-07-18), PWA + mobile-responsive layout, and OpenAI reasoning-model transport via the Responses API + non-streaming structured output (2026-08-27).
+
+**Still deferred, reconfirmed 2026-09-13:** key rotation / envelope encryption, per-step subagent time travel, moving the client boundary for real RSC, the `@langchain/react` migration, and — new this pass, each with the evidence that stopped it — removing the Tailwind toolchain and the `md5(fact)` unique index on `semantic_facts`. **The legacy skills mount removal is also still deferred**: its trigger is met, but three real `SKILL.md` files remain under `backend/data/skills` and the backfill precondition cannot be verified without the database.
 
 Anything below that does *not* contradict the above is still deferred.
 
@@ -119,9 +123,15 @@ Supervisor prompt is updated to "always call `find_agent` first if you're unsure
 
 **Schema hooks (already present).** None needed; this is a runtime change. We may add an `agent_configs.embedding vector(1536)` column when this lands. Postgres `pgvector` extension would be enabled then.
 
-### `@agent-name` mention syntax for direct addressing
+### ~~`@agent-name` mention syntax for direct addressing~~ — superseded 2026-09-13
 
-**Why deferred.** Always-supervisor routing covers the common case. Direct addressing is an escape hatch for when the supervisor is wrong, and we don't yet know how often that happens.
+**Status.** Superseded by [ADR-0014](docs/adr/0014-direct-to-agent-mode.md), which ships direct
+addressing as a per-*thread* binding (a second graph + a real composer picker) rather than a
+per-*message* mention. Per-message addressing was rejected because it lets one thread interleave
+routed and direct turns, which makes "what is this thread" unanswerable and the checkpoint
+namespaces inconsistent.
+
+**Why it was deferred.** Always-supervisor routing covers the common case. Direct addressing is an escape hatch for when the supervisor is wrong, and we don't yet know how often that happens.
 
 **Trigger.** User reports frustration with supervisor's choices, or LangSmith eval shows >10% routing errors.
 
@@ -227,6 +237,42 @@ Supervisor prompt is updated to "always call `find_agent` first if you're unsure
 ### ~~Real persistence / semantic memory layer~~ — superseded 2026-05-21
 
 **Status.** Rebuilt as a standalone MCP server (`apps/memory-server/`), not an embedded LangGraph `Store`. See [ADR-0001](docs/adr/0001-memory-as-standalone-mcp-server.md) and [docs/plans/memory-architecture-plan.md](docs/plans/memory-architecture-plan.md). Steps 1–4 shipped; Step 6 in progress; Step 5 (document feedback UI) deferred — see entry below.
+
+### Unique index on `(owner, scope, agent_id, memory_type, md5(fact))`
+
+**Why deferred.** It was scoped into the v1.12 memory-correctness pass and
+dropped mid-phase. `ON CONFLICT DO NOTHING` on a duplicate fact is a
+nice-to-have; the cursor table and the insert+supersede transaction shipped in
+that phase are the actual defects, and this one carries a risk they don't.
+
+Creating the index requires first deleting existing duplicates, and a DELETE
+that keeps the wrong row is unrecoverable user data. There is no Postgres
+available in the environment the change was written in — no server, no Docker,
+and a local cluster cannot start under the sandbox — so the dedup could not be
+executed even once before shipping. An unverified destructive DELETE against
+someone's memory store is not worth a constraint that only saves a redundant
+row.
+
+**Two design notes for whoever picks it up**, both easy to get wrong:
+
+1. It must be **partial**: `WHERE superseded_by IS NULL`. The full-history
+   version is incorrect. "I like sci-fi" → "I don't like sci-fi" → "I like
+   sci-fi again" is a legitimate sequence, and the third assertion's tuple
+   matches the first's. A non-partial index makes `ON CONFLICT DO NOTHING`
+   silently drop it, leaving the user's current preference wrong with no error.
+   The constraint you actually want is "one *current* row per distinct fact".
+2. The dedup must keep the earliest row **among current rows only**, and
+   re-point any `superseded_by` that referenced a row it deletes — or the
+   foreign key nulls the pointer and a superseded row quietly becomes current
+   truth again.
+
+**Trigger.** Evidence of duplicate current facts in a real store — `SELECT
+md5(fact), count(*) ... GROUP BY 1 HAVING count(*) > 1` returning rows — plus a
+Postgres to run the dedup against.
+
+**Schema hooks.** None. Additive when it lands.
+
+---
 
 ### `forget` / preference-reset tool on memory-server
 
@@ -359,6 +405,50 @@ lands.
 **Plan.** Have `setup.sh` generate a random `POSTGRES_PASSWORD` into the override and thread it through `DATABASE_URI` / `DATABASE_URL` / `MEMORY_DATABASE_URL`. One-line-per-service override change.
 
 **Schema hooks.** None — all connection strings are already env-driven.
+
+---
+
+## Frontend — toolchain
+
+### Removing the Tailwind toolchain
+
+**Why deferred.** Scoped into the v1.12 frontend-quality pass on the premise that
+Tailwind is "installed, configured, zero utility classes" — which is true of
+`@tailwind components` and `@tailwind utilities`. It is **not** true of
+`@tailwind base`, which is Preflight, and Preflight is load-bearing here.
+
+`app/globals.css` already carries its own reset (`* { box-sizing }`, `html/body`
+margin, `button`, `a`, `input/textarea/select`, `h1-h4` margin/weight, `p`
+margin), which is why the premise looked right. Diffing Preflight's rules
+against it leaves two that would change rendering app-wide:
+
+1. **`svg { display: block }`.** Every icon in the app is an inline `<svg>`
+   (`components/icons.tsx`). Without this they become `display: inline` and pick
+   up baseline descender space, nudging vertical alignment inside every button,
+   chip, tab and row. Subtle, everywhere, and exactly the kind of regression
+   nobody attributes to a dependency removal three weeks later.
+2. **`h1-h6 { font-size: inherit; font-weight: inherit }`.** globals.css sets an
+   explicit `font-size` for `h1` and `h2` only. `h3`-`h6` — which is what
+   `react-markdown` emits for `###` and below in every assistant answer — would
+   revert to the browser's default scale.
+
+Smaller, same direction: `pre`/`blockquote`/`hr`/`figure`/`dl` margins, `table`
+border-collapse, `ul/ol` list-style (markdown lists are styled explicitly, so
+those are covered).
+
+**Why it wasn't just fixed.** Adding ~8 rules to globals.css and deleting the
+toolchain is the actual change, and it is small. What is missing is the
+verification: this touches every page, and the environment it was written in has
+no way to render and compare. A static server cannot bind a socket under the
+sandbox and a local Postgres cannot start, so neither a synthetic
+one-of-each-element page nor the real app could be screenshotted before/after.
+Shipping an app-wide visual change on a source read alone is not worth removing
+three devDependencies.
+
+**Trigger.** Anyone with a browser on the repo. Add the rules, run the app, diff
+the icon alignment and markdown headings against `main`.
+
+**Schema hooks.** None.
 
 ---
 

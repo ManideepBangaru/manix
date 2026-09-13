@@ -37,7 +37,7 @@ from langsmith import tracing_context
 
 from harness.lg_client import client as lg_client
 from harness.logging_setup import get_logger
-from harness.subagent_factory import SubagentBuild
+from harness.subagent_factory import SubagentBuild, seed_files
 from harness.tools.ask_user import ask_user_context
 
 try:  # writer is only available inside a LangGraph node context
@@ -54,6 +54,12 @@ _TRANSCRIPT_MAX_MESSAGES = 120
 # activityReducer.ts); 200 leaves headroom for a longer preview without paying
 # for it in state that accumulates for the life of the thread.
 _TRANSCRIPT_MAX_ARG_CHARS = 200
+
+#: Ceiling on concurrent work inside ONE subagent (sub-sub-agents + tool calls).
+#: Wide enough that genuine parallelism still happens — the point of the
+#: feature — and narrow enough that one turn cannot open a dozen provider
+#: connections at once.
+_SUBAGENT_MAX_CONCURRENCY = 5
 
 log = get_logger(__name__)
 
@@ -285,7 +291,23 @@ async def invoke_subagent(
             "agent_config_version": snapshot_version,
         }
     )
-    child_cfg: RunnableConfig = {**parent_cfg, "configurable": configurable}
+    # Cap how many sub-sub-agents and tool calls one specialist runs at once.
+    #
+    # deepagents deliberately encourages parallel delegation ("launch multiple
+    # agents concurrently whenever possible" is in its own prompt), and
+    # `create_agent` turns each pending tool call into its own `Send`, so the
+    # fan-out width is whatever the model decided to emit — unbounded. Ten
+    # simultaneous children means ten simultaneous provider calls on one key,
+    # which is how you collect 429s.
+    #
+    # `max_concurrency` is a plain RunnableConfig key honoured by the Pregel
+    # executor as a semaphore. It bounds the children, not the specialists: the
+    # supervisor's own stage fan-out runs on the parent config.
+    child_cfg: RunnableConfig = {
+        **parent_cfg,
+        "configurable": configurable,
+        "max_concurrency": _SUBAGENT_MAX_CONCURRENCY,
+    }
 
     log.info(
         "subagent.invoke",
@@ -372,9 +394,42 @@ async def invoke_subagent(
         pending = _pending_interrupt(snapshot)
         values: dict[str, Any] = getattr(snapshot, "values", None) or {}
 
+        # Refuse to resume a leg that was ABORTED rather than paused.
+        #
+        # A dispatch cancelled mid-flight (the `_run_guarded` deadline) leaves
+        # this namespace with messages, no pending interrupt, and `next != ()`.
+        # Re-entering would fall through to the "already complete" path below
+        # and return the last message as the answer — for an early abort, that
+        # is the task text echoed back at the user as if the specialist had
+        # written it.
+        #
+        # No current path re-enters after an abort (the node does not retry, and
+        # only interrupted tasks re-run on resume), so this is a belt. It turns
+        # a future silent masquerade into a loud failure that `_run_guarded`
+        # converts into an honest "could not complete".
+        if pending is None and values.get("messages") and getattr(snapshot, "next", ()):
+            raise RuntimeError(
+                f"aborted earlier leg in {configurable['checkpoint_ns']}: "
+                "unfinished work with no pending interrupt"
+            )
+
         if pending is None and not values.get("messages"):
             # Fresh dispatch — drive the subagent with the task.
-            values, pending = await _drive({"messages": [HumanMessage(content=task)]})
+            # Seed the virtual filesystem on the FIRST leg only — resume legs
+            # drive with `Command(resume=...)`, and the files are already in the
+            # subagent's checkpoint by then.
+            #
+            # This is where always-mode skill assets actually reach the agent.
+            # They used to be monkeypatched onto `graph.ainvoke`, which this
+            # dispatch never calls (it streams), so in production they were
+            # silently dropped — only the Test panel's ainvoke path saw them,
+            # and even there the shape was wrong.
+            values, pending = await _drive(
+                {
+                    "messages": [HumanMessage(content=task)],
+                    **seed_files(build.initial_files),
+                }
+            )
 
         # Interrupt bridge (ADR-0012, extended to parallel stages by ADR-0013):
         # surface each subagent interrupt to the supervisor thread — pausing the

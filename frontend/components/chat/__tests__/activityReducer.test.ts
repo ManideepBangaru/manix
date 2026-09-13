@@ -359,3 +359,345 @@ describe("reduceActivity", () => {
     });
   });
 });
+
+// ---------------------------------------------------------------------------
+// P6 — the HITL round-trip has to look alive
+// ---------------------------------------------------------------------------
+
+describe("ask/answer row state", () => {
+  const started = {
+    kind: "subagent_started" as const,
+    call_id: "c1",
+    agent_name: "movie-agent",
+    agent_id: "a1",
+    task: "recommend a film",
+    stage: 0,
+    ts: ts(10),
+  };
+
+  function liveLog(): ActivityLogEntry[] {
+    return [
+      { kind: "router_decided", ts: ts(0), mode: "delegate", rationale: "one specialist" },
+    ];
+  }
+
+  it("parks the row on 'awaiting' when the agent asks", () => {
+    const t = reduceActivity(liveLog(), [
+      started,
+      {
+        kind: "subagent_asked_user",
+        call_id: "c1",
+        agent_name: "movie-agent",
+        agent_id: "a1",
+        request_id: "r1",
+        questionCount: 2,
+      },
+    ]).get(IN_FLIGHT)!;
+
+    expect(t.subagents[0].status).toBe("awaiting");
+    expect(t.awaitingCount).toBe(1);
+  });
+
+  it("returns the row to 'running' the moment the answer is submitted", () => {
+    // This is the fix for the freeze: the row used to sit unchanged for the
+    // whole resume round-trip, which includes the subagent's next model call.
+    const t = reduceActivity(liveLog(), [
+      started,
+      {
+        kind: "subagent_asked_user",
+        call_id: "c1",
+        agent_name: "movie-agent",
+        agent_id: "a1",
+        request_id: "r1",
+        questionCount: 1,
+      },
+      {
+        kind: "subagent_user_responded",
+        call_id: "c1",
+        agent_name: "movie-agent",
+        agent_id: "a1",
+        request_id: "r1",
+      },
+    ]).get(IN_FLIGHT)!;
+
+    expect(t.subagents[0].status).toBe("running");
+    expect(t.awaitingCount).toBe(0);
+  });
+
+  it("counts several specialists waiting at once", () => {
+    // Parallel-stage HITL (ADR-0013): two can be parked simultaneously, and the
+    // queue banner needs to say so.
+    const second = { ...started, call_id: "c2", agent_name: "fitness-agent", agent_id: "a2" };
+    const t = reduceActivity(liveLog(), [
+      started,
+      second,
+      { kind: "subagent_asked_user", call_id: "c1", agent_name: "movie-agent", agent_id: "a1", request_id: "r1", questionCount: 1 },
+      { kind: "subagent_asked_user", call_id: "c2", agent_name: "fitness-agent", agent_id: "a2", request_id: "r2", questionCount: 1 },
+    ]).get(IN_FLIGHT)!;
+
+    expect(t.awaitingCount).toBe(2);
+    expect(t.subagents.map((r) => r.agentName)).toEqual(["movie-agent", "fitness-agent"]);
+  });
+
+  it("ignores an ask for a row it has never seen", () => {
+    const t = reduceActivity(liveLog(), [
+      { kind: "subagent_asked_user", call_id: "ghost", agent_name: "x", agent_id: "x", request_id: "r", questionCount: 1 },
+    ]).get(IN_FLIGHT)!;
+
+    expect(t.subagents).toHaveLength(0);
+  });
+
+  it("a completed row is not dragged back to running by a late respond event", () => {
+    const t = reduceActivity(
+      [
+        ...liveLog(),
+        {
+          kind: "subagent_started",
+          ts: ts(10),
+          stage: 0,
+          call_id: "c1",
+          agent_name: "movie-agent",
+          agent_id: "a1",
+          task: "recommend a film",
+        },
+        {
+          kind: "subagent_finished",
+          ts: ts(90),
+          stage: 0,
+          call_id: "c1",
+          agent_name: "movie-agent",
+          agent_id: "a1",
+          transcript: [],
+          transcript_truncated: false,
+          duration_ms: 80,
+        },
+      ],
+      [
+        started,
+        { kind: "subagent_user_responded", call_id: "c1", agent_name: "movie-agent", agent_id: "a1", request_id: "r1" },
+      ],
+    ).get(IN_FLIGHT)!;
+
+    expect(t.subagents[0].status).toBe("complete");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// P7 — direct-to-agent turns
+// ---------------------------------------------------------------------------
+
+describe("direct mode", () => {
+  it("builds a timeline from a direct turn", () => {
+    // The direct graph emits router_decided too — the reducer opens a turn ONLY
+    // on that kind, so without it the Activity Panel would render nothing for a
+    // direct turn at all.
+    const log: ActivityLogEntry[] = [
+      { kind: "router_decided", ts: ts(0), mode: "direct", rationale: "" },
+      { kind: "subagent_started", ts: ts(5), stage: 0, call_id: "c1", agent_name: "movie-agent", agent_id: "a1", task: "recommend" },
+      {
+        kind: "subagent_finished",
+        ts: ts(60),
+        stage: 0,
+        call_id: "c1",
+        agent_name: "movie-agent",
+        agent_id: "a1",
+        transcript: [],
+        transcript_truncated: false,
+        duration_ms: 55,
+      },
+      { kind: "final_emitted", ts: ts(61), message_id: "m1", mode: "direct", source_agents: ["movie-agent"] },
+    ];
+
+    const t = reduceActivity(log, []).get("m1")!;
+
+    expect(t.mode).toBe("direct");
+    expect(t.status).toBe("collapsed");
+    expect(t.subagents).toHaveLength(1);
+    expect(t.subagents[0].status).toBe("complete");
+  });
+
+  it("marks a failed direct dispatch as an error row", () => {
+    const log: ActivityLogEntry[] = [
+      { kind: "router_decided", ts: ts(0), mode: "direct", rationale: "" },
+      { kind: "subagent_started", ts: ts(5), stage: 0, call_id: "c1", agent_name: "movie-agent", agent_id: "a1", task: "x" },
+      {
+        kind: "subagent_finished",
+        ts: ts(9),
+        stage: 0,
+        call_id: "c1",
+        agent_name: "movie-agent",
+        agent_id: "a1",
+        transcript: [],
+        transcript_truncated: false,
+        duration_ms: 4,
+        error: "LookupError: agent_config gone",
+      },
+      { kind: "final_emitted", ts: ts(10), message_id: "m2", mode: "direct", source_agents: ["movie-agent"] },
+    ];
+
+    const t = reduceActivity(log, []).get("m2")!;
+    expect(t.subagents[0].status).toBe("error");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// P8 — parallel delegation, made visible
+// ---------------------------------------------------------------------------
+
+describe("sub-sub-agent rows", () => {
+  const started = {
+    kind: "subagent_started" as const,
+    call_id: "c1",
+    agent_name: "researcher",
+    agent_id: "a1",
+    task: "research three players",
+    stage: 0,
+    ts: ts(10),
+  };
+  const live: ActivityLogEntry[] = [
+    { kind: "router_decided", ts: ts(0), mode: "delegate", rationale: "one specialist" },
+  ];
+
+  function delegation(id: string, subagent: string, description: string) {
+    return {
+      kind: "subagent_tool_call" as const,
+      call_id: "c1",
+      agent_name: "researcher",
+      agent_id: "a1",
+      tool_call_id: id,
+      tool_name: "task",
+      args: { subagent_type: subagent, description },
+    };
+  }
+
+  it("renders concurrent delegations as separate running children", () => {
+    // deepagents already runs these concurrently — its prompt says to launch
+    // them in one message and the runner schedules each as its own Send. They
+    // were just invisible, rendering as identical `task` chips.
+    const t = reduceActivity(live, [
+      started,
+      delegation("t1", "research-agent", "player one"),
+      delegation("t2", "research-agent", "player two"),
+    ]).get(IN_FLIGHT)!;
+
+    const row = t.subagents[0];
+    expect(row.children).toHaveLength(2);
+    expect(row.children.every((c) => c.status === "running")).toBe(true);
+    expect(row.children.map((c) => c.task)).toEqual(["player one", "player two"]);
+  });
+
+  it("keeps delegations out of the tool chips", () => {
+    const t = reduceActivity(live, [
+      started,
+      delegation("t1", "research-agent", "dig"),
+      {
+        kind: "subagent_tool_call",
+        call_id: "c1",
+        agent_name: "researcher",
+        agent_id: "a1",
+        tool_call_id: "t2",
+        tool_name: "web_search",
+        args: { q: "x" },
+      },
+    ]).get(IN_FLIGHT)!;
+
+    const row = t.subagents[0];
+    expect(row.children).toHaveLength(1);
+    expect(row.tools.map((x) => x.toolName)).toEqual(["web_search"]);
+  });
+
+  it("completes every child when the parent finishes", () => {
+    const t = reduceActivity(
+      [
+        ...live,
+        {
+          kind: "subagent_started",
+          ts: ts(10),
+          stage: 0,
+          call_id: "c1",
+          agent_name: "researcher",
+          agent_id: "a1",
+          task: "research",
+        },
+        {
+          kind: "subagent_finished",
+          ts: ts(90),
+          stage: 0,
+          call_id: "c1",
+          agent_name: "researcher",
+          agent_id: "a1",
+          transcript: [],
+          transcript_truncated: false,
+          duration_ms: 80,
+        },
+      ],
+      [delegation("t1", "research-agent", "dig")],
+    ).get(IN_FLIGHT)!;
+
+    expect(t.subagents[0].children[0].status).toBe("complete");
+  });
+
+  it("recovers children from a persisted transcript on cold load", () => {
+    const t = reduceActivity(
+      [
+        ...live,
+        {
+          kind: "subagent_started",
+          ts: ts(10),
+          stage: 0,
+          call_id: "c1",
+          agent_name: "researcher",
+          agent_id: "a1",
+          task: "research",
+        },
+        {
+          kind: "subagent_finished",
+          ts: ts(90),
+          stage: 0,
+          call_id: "c1",
+          agent_name: "researcher",
+          agent_id: "a1",
+          transcript: [
+            {
+              role: "ai",
+              tool_calls: [
+                { id: "t1", name: "task", args: { subagent_type: "summarizer", description: "sum it" } },
+                { id: "t2", name: "web_search", args: { q: "x" } },
+              ],
+            },
+          ],
+          transcript_truncated: false,
+          duration_ms: 80,
+        },
+      ],
+      [],
+    ).get(IN_FLIGHT)!;
+
+    const row = t.subagents[0];
+    expect(row.children).toEqual([
+      { toolCallId: "t1", name: "summarizer", task: "sum it", status: "complete" },
+    ]);
+    expect(row.tools.map((x) => x.toolName)).toEqual(["web_search"]);
+  });
+
+  it("degrades gracefully when args were capped to a string", () => {
+    // `_cap_args` truncates oversized tool args to a JSON string, so the child
+    // name/task may be unreadable — it must still render as a delegation.
+    const t = reduceActivity(live, [
+      started,
+      {
+        kind: "subagent_tool_call",
+        call_id: "c1",
+        agent_name: "researcher",
+        agent_id: "a1",
+        tool_call_id: "t1",
+        tool_name: "task",
+        args: '{"subagent_type":"research-age…',
+      },
+    ]).get(IN_FLIGHT)!;
+
+    expect(t.subagents[0].children).toEqual([
+      { toolCallId: "t1", name: "sub-agent", task: "", status: "running" },
+    ]);
+  });
+});

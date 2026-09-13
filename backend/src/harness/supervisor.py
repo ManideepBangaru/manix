@@ -42,16 +42,17 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Annotated, Any, TypedDict
 
+import httpx
 from langchain_core.messages import AIMessage, BaseMessage, BaseMessageChunk, SystemMessage
 from langchain_core.runnables import RunnableConfig
+from langgraph.errors import GraphBubbleUp
 from langgraph.graph import END, START, StateGraph
 from langgraph.graph.message import add_messages
-from langgraph.types import Send
+from langgraph.types import Checkpointer, RetryPolicy, Send
 from sqlalchemy import text
 
 from harness import model_registry
 from harness.app_config import current_app_config
-from harness.checkpoint import get_checkpointer
 from harness.db import connection
 from harness.logging_setup import get_logger
 from harness.memory_client import get_user_profile_block, trigger_extract
@@ -67,6 +68,10 @@ from harness.subagent_factory import SubagentBuild, build_subagent
 log = get_logger(__name__)
 
 _TTL_SECONDS = 60
+
+# Recall happens before the first token reaches the user, so it gets a tight
+# deadline rather than the MCP default.
+_MEMORY_RECALL_TIMEOUT_S = 3.0
 
 
 # ---------------------------------------------------------------------------
@@ -174,8 +179,239 @@ def _splice_dependencies(
     return "".join(parts)
 
 
+# ---------------------------------------------------------------------------
+# Guarded dispatch (fault isolation + deadline)
+#
+# Module-level rather than closed over inside `build_supervisor` so it is
+# reachable from tests without a database or a provider key — the node itself
+# is a closure and is not.
+# ---------------------------------------------------------------------------
+
+#: Wall-clock budget for ONE leg of a subagent dispatch. The timer restarts
+#: after each HITL resume, so time the user spends thinking is correctly
+#: excluded.
+#:
+#: ponytail: a constant. Move to an `app_settings` key (ADR-0010) if anyone
+#: ever needs to tune it; it is deliberately NOT `model_params`, which is
+#: splatted into `init_chat_model` and would break on a foreign key.
+_SUBAGENT_TIMEOUT_S = 600.0
+
+#: User-facing failure copy, by reason. Deliberately separate from the
+#: technical `error` string: `content` is rendered verbatim into the chat
+#: bubble, spliced into downstream stage tasks, and persisted forever, whereas
+#: a provider's `APIStatusError.__str__` carries the raw response body.
+_FAILURE_NOTES = {
+    "timeout": "it timed out",
+    "error": "an internal error occurred",
+    "missing": "it is not available",
+}
+
+
+def _failure_result(
+    agent_name: str, agent_id: str, call_id: str, *, reason: str, error: str
+) -> dict[str, Any]:
+    """A SubResult standing in for a dispatch that did not produce an answer."""
+    return {
+        "agent_name": agent_name,
+        "agent_id": agent_id,
+        "call_id": call_id,
+        "content": (
+            f"(specialist '{agent_name}' could not complete this task — "
+            f"{_FAILURE_NOTES[reason]})"
+        ),
+        "transcript": [],
+        "transcript_truncated": False,
+        "error": error,  # panel + logs only; never reaches the chat bubble
+    }
+
+
+def _is_transient_provider_error(exc: Exception) -> bool:
+    """Retry only what a retry can actually fix.
+
+    Deliberately NOT langgraph's `default_retry_on`, which is an
+    everything-except-a-blocklist predicate — it would happily retry a 400 or a
+    401, turning one bad request into three and one wrong API key into three
+    rejected calls.
+
+    Retried: connection failures, 429, and 5xx. Not retried: 4xx (the request is
+    wrong, not unlucky), `ValueError` including pydantic validation,
+    `UnknownModelError` (a `LookupError` — the catalog says no), `TimeoutError`,
+    and `GraphBubbleUp` (belt only: the Pregel runner re-raises interrupts
+    before the retry predicate is ever consulted).
+    """
+    if isinstance(exc, GraphBubbleUp):
+        return False
+    if isinstance(exc, ConnectionError | httpx.TransportError):
+        return True
+    code = getattr(exc, "status_code", None)
+    if code is None and isinstance(exc, httpx.HTTPStatusError):
+        code = exc.response.status_code
+    if code is None:
+        code = getattr(exc, "code", None)  # google-genai APIError
+    return isinstance(code, int) and (code == 429 or 500 <= code < 600)
+
+
+#: Router only. Not `run_subagent`: after `_run_guarded` that node no longer
+#: raises anything but `GraphBubbleUp`, so a policy there would be dead code —
+#: and it is non-idempotent, so a retry is exactly the aborted-leg path the
+#: dispatch belt exists to catch. Not `chitchat` either: it streams chunks to
+#: the client before a failure could occur, so a retry would double-emit.
+_ROUTER_RETRY = RetryPolicy(
+    max_attempts=3,
+    initial_interval=1.0,
+    backoff_factor=2.0,
+    max_interval=8.0,
+    jitter=True,
+    retry_on=_is_transient_provider_error,
+)
+
+
+async def _run_guarded(
+    build: SubagentBuild, task: str, parent_cfg: RunnableConfig, call_id: str
+) -> dict[str, Any]:
+    """Invoke one subagent, converting failure into a result instead of a raise.
+
+    Why this exists: LangGraph cancels every in-flight sibling when one `Send`
+    task raises a non-`GraphBubbleUp` exception (`pregel/_runner.py`). So before
+    this, a single provider hiccup in one specialist discarded the completed
+    work of every other specialist in the same parallel stage and failed the
+    whole turn.
+
+    Order matters. `GraphBubbleUp` is caught FIRST and re-raised: it is
+    `GraphInterrupt` / `NodeInterrupt` / `ParentCommand`, i.e. the entire HITL
+    bridge (ADR-0012/0013). Swallowing it would break ask-user and tool
+    approval outright.
+
+    `BaseException` is deliberately not caught — `CancelledError`,
+    `KeyboardInterrupt` and `SystemExit` must pass through untouched.
+    """
+    try:
+        return await asyncio.wait_for(
+            invoke_subagent(
+                build=build, task=task, parent_cfg=parent_cfg, call_id=call_id
+            ),
+            timeout=_SUBAGENT_TIMEOUT_S,
+        )
+    except GraphBubbleUp:
+        raise
+    except TimeoutError:
+        log.error(
+            "subagent.timeout",
+            agent=build.name,
+            call_id=call_id,
+            timeout_s=_SUBAGENT_TIMEOUT_S,
+        )
+        return _failure_result(
+            build.name,
+            build.id,
+            call_id,
+            reason="timeout",
+            error=f"timed out after {int(_SUBAGENT_TIMEOUT_S)}s",
+        )
+    except Exception as exc:
+        log.exception("subagent.failed", agent=build.name, call_id=call_id)
+        return _failure_result(
+            build.name,
+            build.id,
+            call_id,
+            reason="error",
+            error=f"{type(exc).__name__}: {str(exc)[:200]}",
+        )
+
+
+def finished_event(
+    result: dict[str, Any], stage_idx: int, duration_ms: int
+) -> dict[str, Any]:
+    """The ``subagent_finished`` activity event for one dispatch result.
+
+    Shared with the direct-agent graph, which has no stages but the same
+    per-dispatch story to tell.
+
+    No ``content`` on purpose (ADR-0001): the panel narrates *how*, not *what*.
+    ``error`` is an ADDITIVE field on this existing kind, never a new kind — the
+    frontend's `isActivityLogEntry` is an allowlist with `default: return false`
+    and its reducer switch has no exhaustiveness check, so an unknown kind is
+    dropped before the reducer ever sees it with nothing to catch the mistake.
+    """
+    evt: dict[str, Any] = {
+        "kind": "subagent_finished",
+        "ts": _now(),
+        "stage": stage_idx,
+        "call_id": result["call_id"],
+        "agent_name": result["agent_name"],
+        "agent_id": result.get("agent_id", ""),
+        "transcript": result.get("transcript", []),
+        "transcript_truncated": bool(result.get("transcript_truncated")),
+        "duration_ms": duration_ms,
+    }
+    if result.get("error"):
+        evt["error"] = result["error"]
+    return evt
+
+
+def _dispatch_return(
+    result: dict[str, Any],
+    stage_idx: int,
+    started_evt: dict[str, Any],
+    duration_ms: int,
+) -> dict[str, Any]:
+    """The state update for one finished dispatch, success or failure.
+
+    Shared so the failure paths cannot drift from the success path — that
+    divergence is what let the old missing-agent branch hand back a
+    differently-shaped result.
+
+    No ``content`` on the event, on purpose (ADR-0001): the panel narrates
+    *how*, not *what*. ``error`` is added only when present, and stays on the
+    event rather than the message — it can carry a provider's raw response body,
+    which must not reach the chat bubble.
+    """
+    finished_evt = finished_event(result, stage_idx, duration_ms)
+    return {
+        "stage_results": [result],
+        "stage_outputs": {
+            stage_idx: [
+                {
+                    "agent_name": result["agent_name"],
+                    "call_id": result["call_id"],
+                    # The prose note, not the technical error — a dependent
+                    # stage should read "could not complete", not a traceback.
+                    "content": result["content"],
+                }
+            ]
+        },
+        "activity_log": [started_evt, finished_evt],
+    }
+
+
 def _now() -> str:
     return datetime.now(UTC).isoformat()
+
+
+def _settle_builds(
+    agent_ids: list[str],
+    settled: list[Any],
+) -> tuple[list[SubagentBuild], dict[str, str]]:
+    """Split a ``gather(..., return_exceptions=True)`` result into builds + errors.
+
+    A failed agent is represented by **absence**, not by a placeholder: it is
+    simply missing from the registry, so it never reaches the router prompt, the
+    router's own name validation rejects it if the model hallucinates it anyway,
+    and the existing ``build is None`` branch in dispatch is the final backstop.
+    No new state to keep consistent.
+
+    Self-healing: the supervisor cache has a 60 s TTL, so fixing the agent's
+    config brings it back on the next build without a restart.
+    """
+    builds: list[SubagentBuild] = []
+    errors: dict[str, str] = {}
+    for aid, item in zip(agent_ids, settled, strict=True):
+        if isinstance(item, BaseException):
+            errors[aid] = f"{type(item).__name__}: {str(item)[:200]}"
+            log.error("subagent.build_failed", agent_id=aid, error=errors[aid])
+        else:
+            builds.append(item)
+    return builds, errors
 
 
 # ---------------------------------------------------------------------------
@@ -307,8 +543,25 @@ def _schedule_post_turn_extract(
 # ---------------------------------------------------------------------------
 
 
-async def build_supervisor(user_id: str | None = None) -> Any:
-    """Return a compiled supervisor graph for ``user_id`` (default: solo owner)."""
+async def build_supervisor(
+    user_id: str | None = None,
+    *,
+    checkpointer: Checkpointer = None,
+) -> Any:
+    """Return a compiled supervisor graph for ``user_id`` (default: solo owner).
+
+    ``checkpointer`` defaults to ``None``, which means "inherit" — the Agent
+    Server injects its own saver into every factory graph on every run
+    (``langgraph_api.graph`` does ``copy(update={"checkpointer": ...})``), so
+    compiling one in here only added a second connection pool and a duplicate
+    ``setup()`` that created tables nobody read. The shared-saver invariant the
+    HITL bridge depends on (ADR-0012) still holds; the server provides it.
+
+    The parameter exists so tests can inject an ``InMemorySaver`` and drive a
+    thread across turns. Typed ``Checkpointer`` rather than
+    ``BaseCheckpointSaver | None`` because ``False`` ("never inherit") is a
+    meaningful third value.
+    """
     user_id = user_id or current_app_config().owner_id
 
     settings = await _load_supervisor_settings(user_id)
@@ -320,9 +573,15 @@ async def build_supervisor(user_id: str | None = None) -> Any:
         return cached.graph
 
     agent_ids = await _list_visible_agents(user_id)
-    builds: list[SubagentBuild] = list(
-        await asyncio.gather(*(build_subagent(aid) for aid in agent_ids))
+    # ``return_exceptions=True`` is what keeps one broken agent from taking down
+    # every agent. Without it a single failing build — most realistically an
+    # agent whose model was removed from the catalog, which now raises
+    # ``UnknownModelError`` by design — propagated out of the gather and the
+    # whole supervisor failed to compile, so chat was down for everything.
+    settled = await asyncio.gather(
+        *(build_subagent(aid) for aid in agent_ids), return_exceptions=True
     )
+    builds, build_errors = _settle_builds(agent_ids, settled)
     registry: dict[str, SubagentBuild] = {b.name: b for b in builds}
 
     log.info(
@@ -330,9 +589,8 @@ async def build_supervisor(user_id: str | None = None) -> Any:
         user_id=user_id,
         model=settings["supervisor_model"],
         subagents=[b.name for b in builds],
+        build_errors=sorted(build_errors),
     )
-
-    checkpointer = await get_checkpointer()
 
     # Provider + decrypted key come from the models catalog (ADR-0009); ollama
     # base_url is injected by build_chat_model. If the supervisor model isn't in
@@ -470,7 +728,18 @@ async def build_supervisor(user_id: str | None = None) -> Any:
         # the conversation transcript alone. Failure is silent — the helper
         # returns ``""`` if the memory server is unreachable; chitchat then
         # behaves exactly as it did pre-Step-4.
-        profile_block = await get_user_profile_block(user_id)
+        # Bounded: this runs BEFORE the first token of the reply, so a memory
+        # server that accepts the connection and then stalls delayed the user's
+        # whole turn. The helper's own try/except catches a *dead* server; only
+        # a deadline catches a slow one. Degrades to no profile, which is
+        # exactly the pre-Step-4 behaviour.
+        try:
+            profile_block = await asyncio.wait_for(
+                get_user_profile_block(user_id), timeout=_MEMORY_RECALL_TIMEOUT_S
+            )
+        except Exception as exc:  # includes TimeoutError (an OSError subclass)
+            log.warning("memory.recall_skipped", error=str(exc))
+            profile_block = ""
         system_content = (
             f"{profile_block}\n{CHITCHAT_SYSTEM_PROMPT}"
             if profile_block
@@ -626,41 +895,15 @@ async def build_supervisor(user_id: str | None = None) -> Any:
         }
 
         if build is None:
-            # Should never happen — router validates — but stay defensive.
+            # Router validates names, and a failed build is represented by
+            # absence — so this is the "agent vanished between plan and
+            # dispatch" case. Same shape as any other failure now.
             log.error("subagent.missing_at_dispatch", agent=agent_name)
-            placeholder = f"(specialist '{agent_name}' is unavailable)"
-            finished_evt = {
-                "kind": "subagent_finished",
-                "ts": _now(),
-                "stage": stage_idx,
-                "call_id": call_id,
-                "agent_name": agent_name,
-                "agent_id": "",
-                "transcript": [],
-                "transcript_truncated": False,
-                "duration_ms": 0,
-            }
-            return {
-                "stage_results": [
-                    {
-                        "agent_name": agent_name,
-                        "agent_id": "",
-                        "content": placeholder,
-                        "call_id": call_id,
-                        "stage": stage_idx,
-                    }
-                ],
-                "stage_outputs": {
-                    stage_idx: [
-                        {
-                            "agent_name": agent_name,
-                            "call_id": call_id,
-                            "content": placeholder,
-                        }
-                    ]
-                },
-                "activity_log": [started_evt, finished_evt],
-            }
+            result = _failure_result(
+                agent_name, "", call_id, reason="missing", error="not in registry at dispatch"
+            )
+            result["stage"] = stage_idx
+            return _dispatch_return(result, stage_idx, started_evt, duration_ms=0)
 
         from langgraph.config import get_config
 
@@ -674,60 +917,37 @@ async def build_supervisor(user_id: str | None = None) -> Any:
         # has no row to attach `subagent_tool_call` events to during the run,
         # so tool chips would only appear post hoc via the
         # subagent_finished.transcript backfill.
-        try:
-            from langgraph.config import get_stream_writer
-
-            writer = get_stream_writer()
-            if writer is not None:
-                writer(started_evt)
-        except Exception:  # pragma: no cover - not inside a streaming context
-            pass
+        # Emit ONCE per call_id, not once per leg. This node re-runs from the
+        # top on every HITL resume, so an unconditional emit re-announced the
+        # subagent as freshly started each time the user answered a question —
+        # against the documented rule that side effects before `interrupt()`
+        # must be idempotent. `_dispatch_started_at` already holds an entry from
+        # the first leg until the dispatch completes, so its absence *is* the
+        # fresh-vs-resume signal; read it before `_dispatch_start` creates one.
+        first_leg = call_id not in _dispatch_started_at
 
         # Survives HITL pauses — this node re-runs from the top on resume, so a
         # local t0 would only time the leg after the user's last answer.
         t0 = _dispatch_start(call_id)
-        result = await invoke_subagent(
-            build=build,
-            task=task,
-            parent_cfg=parent_cfg,
-            call_id=call_id,
-        )
+
+        if first_leg:
+            try:
+                from langgraph.config import get_stream_writer
+
+                writer = get_stream_writer()
+                if writer is not None:
+                    writer(started_evt)
+            except Exception:  # pragma: no cover - not inside a streaming context
+                pass
+
+        result = await _run_guarded(build, task, parent_cfg, call_id)
         duration_ms = int((time.monotonic() - t0) * 1000)
-        # Only on completion: an interrupt propagates out of invoke_subagent
-        # above, deliberately leaving the entry in place for the resumed leg.
+        # Reached only when the dispatch is over — success or failure. An
+        # interrupt propagates out of _run_guarded, deliberately leaving the
+        # entry in place for the resumed leg.
         _dispatch_started_at.pop(call_id, None)
         result["stage"] = stage_idx
-
-        # No ``content`` here on purpose — ADR-0001: the panel narrates *how*,
-        # not *what*. The reducer reads only call_id / ts / duration_ms /
-        # transcript; the answer text already reaches the user through
-        # emit_final's AIMessage, and carrying a second copy into the
-        # cumulative activity_log meant re-shipping every subagent's full
-        # answer on every state update for the life of the thread.
-        finished_evt = {
-            "kind": "subagent_finished",
-            "ts": _now(),
-            "stage": stage_idx,
-            "call_id": call_id,
-            "agent_name": result["agent_name"],
-            "agent_id": result.get("agent_id", ""),
-            "transcript": result.get("transcript", []),
-            "transcript_truncated": bool(result.get("transcript_truncated")),
-            "duration_ms": duration_ms,
-        }
-        return {
-            "stage_results": [result],
-            "stage_outputs": {
-                stage_idx: [
-                    {
-                        "agent_name": result["agent_name"],
-                        "call_id": call_id,
-                        "content": result["content"],
-                    }
-                ]
-            },
-            "activity_log": [started_evt, finished_evt],
-        }
+        return _dispatch_return(result, stage_idx, started_evt, duration_ms)
 
     def collect_stage_node(state: _SupervisorState) -> dict[str, Any]:
         # Bump the stage index. Routing decision is made by the conditional edge.
@@ -847,7 +1067,7 @@ async def build_supervisor(user_id: str | None = None) -> Any:
     # -----------------------------------------------------------------------
 
     g: StateGraph = StateGraph(_SupervisorState)
-    g.add_node("router", router_node)
+    g.add_node("router", router_node, retry_policy=_ROUTER_RETRY)
     g.add_node("chitchat", chitchat_node)
     g.add_node("stage_runner", stage_runner_node)
     g.add_node("run_subagent", run_subagent_node)
@@ -894,6 +1114,9 @@ async def build_supervisor(user_id: str | None = None) -> Any:
             "supervisor_version": "1.5",
             "owner_id": user_id,
             "supervisor_model": settings["supervisor_model"],
+            # Surfaced in LangSmith so "why did my agent stop being offered?"
+            # is answerable from a trace rather than only from container logs.
+            "build_errors": build_errors,
         },
     )
 

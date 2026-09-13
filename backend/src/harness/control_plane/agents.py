@@ -10,7 +10,7 @@ from __future__ import annotations
 import asyncio
 import time
 from typing import Any, cast
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from langchain_core.messages import BaseMessage, HumanMessage
 from sqlalchemy import text
@@ -36,8 +36,10 @@ from harness.subagent_factory import (
     build_transient,
     hydrate_for_test,
     invalidate_subagent,
+    seed_files,
 )
 from harness.supervisor import invalidate_supervisor
+from harness.tools.builtin import REGISTRY
 
 log = get_logger(__name__)
 
@@ -207,7 +209,11 @@ async def delete_agent(request: Request) -> Response:
 
 async def list_agent_skills(request: Request) -> Response:
     aid = request.path_params["id"]
+    user_id = current_user_id(request)
     async with connection() as conn:
+        guard = await _require_owned_agent(conn, aid, user_id)
+        if guard is not None:
+            return guard
         rows = (
             await conn.execute(
                 text(
@@ -231,8 +237,12 @@ async def attach_skill(request: Request) -> Response:
     if isinstance(parsed, JSONResponse):
         return parsed
     body: AgentSkillAssignment = parsed  # type: ignore[assignment]
+    user_id = current_user_id(request)
 
     async with transaction() as conn:
+        guard = await _require_owned_agent(conn, aid, user_id)
+        if guard is not None:
+            return guard
         await conn.execute(
             text(
                 """
@@ -251,7 +261,11 @@ async def attach_skill(request: Request) -> Response:
 async def detach_skill(request: Request) -> Response:
     aid = request.path_params["id"]
     sid = request.path_params["skill_id"]
+    user_id = current_user_id(request)
     async with transaction() as conn:
+        guard = await _require_owned_agent(conn, aid, user_id)
+        if guard is not None:
+            return guard
         await conn.execute(
             text("DELETE FROM agent_skills WHERE agent_id = :a AND skill_id = :s"),
             {"a": aid, "s": sid},
@@ -278,7 +292,11 @@ def _mcp_public(row: dict[str, object]) -> dict[str, object]:
 
 async def list_agent_mcps(request: Request) -> Response:
     aid = request.path_params["id"]
+    user_id = current_user_id(request)
     async with connection() as conn:
+        guard = await _require_owned_agent(conn, aid, user_id)
+        if guard is not None:
+            return guard
         rows = (
             await conn.execute(
                 text("SELECT * FROM agent_mcp_servers WHERE agent_id = :id ORDER BY name"),
@@ -296,7 +314,11 @@ async def add_agent_mcp(request: Request) -> Response:
     body: AgentMcpServerCreate = parsed  # type: ignore[assignment]
 
     enc = encrypt(body.auth_token) if body.auth_token else None
+    user_id = current_user_id(request)
     async with transaction() as conn:
+        guard = await _require_owned_agent(conn, aid, user_id)
+        if guard is not None:
+            return guard
         row = (
             await conn.execute(
                 text(
@@ -322,7 +344,11 @@ async def add_agent_mcp(request: Request) -> Response:
 async def remove_agent_mcp(request: Request) -> Response:
     aid = request.path_params["id"]
     mcp_id = request.path_params["mcp_id"]
+    user_id = current_user_id(request)
     async with transaction() as conn:
+        guard = await _require_owned_agent(conn, aid, user_id)
+        if guard is not None:
+            return guard
         await conn.execute(
             text("DELETE FROM agent_mcp_servers WHERE id = :m AND agent_id = :a"),
             {"m": mcp_id, "a": aid},
@@ -337,7 +363,11 @@ async def remove_agent_mcp(request: Request) -> Response:
 
 async def list_agent_tools(request: Request) -> Response:
     aid = request.path_params["id"]
+    user_id = current_user_id(request)
     async with connection() as conn:
+        guard = await _require_owned_agent(conn, aid, user_id)
+        if guard is not None:
+            return guard
         rows = (
             await conn.execute(
                 text("SELECT tool_name, config FROM agent_builtin_tools WHERE agent_id = :id"),
@@ -354,7 +384,16 @@ async def attach_tool(request: Request) -> Response:
     config = body.get("config", {})
     if not tool_name:
         return err("tool_name required", 400)
+    # Unknown names were persisted happily and then silently dropped at
+    # compile time (`_merge_sub_subagents` skips them), so a typo produced an
+    # agent whose tool never loaded and no error anywhere.
+    if tool_name not in REGISTRY:
+        return err(f"unknown builtin tool {tool_name!r}", 400)
+    user_id = current_user_id(request)
     async with transaction() as conn:
+        guard = await _require_owned_agent(conn, aid, user_id)
+        if guard is not None:
+            return guard
         await conn.execute(
             text(
                 """
@@ -373,7 +412,11 @@ async def attach_tool(request: Request) -> Response:
 async def detach_tool(request: Request) -> Response:
     aid = request.path_params["id"]
     tool_name = request.path_params["tool_name"]
+    user_id = current_user_id(request)
     async with transaction() as conn:
+        guard = await _require_owned_agent(conn, aid, user_id)
+        if guard is not None:
+            return guard
         await conn.execute(
             text(
                 "DELETE FROM agent_builtin_tools WHERE agent_id = :a AND tool_name = :t"
@@ -389,6 +432,40 @@ def _jsonb(value: object) -> str:
     import json
 
     return json.dumps(value)
+
+
+async def _require_owned_agent(conn: Any, aid: str, user_id: str) -> JSONResponse | None:
+    """Guard a sub-resource route. Returns an error response, or None to proceed.
+
+    Ten routes under ``/agents/{id}/…`` (skills, MCP servers, builtin tools, and
+    the sub-subagent *list*) never derived a user at all, while their siblings
+    three lines away did the check properly. Any agent's MCP roster was readable
+    and any agent was mutable by id alone. Bounded today by solo mode, but
+    ``current_user_id`` reads a client-supplied header, so it is not a real
+    boundary — this is the set to have fixed before auth lands.
+
+    It also supplies the 404 that ``_bump_agent_version_if_exists`` was written
+    to enable and that no caller ever used: attaching a tool to a nonexistent
+    agent id returned 200 with nothing written, or a 500 from an FK violation.
+
+    A malformed id is a 404 rather than an unhandled 500 — ``{id}`` is not
+    validated anywhere, so a non-UUID used to reach Postgres as
+    ``invalid input syntax for type uuid``.
+    """
+    try:
+        UUID(aid)
+    except (ValueError, AttributeError, TypeError):
+        return err("not found", 404)
+    row = (
+        await conn.execute(
+            text("SELECT owner_id FROM agent_configs WHERE id = :id"), {"id": aid}
+        )
+    ).first()
+    if row is None:
+        return err("not found", 404)
+    if row[0] != user_id:
+        return err("forbidden", 403)
+    return None
 
 
 async def _bump_agent_version_if_exists(aid: str, conn: Any) -> bool:
@@ -421,7 +498,11 @@ async def _bump_agent_version_if_exists(aid: str, conn: Any) -> bool:
 
 async def list_sub_subagents(request: Request) -> Response:
     aid = request.path_params["id"]
+    user_id = current_user_id(request)
     async with connection() as conn:
+        guard = await _require_owned_agent(conn, aid, user_id)
+        if guard is not None:
+            return guard
         rows = (
             await conn.execute(
                 text(
@@ -629,10 +710,17 @@ async def test_agent(request: Request) -> Response:
 
     started = time.monotonic()
     try:
-        graph = await asyncio.wait_for(build_transient(cfg), timeout=_TEST_TIMEOUT_SECONDS)
+        graph, initial_files = await asyncio.wait_for(
+            build_transient(cfg), timeout=_TEST_TIMEOUT_SECONDS
+        )
         result = await asyncio.wait_for(
             graph.ainvoke(
-                {"messages": [HumanMessage(content=body.message)]},
+                {
+                    "messages": [HumanMessage(content=body.message)],
+                    # Same seed the real dispatch uses, so the Test panel
+                    # exercises the agent the chat surface will actually build.
+                    **seed_files(initial_files),
+                },
                 config={"configurable": {"thread_id": f"test-{uuid4()}"}},
             ),
             timeout=_TEST_TIMEOUT_SECONDS,

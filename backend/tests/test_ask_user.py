@@ -349,3 +349,137 @@ def _opts(n: int) -> list[dict[str, Any]]:
 
 def _q(question: str, n_options: int = 2) -> dict[str, Any]:
     return {"question": question, "options": _opts(n_options)}
+
+
+# ---------------------------------------------------------------------------
+# Pause semantics (P6.4)
+# ---------------------------------------------------------------------------
+
+
+def test_seen_set_survives_a_pause_but_not_completion() -> None:
+    """The dedup memo must outlive an interrupt, and only an interrupt.
+
+    `ask_user_context` cleared it in a `finally`, and the supervisor-level
+    `interrupt()` in invoke_subagent's pause loop raises straight through that
+    block — so the memo was wiped at every pause. On resume the replayed batch
+    looked brand new, which (a) fired a second `subagent_asked_user` timeline
+    event for the same request_id and (b) reset the one-batch-per-dispatch cap,
+    letting an agent ask again after every answer.
+    """
+    from langgraph.errors import GraphInterrupt
+
+    from harness.tools.ask_user import _seen_request_ids, ask_user_context
+
+    call_id = "call-pause-test"
+    _seen_request_ids.pop(call_id, None)
+
+    # Leg 1: the agent asks, then the dispatch pauses.
+    with pytest.raises(GraphInterrupt):
+        with ask_user_context(call_id=call_id, agent_name="a", agent_id="id"):
+            _seen_request_ids.setdefault(call_id, []).append("req-1")
+            raise GraphInterrupt(())
+
+    assert _seen_request_ids.get(call_id) == ["req-1"], (
+        "memo must survive the pause so the replayed batch is recognised"
+    )
+
+    # Leg 2: resumes, replays the same batch, then completes normally.
+    with ask_user_context(call_id=call_id, agent_name="a", agent_id="id"):
+        seen = _seen_request_ids.setdefault(call_id, [])
+        assert "req-1" in seen, "replayed batch should be recognised, not re-emitted"
+
+    assert call_id not in _seen_request_ids, "completion clears the memo"
+
+
+# ---------------------------------------------------------------------------
+# Sub-agent (helper) inheritance of ask_user — P9.2
+# ---------------------------------------------------------------------------
+
+
+def test_only_the_tool_inheriting_helper_gets_the_block() -> None:
+    """Asserts deepagents' inheritance contract, which is what breaks on a bump.
+
+    `spec.get("tools") if "tools" in spec else tools` (deepagents/graph.py:577):
+    a helper receives the parent's tools — `ask_user` among them — exactly when
+    its spec omits the `tools` key. So the block follows the same condition. If
+    deepagents changes that rule, this test is the thing that notices.
+    """
+    from harness.subagent_factory import _with_ask_user_guidance
+    from harness.tools.defaults import default_subagents
+
+    specs = [
+        {"name": "inherits", "system_prompt": "base"},
+        {"name": "own-tools", "system_prompt": "base", "tools": []},
+    ]
+    out = _with_ask_user_guidance(specs)
+
+    assert out[0]["system_prompt"].startswith("base\n\n## Asking for clarification")
+    assert out[1]["system_prompt"] == "base"
+    # New dicts — the caller's specs are never mutated in place.
+    assert specs[0]["system_prompt"] == "base"
+
+    inheriting = [s["name"] for s in default_subagents() if "tools" not in s]
+    assert inheriting == ["general-purpose"]
+
+
+def test_create_deep_agent_accepts_the_default_helper_specs() -> None:
+    """The defaults list feeds EVERY agent build, and `_compile` needs a DB.
+
+    Two things here rest on reading deepagents' source rather than on any
+    published contract: that a spec with no `tools` key inherits the parent's
+    (graph.py:577), and that supplying a `general-purpose` entry suppresses the
+    auto-added one (graph.py:600). If either changes, every dispatch breaks —
+    not just the helper — so this compiles the real thing with a fake model.
+    """
+    from deepagents import create_deep_agent
+    from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
+    from langchain_core.tools import tool
+
+    from harness.tools.defaults import default_subagents
+
+    @tool
+    def marker_tool(x: str) -> str:
+        """A tool only the parent declares."""
+        return x
+
+    graph = create_deep_agent(
+        tools=[marker_tool],
+        system_prompt="x",
+        model=GenericFakeChatModel(messages=iter([])),
+        subagents=default_subagents(),
+    )
+
+    task_tool = _tool_named(graph, "task")
+    listed = [
+        n
+        for n in ("general-purpose", "research-agent", "summarizer")
+        if f"- {n}:" in task_tool.description
+    ]
+    assert listed == ["general-purpose", "research-agent", "summarizer"]
+    # A failed suppression would leave two entries by that name.
+    assert task_tool.description.count("- general-purpose:") == 1
+
+    # And the point of the whole exercise: general-purpose alone carries the
+    # parent's tools. `marker_tool` stands in for ask_user, which cannot be
+    # used here because it would also be matched by name in the other helpers'
+    # built-in filesystem toolset.
+    by_helper = {
+        name: set(sub.nodes["tools"].bound.tools_by_name)
+        for name, sub in _subagent_graphs(task_tool).items()
+    }
+    assert "marker_tool" in by_helper["general-purpose"]
+    assert "marker_tool" not in by_helper["research-agent"]
+    assert "marker_tool" not in by_helper["summarizer"]
+
+
+def _tool_named(graph: Any, name: str) -> Any:
+    return graph.nodes["tools"].bound.tools_by_name[name]
+
+
+def _subagent_graphs(task_tool: Any) -> dict[str, Any]:
+    """The `task` tool closes over its {name: graph} map; there is no accessor."""
+    for cell in task_tool.func.__closure__ or ():
+        value = cell.cell_contents
+        if isinstance(value, dict) and "general-purpose" in value:
+            return value
+    raise AssertionError("subagent graph map not found on the task tool")

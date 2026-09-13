@@ -35,7 +35,11 @@ Resume payload (what the frontend sends via ``Command(resume=...)``):
 Per-question Skip renders as ``{"selected": ["__skip__"]}``.
 
 Batch cap: a subagent dispatch may emit at most ``ASK_USER_BATCH_CAP``
-*distinct* batches. Distinctness is hashed from the batch in emit order so
+*distinct* batches. The scope is the **dispatch**, i.e. one plan task — a
+three-task turn grants three budgets, one per specialist, and that is
+deliberate: three specialists legitimately have three independent
+clarifications. The prompts used to say "per turn", which named a scope the
+code never enforced. Distinctness is hashed from the batch in emit order so
 LangGraph's replay-from-checkpoint (which re-executes the function after
 ``interrupt(...)`` returns) doesn't double-count. Beyond the cap, the tool
 short-circuits and returns a directive to answer.
@@ -51,6 +55,7 @@ from contextlib import contextmanager
 from typing import Any, cast
 
 from langchain_core.tools import BaseTool, StructuredTool
+from langgraph.errors import GraphBubbleUp
 from langgraph.types import interrupt
 from pydantic import BaseModel, Field
 
@@ -58,7 +63,8 @@ from harness.logging_setup import get_logger
 
 log = get_logger(__name__)
 
-# One batch per dispatch. The per-batch question ceiling (3) is enforced by
+# One batch per dispatch — see the module docstring on why that is per *task*
+# and not per turn. The per-batch question ceiling (3) is enforced by
 # the args schema + _validate; together they keep the total question budget
 # per dispatch identical to ADR-0007's old hard cap of 3.
 ASK_USER_BATCH_CAP = 1
@@ -107,17 +113,39 @@ def ask_user_context(
     t_call = _call_id.set(call_id)
     t_name = _agent_name.set(agent_name)
     t_id = _agent_id.set(agent_id)
+    paused = False
     try:
         yield
+    except GraphBubbleUp:
+        # The dispatch PAUSED, it did not finish. Keep the seen-set so the
+        # replayed batch is recognised on resume.
+        #
+        # This used to clear unconditionally in the `finally`, and the
+        # supervisor-level `interrupt()` in `invoke_subagent`'s pause loop
+        # raises straight through this block — so the memo was wiped at every
+        # pause. Two consequences, both live:
+        #
+        #   1. On resume the replayed `_ask` looked brand new, so
+        #      `_emit_asked_event` fired a SECOND time for the same
+        #      request_id, drawing a duplicate question row in the Activity
+        #      Panel. Exactly what the "only emit on first-seen" comment in
+        #      `_ask` was written to prevent.
+        #   2. The one-batch-per-dispatch cap reset on every pause, so an
+        #      agent that asked, got an answer, and asked again was never
+        #      blocked — the prompt promises one batch, the code granted one
+        #      per leg.
+        paused = True
+        raise
     finally:
         _call_id.reset(t_call)
         _agent_name.reset(t_name)
         _agent_id.reset(t_id)
-        # Clear the per-dispatch counter so a future dispatch on the same
-        # call_id (rare; resume always re-enters under the same id) starts
-        # fresh. The seen-set is the safety net, not the source of truth —
-        # see _seen_request_ids docstring.
-        _seen_request_ids.pop(call_id, None)
+        # Clear the per-dispatch counter only when the dispatch is actually
+        # over, so a later dispatch reusing this call_id starts fresh. The
+        # seen-set is the safety net, not the source of truth — see the
+        # _seen_request_ids docstring.
+        if not paused:
+            _seen_request_ids.pop(call_id, None)
 
 
 # ---------------------------------------------------------------------------
@@ -267,19 +295,28 @@ Strict rules:
 - **Don't pad batches.** If only one question would meaningfully change
   your answer, ask one. Two related ones, ask two. Three is the ceiling,
   not the goal. Padding to fill the cap is a UX harm.
-- **One batch per turn.** You have one batch per dispatch. Use it well or
-  skip it.
+- **One batch per task.** You get one batch for the task you were given.
+  Use it well or skip it.
 - **Open-ended answers still go in prose.** Movie titles, names, anything
   from an unbounded set — ask in your final answer, not via `ask_user`,
   even alongside a chip batch.
-- **Prefer not asking.** If you can produce a reasonable response and
-  confirm in the answer, do that. Most users prefer a sharp draft to a
-  questionnaire.
-- **Be intelligent about *when* to ask.** Ask only if the user's request is
-  genuinely under-specified along an axis that would materially change the
-  output (genre vs. mood for a movie; severity vs. timing for a workout).
-  Don't ask things you can reasonably infer from the conversation so far,
-  from defaults, or from common sense.
+- **The task string decides whether you ask.** When it ends with the
+  marker `MISSING: <axis>, <axis>`, the router has flagged that the user
+  left out something load-bearing. That is a direct instruction: ask about
+  those axes. Do NOT invent a default, and do NOT hand back a confident
+  answer resting on an assumption the user never made.
+- **Ask about the flagged axes, not around them.** `MISSING: genre, mood`
+  means your questions cover genre and mood — not era, not runtime, not
+  whichever axis was easiest to make chips for.
+- **With no marker, use your own judgement — an absent marker is not
+  evidence the request is complete.** Nobody may have looked: when the user
+  is talking to you directly there is no router upstream to flag anything, so
+  the marker never appears no matter how under-specified the request is.
+  Ask when the request is genuinely missing an axis that would materially
+  change your output (genre vs. mood for a movie; goal vs. time for a
+  workout). Otherwise lean towards answering and stating your assumptions —
+  most users prefer a sharp draft to a questionnaire — and never ask for
+  something you can infer from the conversation, the task, or common sense.
 - **Coherence: options must actually answer the question.** Before sending,
   mentally check every question in the batch: *if a user picked exactly one
   (or several) of these chips, would that answer my question?* If not,
@@ -418,9 +455,9 @@ def build_ask_user_tool() -> BaseTool:
                 count=len(seen),
             )
             return (
-                "ask_user blocked: you've already used your one batch this "
-                "turn. Produce an answer with the information you have — do "
-                "not call ask_user again."
+                "ask_user blocked: you've already used your one batch for "
+                "this task. Produce an answer with the information you have — "
+                "do not call ask_user again."
             )
 
         payload: dict[str, Any] = {
@@ -469,10 +506,15 @@ def build_ask_user_tool() -> BaseTool:
             "2-6 answer options (labels ≤28 chars) covering ~80% of likely "
             "answers; keep allow_other=true so the user can type a custom "
             "answer. "
+            "CRITICAL #0 — when to ask: if your task string ends with a "
+            "`MISSING: <axis>, <axis>` marker, the user left that axis out and "
+            "you SHOULD ask about exactly those axes. No marker means nobody "
+            "checked — not that the request is complete — so judge for "
+            "yourself, leaning towards answering with assumptions stated. "
             "CRITICAL #1 — batch discipline: bundle 2-3 questions ONLY when "
             "all are chip-shaped, independent of each other's answers, and "
             "feed the same downstream decision. If only one question matters, "
-            "send one — never pad the batch. You get ONE batch per turn. "
+            "send one — never pad the batch. You get ONE batch per task. "
             "CRITICAL #2 — coherence: every option, when read as a reply to "
             "its question, must form a coherent answer. If the chips are on "
             "a different axis than the question (e.g. asking 'movies you "

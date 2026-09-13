@@ -30,6 +30,10 @@ from harness.supervisor import invalidate_supervisor
 log = get_logger(__name__)
 
 
+class _ModelNotFoundError(Exception):
+    """Internal signal: abort (and roll back) a PATCH whose row does not exist."""
+
+
 def _invalidate(user_id: str) -> None:
     model_registry.invalidate(user_id)
     invalidate_supervisor(user_id)
@@ -106,25 +110,35 @@ async def update_model(request: Request) -> Response:
     if not sets:
         return err("nothing to update", 400)
 
-    async with transaction() as conn:
-        # Only one default per owner — clear the others first when setting one.
-        if body.is_default:
-            await conn.execute(
-                text("UPDATE models SET is_default = FALSE WHERE owner_id = :u"),
-                {"u": user_id},
-            )
-        row = (
-            await conn.execute(
-                text(
-                    f"UPDATE models SET {', '.join(sets)} "
-                    "WHERE id = :id AND owner_id = :u "
-                    "RETURNING id::text AS id, provider, model, enabled, is_default, "
-                    "  deployment, base_url, (api_key_encrypted IS NOT NULL) AS has_key"
-                ),
-                params,
-            )
-        ).mappings().first()
-    if row is None:
+    # The not-found check MUST run inside the transaction. It used to sit after
+    # the `async with`, by which point the "clear every other default" UPDATE
+    # had already committed — so `PATCH /models/{unknown-id}` with
+    # {"is_default": true} wiped the owner's default model and *then* 404'd,
+    # leaving the install with no default at all. That breaks
+    # `default_provider_and_model`, which seeding, /generate and thread titling
+    # all depend on. Raising inside the block rolls the clear back with it.
+    try:
+        async with transaction() as conn:
+            # Only one default per owner — clear the others first when setting one.
+            if body.is_default:
+                await conn.execute(
+                    text("UPDATE models SET is_default = FALSE WHERE owner_id = :u"),
+                    {"u": user_id},
+                )
+            row = (
+                await conn.execute(
+                    text(
+                        f"UPDATE models SET {', '.join(sets)} "
+                        "WHERE id = :id AND owner_id = :u "
+                        "RETURNING id::text AS id, provider, model, enabled, is_default, "
+                        "  deployment, base_url, (api_key_encrypted IS NOT NULL) AS has_key"
+                    ),
+                    params,
+                )
+            ).mappings().first()
+            if row is None:
+                raise _ModelNotFoundError
+    except _ModelNotFoundError:
         return err("not found", 404)
     _invalidate(user_id)
     return ok(dict(row))

@@ -56,7 +56,7 @@ export default function AgentDetailPage({ params }: Props) {
         </div>
         {agent ? (
           <div className="right">
-            <Link href="/chat" className="rf-ghost-btn">Test in chat</Link>
+            <Link href={`/chat?agent=${id}`} className="rf-ghost-btn">Chat with this agent</Link>
             <button onClick={onDelete} className="rf-ghost-btn" style={{ color: "var(--err)", borderColor: "color-mix(in oklab, var(--err) 35%, var(--line))" }}>
               <Icons.Trash size={12} /> Delete
             </button>

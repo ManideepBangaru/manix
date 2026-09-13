@@ -231,6 +231,71 @@ async def default_provider_and_model(owner_id: str) -> tuple[str, str]:
 # ---------------------------------------------------------------------------
 
 
+# Generation parameters an agent config may set. Everything else is dropped.
+#
+# This is an allowlist, not a blocklist, because the sink is
+# ``init_chat_model(**kwargs)`` and the dangerous keys are the ones that
+# redirect *where the request goes*: ``base_url`` sends the decrypted provider
+# key to an arbitrary host, and ``api_key``/``default_headers``/``http_client``
+# are equally transport-shaping. A blocklist would need updating every time
+# LangChain adds a constructor kwarg; this fails closed instead.
+#
+# Reachable from ``POST /agents/test`` with no DB write, so a request body alone
+# used to be enough to exfiltrate a key.
+_ALLOWED_MODEL_PARAMS = frozenset(
+    {
+        # cross-provider generation controls
+        "temperature",
+        "max_tokens",
+        "max_output_tokens",
+        "top_p",
+        "top_k",
+        "frequency_penalty",
+        "presence_penalty",
+        "seed",
+        "stop",
+        "stop_sequences",
+        "max_retries",
+        "timeout",
+        # anthropic extended thinking
+        "thinking",
+        # openai reasoning + transport-shape the registry itself also sets
+        "reasoning_effort",
+        "use_responses_api",
+        # ollama
+        "num_ctx",
+        "num_predict",
+        "repeat_penalty",
+        "mirostat",
+        "mirostat_eta",
+        "mirostat_tau",
+    }
+)
+
+
+def sanitize_model_params(
+    params: dict[str, Any] | None, *, provider: str, model: str
+) -> dict[str, Any]:
+    """Drop any model_param that is not a known generation control.
+
+    Returns a new dict; logs (without values) whatever it removed so a user
+    whose setting silently stopped applying can find out why.
+    """
+    if not params:
+        return {}
+    kept = {k: v for k, v in params.items() if k in _ALLOWED_MODEL_PARAMS}
+    dropped = sorted(set(params) - set(kept))
+    if dropped:
+        log.warning(
+            "model_params.rejected",
+            provider=provider,
+            model=model,
+            dropped=dropped,
+            note="not a generation parameter; transport keys cannot be set per-agent",
+        )
+    return kept
+
+
 async def build_chat_model(
     owner_id: str,
     provider: str,
@@ -243,16 +308,32 @@ async def build_chat_model(
     local/cloud endpoints (and a cloud bearer key) are honoured. Falls back to
     provider-level defaults when no row matches (e.g. a stale agent config).
     """
-    kwargs: dict[str, Any] = dict(params or {})
+    kwargs: dict[str, Any] = sanitize_model_params(params, provider=provider, model=model)
     lc_provider = _LANGCHAIN_PROVIDER.get(provider, provider)
     row = await _enabled_row(owner_id, provider, model)
+    if row is None:
+        # ADR-0009 calls the catalog "hard-enforced", but enforcement was
+        # write-time only: agent create/edit and the test panel checked
+        # `is_enabled`, and nothing checked again at build time. On a miss the
+        # non-ollama branch below fell through to `provider_api_key`, i.e. the
+        # newest *any* keyed model for the provider — so disabling or deleting a
+        # model did not stop it. An agent kept running indefinitely on a sibling
+        # model's key, which is exactly what the catalog exists to prevent.
+        #
+        # Raising here is what makes the claim true. A stale agent config now
+        # fails its own build; `build_supervisor` isolates that per-agent so one
+        # bad config cannot take down the whole supervisor.
+        raise UnknownModelError(
+            f"model {model!r} (provider {provider!r}) is not enabled in the catalog "
+            f"for owner {owner_id!r} — enable it in Settings → Models & keys"
+        )
 
     if provider == "ollama":
         from harness.app_config import load_app_config
         from harness.provider_probe import OLLAMA_CLOUD_DEFAULT_URL
 
-        deployment = (row or {}).get("deployment") or "local"
-        base_url = (row or {}).get("base_url")
+        deployment = row.get("deployment") or "local"
+        base_url = row.get("base_url")
         if not base_url:
             base_url = (
                 OLLAMA_CLOUD_DEFAULT_URL
@@ -266,14 +347,14 @@ async def build_chat_model(
         kwargs.setdefault("num_ctx", _OLLAMA_DEFAULT_NUM_CTX)
         # A cloud endpoint may require a bearer token — pass it as a header
         # (langchain-ollama forwards client_kwargs to the httpx client).
-        enc = (row or {}).get("api_key_encrypted")
+        enc = row.get("api_key_encrypted")
         if enc:
             headers = {"Authorization": f"Bearer {decrypt(enc)}"}
             client_kwargs = dict(kwargs.get("client_kwargs") or {})
             client_kwargs.setdefault("headers", headers)
             kwargs["client_kwargs"] = client_kwargs
     else:
-        enc = (row or {}).get("api_key_encrypted")
+        enc = row.get("api_key_encrypted")
         key = SecretStr(decrypt(enc)) if enc else await provider_api_key(owner_id, provider)
         if key is not None:
             kwargs.setdefault(_KEY_KWARG.get(provider, _DEFAULT_KEY_KWARG), key.get_secret_value())
