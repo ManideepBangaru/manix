@@ -91,6 +91,9 @@ export function Chat({ threadId }: Props) {
   // picker locks as soon as the thread has a message.
   const [boundAgent, setBoundAgent] = useState<BoundAgent | null>(null);
   const [agents, setAgents] = useState<AgentOption[]>([]);
+  // The empty hero lists real agents, so it must not claim there are none
+  // during the fetch — that flashed on every new chat.
+  const [agentsLoaded, setAgentsLoaded] = useState(false);
 
   // "New chat" reset, driven by an event rather than by navigation.
   //
@@ -227,6 +230,7 @@ export function Chat({ threadId }: Props) {
           .filter((a) => a.subagent_enabled !== false)
           .map((a) => ({ id: a.id, name: a.name, description: a.description }));
         setAgents(opts);
+        setAgentsLoaded(true);
         // `/chat?agent=<id>` — the "Chat with this agent" entry point. Only
         // honoured on a thread that does not exist yet; an existing thread's
         // binding is whatever it was started with.
@@ -236,7 +240,9 @@ export function Chat({ threadId }: Props) {
         const match = opts.find((o) => o.id === wanted);
         if (match) setBoundAgent({ id: match.id, name: match.name });
       })
-      .catch(() => undefined);
+      .catch(() => {
+        if (!cancelled) setAgentsLoaded(true);
+      });
     return () => {
       cancelled = true;
     };
@@ -593,7 +599,14 @@ export function Chat({ threadId }: Props) {
         >
           <ConfigDriftBanner threadId={threadId} />
           {showInitialSkeleton ? <ThreadLoadingSkeleton /> : null}
-          {showEmpty ? <EmptyHero agent={boundAgent} /> : null}
+          {showEmpty ? (
+            <EmptyHero
+              agent={boundAgent}
+              agents={agents}
+              agentsLoaded={agentsLoaded}
+              onPick={setBoundAgent}
+            />
+          ) : null}
 
           {messages.map((m, i) => {
             const isUser = m.role === "user";

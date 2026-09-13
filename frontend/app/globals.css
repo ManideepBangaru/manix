@@ -981,6 +981,8 @@ kbd {
 .rf-suggest-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; max-width: 720px; width: 100%; margin: 0 auto; }
 .rf-suggest {
   display: flex; gap: 11px; align-items: flex-start;
+  /* Also rendered as <button> and <a> now — reset what those bring with them. */
+  width: 100%; font: inherit; color: inherit; text-decoration: none;
   padding: 12px 14px;
   background: var(--bg-elev);
   border: 1px solid var(--line-soft);

@@ -14,13 +14,29 @@ import { Icons } from "@/components/icons";
 import type { AskUserPayloadV1 } from "@/lib/control-plane";
 import type { BoundAgent } from "./Chat";
 
-export function EmptyHero({ agent }: { agent: BoundAgent | null }) {
-  const suggestions = [
-    { icon: Icons.Tool, title: "Trace a backend regression", sub: "Engineer reads the repo, follows the call graph, proposes a patch." },
-    { icon: Icons.Stack, title: "Query the warehouse", sub: "Analyst opens a read-only session, writes SQL, charts the result." },
-    { icon: Icons.Sparkle, title: "Research a topic with citations", sub: "Researcher does the deep web reads. You get a summary with footnotes." },
-    { icon: Icons.Paper, title: "Draft an internal doc", sub: "Writer turns your notes into a structured first draft with sections." },
-  ];
+/** Cycled so a list of agents still reads as four distinct cards, not a column
+ *  of the same glyph. Purely decorative — an agent has no icon of its own. */
+const SUGGEST_ICONS = [Icons.Tool, Icons.Stack, Icons.Sparkle, Icons.Paper];
+
+export function EmptyHero({
+  agent,
+  agents,
+  agentsLoaded,
+  onPick,
+}: {
+  agent: BoundAgent | null;
+  /** The owner's actual enabled agents, from `/agents`. */
+  agents: { id: string; name: string; description?: string }[];
+  /** False until `/agents` has answered — an empty list before that means
+   *  "not fetched yet", not "you have none". */
+  agentsLoaded: boolean;
+  /** Bind the composer to an agent. Omitted when the thread is already bound. */
+  onPick?: (next: { id: string; name: string }) => void;
+}) {
+  // When the thread is already bound, the only relevant agent is that one.
+  const shown = agent ? agents.filter((a) => a.id === agent.id) : agents;
+  const pickable = !agent && !!onPick;
+
   return (
     <div className="rf-empty">
       <div className="rf-empty-hero">
@@ -34,19 +50,67 @@ export function EmptyHero({ agent }: { agent: BoundAgent | null }) {
             : "The supervisor will pick a subagent and brief them. You stay in the loop and approve anything risky."}
         </p>
       </div>
-      <div className="rf-suggest-grid">
-        {suggestions.map((s) => (
-          <div key={s.title} className="rf-suggest">
-            <span className="rf-suggest-icon"><s.icon size={14} /></span>
+      {shown.length > 0 ? (
+        <div className="rf-suggest-grid">
+          {shown.map((a, i) => {
+            const Icon = SUGGEST_ICONS[i % SUGGEST_ICONS.length];
+            const body = (
+              <>
+                <span className="rf-suggest-icon"><Icon size={14} /></span>
+                <span>
+                  <span className="title">{a.name}</span>
+                  <div className="sub">
+                    {a.description?.trim() || "No description yet."}
+                  </div>
+                </span>
+              </>
+            );
+            // The card has always had `cursor: pointer` and a hover lift while
+            // being an inert <div> — the same promise-nothing affordance
+            // ADR-0014 found on the route chip. Clicking now does the obvious
+            // thing: bind the thread to that agent.
+            return pickable ? (
+              <button
+                key={a.id}
+                type="button"
+                className="rf-suggest"
+                onClick={() => onPick?.({ id: a.id, name: a.name })}
+                title={`Talk to ${a.name} directly`}
+              >
+                {body}
+              </button>
+            ) : (
+              <div key={a.id} className="rf-suggest" style={{ cursor: "default" }}>
+                {body}
+              </div>
+            );
+          })}
+        </div>
+      ) : agentsLoaded ? (
+        // First boot, or every agent disabled. The old copy advertised four
+        // agents that did not exist — an Engineer, an Analyst, a Researcher and
+        // a Writer — which is a worse first run than saying there are none.
+        <div className="rf-suggest-grid" style={{ gridTemplateColumns: "1fr" }}>
+          <a href="/agents" className="rf-suggest">
+            <span className="rf-suggest-icon"><Icons.Plus size={14} /></span>
             <span>
-              <span className="title">{s.title}</span>
-              <div className="sub">{s.sub}</div>
+              <span className="title">No agents yet</span>
+              <div className="sub">
+                Create one to get started — the supervisor has nobody to route to
+                until then.
+              </div>
             </span>
-          </div>
-        ))}
-      </div>
+          </a>
+        </div>
+      ) : null}
       <div className="rf-empty-foot">
-        <span>{agent ? `Direct to ${agent.name}` : "Manix routes to your subagents"}</span>
+        <span>
+          {agent
+            ? `Direct to ${agent.name}`
+            : shown.length > 0
+              ? `Manix routes to ${shown.length} subagent${shown.length === 1 ? "" : "s"}`
+              : "Manix routes to your subagents"}
+        </span>
         <span className="dotsep" />
         <span><kbd>⌘K</kbd> for everything</span>
       </div>

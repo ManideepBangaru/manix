@@ -2133,3 +2133,31 @@ Confirmed against the LangChain docs: Anthropic `thinking` blocks and OpenAI
 
 **Files.** `docs/adr/0015-reasoning-in-the-activity-panel.md` (new),
 `DEFERRED.md`.
+
+---
+
+### 2026-09-13 — Empty-chat suggestions come from the real agent list (tweak)
+
+`EmptyHero` advertised four hardcoded agents — an Engineer, an Analyst, a
+Researcher and a Writer — none of which exist in any install. On a first boot
+with an empty catalog it promised four specialists and routed to nobody.
+
+- The cards are now built from `/agents` (the same enabled-only list the route
+  chip uses): agent name as the title, its description underneath, "No
+  description yet." when it has none. The footer counts them.
+- **They are clickable now.** `.rf-suggest` has always had `cursor: pointer` and
+  a hover lift while being an inert `<div>` — the same promise-nothing
+  affordance [ADR-0014](docs/adr/0014-direct-to-agent-mode.md) found on the
+  route chip. Clicking binds the thread to that agent, through the existing
+  `onRouteChange`. Suppressed on an already-bound thread, which shows only its
+  own agent.
+- **Zero agents now says so**, with a link to `/agents`, instead of four
+  fictional ones.
+- `agentsLoaded` distinguishes "you have none" from "the fetch hasn't answered",
+  which otherwise flashed "No agents yet" on every new chat.
+
+**Files.** `frontend/components/chat/ChatChrome.tsx`,
+`frontend/components/chat/Chat.tsx`, `frontend/app/globals.css`,
+`frontend/components/chat/__tests__/EmptyHero.test.tsx` (new, 4 tests).
+
+**Classification.** Tweak — two components and a stylesheet, no schema change.
