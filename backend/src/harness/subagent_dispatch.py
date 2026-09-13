@@ -467,6 +467,18 @@ async def invoke_subagent(
             _record_ask(asks, payload, decision)
             values, pending = await _drive(Command(resume=decision))
 
+    # Says which of the three silences you are looking at: the flag never
+    # reached the build (no `reasoning_enabled` line at all), the provider
+    # declined (`reasoning_unsupported`), or the model answered without
+    # thinking (`blocks=0` here).
+    log.info(
+        "subagent.reasoning_captured",
+        agent=build.name,
+        call_id=call_id,
+        blocks=len(reasoning),
+        chars=sum(len(b) for b in reasoning),
+    )
+
     result: dict[str, Any] = values or {}
 
     msgs: list[BaseMessage] = result.get("messages", []) or []

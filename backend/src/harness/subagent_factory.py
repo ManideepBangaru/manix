@@ -524,7 +524,19 @@ async def _compile(cfg: dict[str, Any]) -> tuple[Any, dict[str, str]]:
     if cfg.get("reasoning_enabled"):
         raw_budget = cfg.get("reasoning_budget")
         budget = raw_budget if isinstance(raw_budget, int) else None
-        if not _apply_reasoning(model, cfg["provider"], budget):
+        if _apply_reasoning(model, cfg["provider"], budget):
+            # Logged on the success path too. Without it, "I turned it on and
+            # saw nothing" has no evidence either way: silence looked identical
+            # whether the flag never arrived, the provider declined, or the
+            # model simply returned no reasoning blocks.
+            log.info(
+                "subagent.reasoning_enabled",
+                agent=cfg["name"],
+                provider=cfg["provider"],
+                model=cfg["model"],
+                budget=budget,
+            )
+        else:
             log.warning(
                 "subagent.reasoning_unsupported",
                 agent=cfg["name"],
