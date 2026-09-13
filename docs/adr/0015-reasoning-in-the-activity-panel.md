@@ -1,7 +1,7 @@
 # ADR-0015 — Reasoning is durable panel content, not a live ticker
 
 **Date:** 2026-09-13
-**Status:** Proposed — awaiting sign-off
+**Status:** Accepted — spike resolved 2026-09-13, implementation in progress
 **Amends:** the "Reasoning Stream — per-agent opt-in extended thinking" plan in `DEFERRED.md`
 **Relates to:** [ADR-0001](0001-subagent-panel-narrates-how-not-what.md)
 
@@ -80,24 +80,42 @@ collapsed.
 The line to hold: if a future change finds itself putting `type: "text"` blocks
 into `activity_log`, that is answer text and ADR-0001 forbids it.
 
-## Open question that gates implementation
+## Spike result — resolved 2026-09-13
 
-**Does a `nostream`-tagged model's reasoning reach `_emit_message_chunk`?**
+**Does a `nostream`-tagged model's reasoning reach `_emit_message_chunk`?
+Yes.** The gate is open; capture stays where the ADR wanted it.
 
-`subagent_factory` tags every subagent model `nostream` so its tokens are
-excluded from the outer messages stream. `_emit_message_chunk` consumes the
-*nested* `build.graph.astream(..., stream_mode=["messages","values"])` inside
-`_drive`, and tool-call chips demonstrably work through that path — so chunks
-from a `nostream` model do arrive there. Whether reasoning blocks survive the
-same filter is not established, and no amount of code reading settles it.
+The tag turns out to act in one place only, and it is not the one that matters
+here (`langgraph/pregel/_messages.py`):
 
-**This is a one-hour spike, and it must run before any schema work**: enable
-`thinking` on one Anthropic model, dispatch through a real subagent, and log
-whether `content_blocks` of type `"reasoning"` appear on chunks in
-`_emit_message_chunk`. If they do not, capture moves to the returned messages
-in `invoke_subagent` (which has the complete `AIMessage` objects and their
-`content_blocks`) instead of the stream — a smaller change, and one that suits
-a store-not-stream design anyway.
+- **Model-level callbacks are gated.** `on_chat_model_start` refuses to register
+  the run when `nostream` is on the tags, so `on_llm_new_token` and `on_llm_end`
+  both no-op. That is what kills token-by-token streaming — ADR-0001's
+  invariant, intact.
+- **`on_chain_end` is not gated.** When the *node* finishes it emits every
+  `BaseMessage` in the node's state update, with no `nostream` check anywhere in
+  that path. The complete final `AIMessage` therefore lands on the messages
+  channel exactly once, carrying both its `tool_calls` and its `content_blocks`.
+
+Verified end to end against the installed LangGraph, including that LangChain
+normalises Anthropic's `{"type": "thinking"}` into a standard `reasoning`
+content block. Kept as `backend/tests/test_nostream_reasoning_reach.py` so a
+LangGraph upgrade that adds a `nostream` check to `on_chain_end` fails loudly
+rather than silently emptying the panel.
+
+**Two consequences.**
+
+1. `_emit_message_chunk` sees **whole messages, never deltas**. This also
+   explains the existing tool chips: they arrive one event per node completion,
+   not per token — they were never really "live" in the token sense.
+2. There is therefore **no watch-it-think ticker available**, and none is
+   wanted. Reasoning arrives already finished, which is exactly the shape a
+   store-not-stream design consumes. The fallback plan (move capture to the
+   messages `invoke_subagent` returns) is unnecessary.
+
+The capture point is `_emit_message_chunk`, accumulating into a list that
+`invoke_subagent` returns — the same shape the `ask_user` exchange already uses,
+so the two durable side-channels stay symmetrical.
 
 ## Consequences
 
