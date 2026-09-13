@@ -362,7 +362,7 @@ async def invoke_subagent(
     # answer: does anything actually reach the live path? Three things can be
     # false independently — no writer, no message payloads, no events emitted —
     # and they look identical from the UI.
-    stream_counts = {"messages": 0, "tool_events": 0, "reasoning_events": 0}
+    stream_counts = {"messages": 0, "values": 0, "tool_events": 0, "reasoning_events": 0}
     # The ask_user exchanges this dispatch resolved, in order. Returned so the
     # node can persist them: the live custom events are the only other record
     # and they die with the browser session.
@@ -396,7 +396,30 @@ async def invoke_subagent(
                         live_reasoning, seen_reasoning_ids,
                     )
                 elif mode == "values" and isinstance(payload, dict):
-                    final_state = payload
+                    state_payload: dict[str, Any] = cast("dict[str, Any]", payload)
+                    final_state = state_payload
+                    stream_counts["values"] += 1
+                    # Live narration is driven off `values`, not `messages`.
+                    #
+                    # In production the `messages` channel yields nothing from
+                    # this nested stream — measured, `messages=0`, with a
+                    # working writer — and four spikes (bare, nested one and
+                    # two deep, with our checkpoint_ns, and called from inside
+                    # a node) all failed to reproduce it. Rather than keep
+                    # hunting, narrate from the channel that demonstrably
+                    # arrives: `final_state` is built from it, and the answer
+                    # has always worked.
+                    #
+                    # `values` is the whole subagent state after each superstep,
+                    # so this is a full re-scan each time, not a delta — which
+                    # is why both emitters below are idempotent and cumulative.
+                    stream_counts["tool_events"] += _emit_tool_calls_from_state(
+                        writer, state_payload, build, call_id, seen_tool_call_ids
+                    )
+                    stream_counts["reasoning_events"] += _emit_reasoning_from_state(
+                        writer, state_payload, build, call_id,
+                        live_reasoning, seen_reasoning_ids,
+                    )
         except GraphInterrupt:
             # The subagent paused; authoritative payload + state come from
             # aget_state below. Do NOT let this escape as a node error.
@@ -617,6 +640,113 @@ def _now_iso_dispatch() -> str:
     from datetime import UTC, datetime
 
     return datetime.now(UTC).isoformat()
+
+
+def _state_messages(payload: dict[str, Any]) -> list[Any]:
+    raw: Any = payload.get("messages")
+    return cast("list[Any]", raw) if isinstance(raw, list) else []
+
+
+def _emit_tool_calls_from_state(
+    writer: Any,
+    payload: dict[str, Any],
+    build: SubagentBuild,
+    call_id: str,
+    seen_tool_call_ids: set[str],
+) -> int:
+    """Emit `subagent_tool_call` for calls not yet announced.
+
+    Re-scans the whole message list each superstep; `seen_tool_call_ids` is what
+    makes that idempotent, and it was already there for the old stream path.
+    """
+    if writer is None:
+        return 0
+    emitted = 0
+    for m in _state_messages(payload):
+        raw_calls: Any = getattr(m, "tool_calls", None) or []
+        if not isinstance(raw_calls, list):
+            continue
+        for tc_any in cast("list[Any]", raw_calls):
+            if not isinstance(tc_any, dict):
+                continue
+            tc: dict[str, Any] = cast("dict[str, Any]", tc_any)
+            name_any: Any = tc.get("name")
+            if not isinstance(name_any, str) or not name_any:
+                continue
+            id_any: Any = tc.get("id")
+            tc_id = id_any if isinstance(id_any, str) else None
+            if tc_id:
+                if tc_id in seen_tool_call_ids:
+                    continue
+                seen_tool_call_ids.add(tc_id)
+            try:
+                writer(
+                    {
+                        "kind": "subagent_tool_call",
+                        "call_id": call_id,
+                        "agent_name": build.name,
+                        "agent_id": build.id,
+                        "tool_call_id": tc_id,
+                        "tool_name": name_any,
+                        "args": tc.get("args"),
+                    }
+                )
+                emitted += 1
+            except Exception:  # pragma: no cover - defensive
+                pass
+    return emitted
+
+
+def _emit_reasoning_from_state(
+    writer: Any,
+    payload: dict[str, Any],
+    build: SubagentBuild,
+    call_id: str,
+    acc: list[str],
+    seen_ids: set[str],
+) -> int:
+    """Emit the cumulative reasoning whenever a superstep added more.
+
+    Deduped on message id so the re-scan cannot re-add a thought, and silent
+    when nothing new arrived so a long tool loop does not push an identical
+    event every superstep.
+    """
+    if writer is None:
+        return 0
+    grew = False
+    for m in _state_messages(payload):
+        mid_any: Any = getattr(m, "id", None)
+        mid = mid_any if isinstance(mid_any, str) else None
+        if mid is not None and mid in seen_ids:
+            continue
+        blocks, _ = _reasoning_from_messages([cast("BaseMessage", m)])
+        if not blocks:
+            continue
+        if mid is not None:
+            seen_ids.add(mid)
+        for text_val in blocks:
+            used = sum(len(t) for t in acc)
+            if used >= _REASONING_CAP_CHARS:
+                break
+            room = _REASONING_CAP_CHARS - used
+            acc.append(text_val[:room] + "…" if len(text_val) > room else text_val)
+            grew = True
+    if not grew:
+        return 0
+    try:
+        writer(
+            {
+                "kind": "subagent_reasoning",
+                "ts": _now_iso_dispatch(),
+                "call_id": call_id,
+                "agent_name": build.name,
+                "agent_id": build.id,
+                "blocks": list(acc),
+            }
+        )
+        return 1
+    except Exception:  # pragma: no cover - defensive
+        return 0
 
 
 def _reasoning_from_messages(

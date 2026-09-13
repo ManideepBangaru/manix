@@ -2663,3 +2663,39 @@ counts rather than inferences.
 **Files.** `backend/src/harness/subagent_dispatch.py`.
 
 **Classification.** Tweak — diagnostics only, no behaviour change.
+
+---
+
+### 2026-09-13 — Live narration moves to the `values` channel
+
+Measurement finally pinned the live path down: `writer_available=true`,
+**`messages=0`**. The custom-event writer was never the problem — the nested
+`build.graph.astream` yields no `messages`-mode events in production at all,
+which is why live tool chips never worked either, long before reasoning existed.
+
+**Four spikes failed to reproduce it**: a bare graph, a one-level and a
+two-level nest, the real `create_deep_agent`, that same agent with our
+`checkpoint_ns` set, and that same call made from *inside* an outer graph's
+node. All yielded messages normally. The production behaviour is still
+unexplained, and two previous attempts to explain it from source were both
+wrong.
+
+So stop hunting and narrate from a channel that demonstrably arrives.
+`final_state` is built from `values`, and the answer has always worked — so
+`values` is reaching us. `_emit_tool_calls_from_state` and
+`_emit_reasoning_from_state` now run on each `values` payload.
+
+`values` is the **whole** subagent state each superstep, not a delta, so both
+emitters are full re-scans and must be idempotent — `seen_tool_call_ids` (which
+already existed for the old path) and a seen-message-id set do that, and the
+reasoning emitter stays silent when a superstep added nothing so a long tool
+loop does not push an identical event every step.
+
+The `messages`-mode emitters are left in place and still counted. If that
+channel ever starts delivering, the events are identical and deduped by the
+same sets.
+
+**Files.** `backend/src/harness/subagent_dispatch.py`,
+`backend/tests/test_nostream_reasoning_reach.py` (+4 tests).
+
+**Classification.** Tweak — same events, different source channel.

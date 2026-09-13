@@ -388,3 +388,105 @@ def test_live_emission_is_silent_when_there_is_no_reasoning() -> None:
         set(),
     )
     assert sent == []
+
+
+# ---------------------------------------------------------------------------
+# Live narration off the `values` channel
+#
+# The `messages` channel yields nothing from the nested stream in production
+# (measured: writer present, `messages=0`), and four spikes failed to reproduce
+# it. `values` demonstrably arrives — the final answer is built from it — so
+# the live path reads that instead. `values` is the whole state each superstep,
+# so every emitter here is a full re-scan and must be idempotent.
+# ---------------------------------------------------------------------------
+
+
+def _build() -> Any:
+    from harness.subagent_factory import SubagentBuild
+
+    return SubagentBuild(
+        id="a1", owner_id="me", name="agent", description="", graph=None, version=1
+    )
+
+
+def test_tool_calls_are_announced_once_across_supersteps() -> None:
+    from harness.subagent_dispatch import _emit_tool_calls_from_state
+
+    sent: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    first = AIMessage(id="ai-1", content="", tool_calls=[
+        {"name": "web_search", "args": {"q": "a"}, "id": "tc-1"},
+    ])
+    second = AIMessage(id="ai-2", content="", tool_calls=[
+        {"name": "web_search", "args": {"q": "b"}, "id": "tc-2"},
+    ])
+
+    # Superstep 1 carries one call; superstep 2 carries BOTH, because `values`
+    # is cumulative state. The second scan must announce only the new one.
+    _emit_tool_calls_from_state(sent.append, {"messages": [first]}, _build(), "c1", seen)
+    _emit_tool_calls_from_state(
+        sent.append, {"messages": [first, second]}, _build(), "c1", seen
+    )
+
+    assert [e["tool_call_id"] for e in sent] == ["tc-1", "tc-2"]
+
+
+def test_reasoning_is_silent_when_a_superstep_adds_nothing() -> None:
+    """A long tool loop re-delivers the same state repeatedly; pushing an
+    identical event each time would be pure noise on the wire."""
+    from harness.subagent_dispatch import _emit_reasoning_from_state
+
+    sent: list[dict[str, Any]] = []
+    acc: list[str] = []
+    seen: set[str] = set()
+    msg = AIMessage(
+        id="ai-1",
+        content=[{"type": "thinking", "thinking": "Only thought.", "signature": "s"}],
+        response_metadata={"model_provider": "anthropic"},
+    )
+    state = {"messages": [msg]}
+
+    _emit_reasoning_from_state(sent.append, state, _build(), "c1", acc, seen)
+    _emit_reasoning_from_state(sent.append, state, _build(), "c1", acc, seen)
+    _emit_reasoning_from_state(sent.append, state, _build(), "c1", acc, seen)
+
+    assert len(sent) == 1
+    assert acc == ["Only thought."]
+
+
+def test_reasoning_grows_cumulatively_as_supersteps_add_thoughts() -> None:
+    from harness.subagent_dispatch import _emit_reasoning_from_state
+
+    sent: list[dict[str, Any]] = []
+    acc: list[str] = []
+    seen: set[str] = set()
+
+    def think(i: int, text: str) -> AIMessage:
+        return AIMessage(
+            id=f"ai-{i}",
+            content=[{"type": "thinking", "thinking": text, "signature": "s"}],
+            response_metadata={"model_provider": "anthropic"},
+        )
+
+    one, two = think(1, "First."), think(2, "Second.")
+    _emit_reasoning_from_state(sent.append, {"messages": [one]}, _build(), "c1", acc, seen)
+    _emit_reasoning_from_state(
+        sent.append, {"messages": [one, two]}, _build(), "c1", acc, seen
+    )
+
+    assert [e["blocks"] for e in sent] == [["First."], ["First.", "Second."]]
+
+
+def test_state_scan_tolerates_a_missing_or_odd_messages_key() -> None:
+    from harness.subagent_dispatch import (
+        _emit_reasoning_from_state,
+        _emit_tool_calls_from_state,
+    )
+
+    for state in ({}, {"messages": None}, {"messages": "not a list"}):
+        assert _emit_tool_calls_from_state(
+            lambda _e: None, state, _build(), "c1", set()  # type: ignore[arg-type]
+        ) == 0
+        assert _emit_reasoning_from_state(
+            lambda _e: None, state, _build(), "c1", [], set()  # type: ignore[arg-type]
+        ) == 0
