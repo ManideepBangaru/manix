@@ -1,6 +1,6 @@
 "use client";
 
-import { useRef, useState, type FormEvent, type KeyboardEvent } from "react";
+import { useEffect, useRef, useState, type FormEvent, type KeyboardEvent } from "react";
 import { Icons } from "@/components/icons";
 import { RouteChip, type RouteOption } from "./RouteChip";
 
@@ -30,6 +30,16 @@ export function Composer({
 }: Props) {
   const [value, setValue] = useState("");
   const ref = useRef<HTMLTextAreaElement>(null);
+  const wasDisabled = useRef(false);
+
+  // A disabled <textarea> is blurred by the browser, so the caret was gone the
+  // moment a run started and never came back — you had to click the box again
+  // to type the next message. Refocus on the disabled -> enabled edge only:
+  // focusing on mount would pop the soft keyboard every time the PWA opens.
+  useEffect(() => {
+    if (wasDisabled.current && !disabled) ref.current?.focus();
+    wasDisabled.current = !!disabled;
+  }, [disabled]);
 
   function grow() {
     const el = ref.current;

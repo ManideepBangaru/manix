@@ -504,7 +504,10 @@ function ChatsPanel({ activeId }: { activeId?: string }) {
       toast("Thread deleted");
       setConfirmingId(null);
       window.dispatchEvent(new CustomEvent("harness:thread-deleted", { detail: id }));
-      if (activeId === id) router.push("/chat");
+      if (activeId === id) {
+        window.dispatchEvent(new CustomEvent("harness:new-chat"));
+        router.push("/chat");
+      }
     } catch (e) {
       toast(String(e), "err");
     } finally {
@@ -519,7 +522,15 @@ function ChatsPanel({ activeId }: { activeId?: string }) {
           <h2>Chats</h2>
           <span className="sub">{threads ? `${threads.length} thread${threads.length === 1 ? "" : "s"}` : "Loading…"}</span>
         </div>
-        <Link href="/chat" className="rf-new-btn" title="New thread">
+        <Link
+          href="/chat"
+          className="rf-new-btn"
+          title="New thread"
+          // The href alone is a no-op when the open thread got its URL from
+          // `history.replaceState` — Chat is still mounted under the `/chat`
+          // segment, so there is nothing for the router to change.
+          onClick={() => window.dispatchEvent(new CustomEvent("harness:new-chat"))}
+        >
           <Icons.Plus size={12} /> New
         </Link>
       </div>

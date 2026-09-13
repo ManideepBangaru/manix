@@ -92,7 +92,7 @@ export function CommandPalette({ open, onClose }: { open: boolean; onClose: () =
     out.push({
       label: "Actions",
       items: [
-        { key: "new-chat", name: "New chat", sub: "Start a fresh thread", icon: <Icons.Plus size={12} />, kbd: ["⌘", "N"], onPick: () => router.push("/chat") },
+        { key: "new-chat", name: "New chat", sub: "Start a fresh thread", icon: <Icons.Plus size={12} />, kbd: ["⌘", "N"], onPick: () => { window.dispatchEvent(new CustomEvent("harness:new-chat")); router.push("/chat"); } },
         { key: "new-agent", name: "New agent", sub: "Configure a subagent", icon: <Icons.Agent size={12} />, onPick: () => router.push("/agents/new") },
         { key: "new-skill", name: "New skill", sub: "Bundle of files + prompt", icon: <Icons.Skill size={12} />, onPick: () => router.push("/skills/new") },
         {

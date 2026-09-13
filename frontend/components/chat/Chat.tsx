@@ -92,6 +92,41 @@ export function Chat({ threadId }: Props) {
   const [boundAgent, setBoundAgent] = useState<BoundAgent | null>(null);
   const [agents, setAgents] = useState<AgentOption[]>([]);
 
+  // "New chat" reset, driven by an event rather than by navigation.
+  //
+  // A brand-new thread gets its URL via `history.replaceState` below, which
+  // rewrites the address bar without telling the Next router — the rendered
+  // tree is still `app/chat/page.tsx`. So a <Link href="/chat"> click from
+  // there resolves to the segment we are already on and changes nothing,
+  // which is why New only worked after visiting some other thread first.
+  // Every "start a fresh thread" affordance dispatches this instead.
+  const [freshKey, setFreshKey] = useState(0);
+  useEffect(() => {
+    function onNew() {
+      // On a genuine `/chat/[threadId]` route the Link/router.push is a real
+      // segment change and does the work — and rewriting history here would
+      // eat the back-button entry for the thread being read. Only the
+      // replaceState'd case needs handling, and there the entry we overwrite
+      // is the `/chat` one we put there ourselves.
+      if (threadId) return;
+      if (typeof window !== "undefined" && window.location.pathname !== "/chat") {
+        window.history.replaceState(null, "", "/chat");
+      }
+      liveThreadIdRef.current = undefined;
+      // Detaching `useStream` from the thread is what empties the transcript:
+      // the SDK calls `stream.clear()` on any threadId change, undefined
+      // included.
+      setActiveThreadId(undefined);
+      setHasRendered(false);
+      setBoundAgent(null);
+      setFreshKey((n) => n + 1);
+    }
+    window.addEventListener("harness:new-chat", onNew);
+    return () => window.removeEventListener("harness:new-chat", onNew);
+    // Chat is never remounted on thread navigation, so `threadId` in the
+    // handler's closure is only fresh if the listener is re-bound with it.
+  }, [threadId]);
+
   // Activity stream — owns its own custom-event accumulator. The hook
   // returns a stable `pushCustomEvent` callback we forward via a ref so the
   // `useStream` constructor only needs to capture a stable shim.
@@ -522,7 +557,7 @@ export function Chat({ threadId }: Props) {
             not an alert, and assertive would interrupt whatever is being read.
             `relevant="additions"` keeps re-renders of existing bubbles quiet. */}
         <div
-          key={threadId ?? "new"}
+          key={`${threadId ?? "new"}:${freshKey}`}
           className="fade-in rf-chat-inner"
           role="log"
           aria-live="polite"

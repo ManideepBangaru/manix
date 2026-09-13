@@ -15,6 +15,9 @@ import path from "node:path";
  * `// @vitest-environment jsdom` at the top of the file.
  */
 export default defineConfig({
+  // The app relies on Next's automatic JSX runtime; vitest's esbuild defaults
+  // to the classic one, which needs React in scope in every .tsx test file.
+  esbuild: { jsx: "automatic" },
   test: {
     environment: "node",
     globals: false,

@@ -1883,3 +1883,42 @@ Locked invariants preserved: agents remain plain `agent_configs` rows (the seed 
 **Classification.** Tweak — one additive module, one additive endpoint field, one form default. No migration, no topology change.
 
 **Deferred (still relevant).** The seed re-appears if the user deletes every agent while `HARNESS_AUTOSEED_AGENT` stays `true` (documented, memory-server parity). A richer first-run wizard (guided key status → create-agent flow in the UI) remains the fuller fix per the self-setup evaluation.
+
+---
+
+### 2026-09-13 — Composer refocus + working "New chat" (tweak)
+
+Two chat-shell defects, both one root cause each.
+
+1. **Caret lost after every answer.** The composer `<textarea>` is `disabled`
+   while a run streams, and a disabled element is blurred by the browser — it
+   was never refocused, so the next message needed a click first.
+   `Composer.tsx` now refocuses on the `disabled → enabled` edge only (a
+   mount-time focus would pop the soft keyboard on the PWA).
+
+2. **"New chat" did nothing while a thread was open.** A brand-new thread takes
+   its URL from `window.history.replaceState` in `Chat.onThreadId`, which
+   rewrites the address bar without moving the Next router — the rendered tree
+   is still `app/chat/page.tsx`. A `<Link href="/chat">` click therefore
+   resolved to the segment already mounted and changed nothing, which is why it
+   only worked after first opening some other thread. Fixed with a
+   `harness:new-chat` window event (same pattern as `harness:thread-created` /
+   `harness:thread-deleted`): `Chat` listens and detaches `useStream` by
+   clearing `activeThreadId` — the SDK's own `stream.clear()` on any threadId
+   change, `undefined` included, is what empties the transcript (`StreamManager.clear`
+   also aborts the in-flight reader, so a mid-run New chat cannot leak tokens
+   into the empty transcript; the server-side run is left to finish, exactly as
+   it is when you navigate to another thread). The handler no-ops on a real
+   `/chat/[threadId]` route — there the Link is a genuine segment change, and
+   rewriting history would eat the back-button entry. `router.replace` was
+   rejected for the replaceState path: it would flip the route segment mid-run
+   and remount `Chat`.
+
+**Files.** `frontend/components/chat/Composer.tsx`,
+`frontend/components/chat/Chat.tsx`,
+`frontend/components/admin/AdminShell.tsx` (New button + the same stale-tree
+no-op on deleting the active thread), `frontend/components/admin/CommandPalette.tsx`,
+`frontend/vitest.config.ts` (automatic JSX runtime, so `.tsx` tests work),
+`frontend/components/chat/__tests__/Composer.test.tsx` (new).
+
+**Classification.** Tweak — no schema change, no topology change.
