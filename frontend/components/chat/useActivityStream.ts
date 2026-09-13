@@ -236,6 +236,7 @@ function isActivityLogEntry(x: unknown): x is ActivityLogEntry {
     case "stage_finished":
     case "subagent_started":
     case "subagent_finished":
+    case "subagent_asked_user":
     case "chitchat_replied":
     case "final_emitted":
       return true;

@@ -2043,3 +2043,56 @@ the backend, not in a frontend salvage of a deliberately lossy projection.
 
 **Classification.** Tweak — frontend only, reading fields already streamed. No
 schema change, no backend change.
+
+---
+
+### 2026-09-13 — The ask_user exchange becomes durable (refactor)
+
+The Activity Panel showed a past turn's rationale, agents, briefs, timings and
+tool names — all durable in `activity_log` — but an ask read as "a specialist
+paused to ask something", with neither the questions nor the answers. Both
+existed only in live custom events, which die with the browser session.
+
+**Why the transcript cannot carry it.** DEFERRED.md's original plan for this
+assumed it could. ADR-0001's slimming made that untrue: `_project_message`
+strips message content (the answers) and `_cap_args` caps tool args at 200
+chars, which an `ask_user` payload always exceeds (the questions). A
+frontend-only attempt produced an ask with zero questions, rendered as an empty
+bordered box.
+
+**What shipped.** A durable `subagent_asked_user` entry in `activity_log`:
+
+- `invoke_subagent` collects each resolved exchange at the HITL bridge
+  (`_record_ask`). Gated on `payload["type"] == "ask_user"` — a tool approval is
+  not a question with an answer. Deduped on `request_id`, because the node
+  re-runs from the top on every resume leg and a replayed `interrupt()` returns
+  its cached decision without pausing.
+- `_dispatch_return` writes them between `subagent_started` and
+  `subagent_finished`, so the frontend reducer sees them in causal order and the
+  row already exists.
+- `normalise_answer_entries` was lifted out of `_emit_responded_event` and is
+  now shared by the live event and the durable entry — the two must agree on
+  what "picked nothing" looks like, and a second copy is how they stop agreeing.
+- `answers: None` (not `[]`) when the resume payload was not an answer set at
+  all, kept distinct from "answered nothing".
+- Frontend: `SubagentAskedUserEntry` joins the `ActivityLogEntry` union, the
+  reducer builds `SubagentRow.asks` from it, and the live overlay dedupes
+  against it on `request_id`. `isActivityLogEntry` had to learn the new kind or
+  the entry was filtered out before reaching the reducer.
+
+**Not done, deliberately.** The answers are *not* also appended to
+`SupervisorState.messages` as a synthetic HumanMessage. That was the other
+candidate; it would break the documented "only `chitchat` and `emit_final`
+append here" invariant and change the next turn's router input. Held as a
+separate product decision.
+
+**Files.** `backend/src/harness/subagent_dispatch.py`,
+`backend/src/harness/supervisor.py`, `backend/src/harness/models.py`,
+`backend/src/harness/tools/ask_user.py`, `backend/tests/test_ask_user.py`
+(+4 tests), `frontend/components/chat/activityReducer.ts`,
+`frontend/components/chat/useActivityStream.ts`,
+`frontend/components/chat/__tests__/activityReducer.test.ts` (+2 tests),
+`DEFERRED.md`.
+
+**Classification.** Refactor — four backend modules and two frontend ones, one
+additive event kind on an existing append-only channel. No migration.

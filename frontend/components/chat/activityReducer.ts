@@ -104,12 +104,34 @@ export type FinalEmittedEntry = {
   source_agents: string[];
 };
 
+/**
+ * A resolved ask_user batch, durable in `activity_log`.
+ *
+ * Written once per batch by `_dispatch_return`, carrying both halves. The live
+ * custom events below carry the same exchange but die with the browser
+ * session; this is what makes a turn you scroll back to tomorrow still show
+ * what was asked and what you picked.
+ */
+export type SubagentAskedUserEntry = {
+  kind: "subagent_asked_user";
+  ts: string;
+  call_id: string;
+  agent_name: string;
+  agent_id: string;
+  request_id: string;
+  questions: AskUserQuestion[];
+  /** `null` when the resume payload was not an answer set at all — distinct
+   *  from `[]`, which means the person answered nothing. */
+  answers: AskUserAnswer[] | null;
+};
+
 export type ActivityLogEntry =
   | RouterDecidedEntry
   | StageStartedEntry
   | StageFinishedEntry
   | SubagentStartedEntry
   | SubagentFinishedEntry
+  | SubagentAskedUserEntry
   | ChitchatRepliedEntry
   | FinalEmittedEntry;
 
@@ -345,6 +367,21 @@ export function reduceActivity(
           current.subagentOrder.push(entry.call_id);
         }
         current.subagentsByCallId.set(entry.call_id, row);
+        break;
+      }
+      case "subagent_asked_user": {
+        // The durable record of one resolved ask. Written between start and
+        // finish, so the row already exists. Deduped on `request_id` against
+        // the live overlay, which carries the same exchange during the run.
+        const row = current.subagentsByCallId.get(entry.call_id);
+        if (row && !row.asks.some((a) => a.requestId === entry.request_id)) {
+          row.asks.push({
+            requestId: entry.request_id,
+            questions: entry.questions ?? [],
+            answers: entry.answers ?? null,
+            answered: true,
+          });
+        }
         break;
       }
       case "subagent_finished": {

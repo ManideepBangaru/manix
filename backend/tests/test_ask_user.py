@@ -483,3 +483,69 @@ def _subagent_graphs(task_tool: Any) -> dict[str, Any]:
         if isinstance(value, dict) and "general-purpose" in value:
             return value
     raise AssertionError("subagent graph map not found on the task tool")
+
+
+# ---------------------------------------------------------------------------
+# Durable ask capture (the record that outlives the browser session)
+# ---------------------------------------------------------------------------
+
+
+def _ask_payload() -> dict[str, object]:
+    return {
+        "type": "ask_user",
+        "request_id": "r1",
+        "agent": "movies-agent",
+        "agent_id": "a1",
+        "questions": [
+            {
+                "question": "genre?",
+                "options": [{"id": "a", "label": "Comedy", "value": "comedy"}],
+                "allow_other": False,
+                "multi_select": False,
+            }
+        ],
+        "rationale": "needs taste",
+    }
+
+
+def test_record_ask_captures_both_halves() -> None:
+    from harness.subagent_dispatch import _record_ask
+
+    asks: list[dict[str, object]] = []
+    _record_ask(asks, _ask_payload(), {"answers": [{"selected": ["a"]}]})
+
+    assert len(asks) == 1
+    assert asks[0]["request_id"] == "r1"
+    assert asks[0]["answers"] == [{"selected": ["a"]}]
+
+
+def test_record_ask_ignores_tool_approval() -> None:
+    """An approval is not a question with an answer."""
+    from harness.subagent_dispatch import _record_ask
+
+    asks: list[dict[str, object]] = []
+    _record_ask(asks, {"type": "tool_approval", "tool_name": "rm"}, {"approved": True})
+    assert asks == []
+
+
+def test_record_ask_is_replay_safe() -> None:
+    """The node re-runs from the top on every resume leg, so this is reached
+    once per leg — the same batch must not be recorded twice."""
+    from harness.subagent_dispatch import _record_ask
+
+    asks: list[dict[str, object]] = []
+    for _ in range(3):
+        _record_ask(asks, _ask_payload(), {"answers": [{"selected": ["a"]}]})
+    assert len(asks) == 1
+
+
+def test_record_ask_distinguishes_no_answers_from_answered_nothing() -> None:
+    from harness.subagent_dispatch import _record_ask
+
+    skipped: list[dict[str, object]] = []
+    _record_ask(skipped, _ask_payload(), {"answers": [{"selected": ["__skip__"]}]})
+    assert skipped[0]["answers"] == [{"selected": ["__skip__"]}]
+
+    junk: list[dict[str, object]] = []
+    _record_ask(junk, _ask_payload(), "not an answer payload")
+    assert junk[0]["answers"] is None

@@ -918,3 +918,102 @@ describe("asks survive the turn closing", () => {
     expect(row.asks[0].answered).toBe(true);
   });
 });
+
+describe("durable asks", () => {
+  it("renders the Q&A of a past turn with no live events at all", () => {
+    // The whole point: reload tomorrow, the events are gone, the panel still
+    // shows what was asked and what was picked.
+    const t = reduceActivity(
+      [
+        { kind: "router_decided", ts: ts(0), mode: "delegate", rationale: "r" },
+        {
+          kind: "subagent_started",
+          ts: ts(10),
+          call_id: "c1",
+          agent_name: "movie-agent",
+          agent_id: "a1",
+          task: "recommend films",
+          stage: 0,
+        },
+        {
+          kind: "subagent_asked_user",
+          ts: ts(15),
+          call_id: "c1",
+          agent_name: "movie-agent",
+          agent_id: "a1",
+          request_id: "r1",
+          questions: [q("genre?")],
+          answers: [{ selected: ["a"] }],
+        },
+        {
+          kind: "subagent_finished",
+          ts: ts(20),
+          call_id: "c1",
+          agent_name: "movie-agent",
+          agent_id: "a1",
+          stage: 0,
+          duration_ms: 10,
+          transcript_truncated: false,
+          transcript: [],
+        },
+        { kind: "final_emitted", ts: ts(30), message_id: "m1", mode: "delegate", source_agents: ["movie-agent"] },
+      ],
+      [],
+    ).get("m1")!;
+
+    expect(t.subagents[0].asks).toEqual([
+      {
+        requestId: "r1",
+        questions: [q("genre?")],
+        answers: [{ selected: ["a"] }],
+        answered: true,
+      },
+    ]);
+  });
+
+  it("does not double up when the live overlay covers the same batch", () => {
+    const log: ActivityLogEntry[] = [
+      { kind: "router_decided", ts: ts(0), mode: "delegate", rationale: "r" },
+      {
+        kind: "subagent_started",
+        ts: ts(10),
+        call_id: "c1",
+        agent_name: "movie-agent",
+        agent_id: "a1",
+        task: "recommend films",
+        stage: 0,
+      },
+      {
+        kind: "subagent_asked_user",
+        ts: ts(15),
+        call_id: "c1",
+        agent_name: "movie-agent",
+        agent_id: "a1",
+        request_id: "r1",
+        questions: [q("genre?")],
+        answers: [{ selected: ["a"] }],
+      },
+    ];
+    const events: CustomEvent[] = [
+      {
+        kind: "subagent_asked_user",
+        call_id: "c1",
+        agent_name: "movie-agent",
+        agent_id: "a1",
+        request_id: "r1",
+        questions: [q("genre?")],
+      },
+      {
+        kind: "subagent_user_responded",
+        call_id: "c1",
+        agent_name: "movie-agent",
+        agent_id: "a1",
+        request_id: "r1",
+        answers: [{ selected: ["a"] }],
+      },
+    ];
+
+    const row = reduceActivity(log, events).get(IN_FLIGHT)!.subagents[0];
+    expect(row.asks).toHaveLength(1);
+  });
+});

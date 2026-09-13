@@ -386,16 +386,26 @@ class AnswerEntry(TypedDict, total=False):
 class ActivityEventAskedUser(TypedDict, total=False):
     """A subagent paused to ask a batch of chip-style clarifying questions.
 
-    Emitted as a live custom event by the ``ask_user`` builtin tool (see
-    ``harness.tools.ask_user``). One event per batch — a batch is one HITL
-    pause-resume cycle (one ``interrupt(...)``, one ``Command(resume=...)``).
-    The ask itself is also captured in the subagent's ``transcript`` (carried
-    back inside ``subagent_finished``) so cold loads + time-travel render the
-    Q&A the same as a live turn.
+    Written in **two** places, with different lifetimes:
 
-    Populated fields differ by lifecycle stage:
-      - On interrupt: kind/ts/call_id/agent_*/request_id/questions/rationale
-      - On resume (separate event): kind/ts/call_id/agent_*/request_id/answers
+    1. As a live custom event by the ``ask_user`` builtin tool (see
+       ``harness.tools.ask_user``) — twice per batch, once on interrupt with
+       ``questions``/``rationale`` and once on resume with ``answers``. These
+       drive the panel *during* the run and die with the browser session.
+    2. As a durable ``activity_log`` entry by ``_dispatch_return``, once per
+       batch, carrying ``questions`` **and** ``answers`` together. This is what
+       makes a past turn still show what was asked and what was picked.
+
+    A batch is one HITL pause-resume cycle (one ``interrupt(...)``, one
+    ``Command(resume=...)``); ``ASK_USER_BATCH_CAP`` allows one per dispatch.
+
+    The subagent ``transcript`` cannot stand in for (2), despite what
+    DEFERRED.md's original plan assumed: ``_project_message`` strips message
+    content (so no answers) and ``_cap_args`` truncates tool args to 200 chars,
+    which an ask_user payload always exceeds (so no questions either).
+
+    ``answers`` is ``None`` when the resume payload was not an answer set at
+    all — distinct from an empty list, which means "answered nothing".
     """
 
     kind: Literal["subagent_asked_user", "subagent_user_responded"]
@@ -406,7 +416,7 @@ class ActivityEventAskedUser(TypedDict, total=False):
     request_id: str
     questions: list[AskedQuestion]
     rationale: str
-    answers: list[AnswerEntry]
+    answers: list[AnswerEntry] | None
 
 
 class SupervisorConfigurable(TypedDict, total=False):

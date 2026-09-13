@@ -171,15 +171,35 @@ namespaces inconsistent.
 
 ## v1.7 — Ask-User follow-ups
 
-### Question history in the Activity Panel's subagent row
+### ~~Question history in the Activity Panel's subagent row~~ — shipped 2026-09-13
 
-**Why deferred.** v1.6 ships the Ask-User card live and surfaces `ask_user` invocations as tool chips in the Activity Panel (via the existing `extractToolsFromTranscript` projection). That's enough for "you can see this ran"; it's not enough for "what did the agent ask, what did the user pick" rendered as a Q&A block on cold load.
+**Status.** Shipped. The trigger fired exactly as written — the owner asked to
+scroll back and see what a specialist asked and what they picked.
 
-**Trigger.** Dogfooding shows users wanting to scroll up and read the chip Q&A history of past turns without expanding the raw transcript JSON. Or: time-travel forking gets confusing because the user can't tell which checkpoint sits before vs. after an ask.
+**The original plan was wrong and was not followed.** It said *"Backend already
+persists everything needed (the tool call args carry the question + options;
+the tool result carries the rendered selection string)"* and *"Schema hooks:
+None — purely a frontend projection"*. That was true when written at v1.6, and
+[ADR-0001](docs/adr/0001-subagent-panel-narrates-how-not-what.md)'s transcript
+slimming made it untrue: `_project_message` drops message content (so the
+result string, and with it the answers, is gone) and `_cap_args` truncates tool
+args to 200 characters, which an `ask_user` payload always exceeds (so the
+questions are a truncated JSON string). A frontend-only attempt following this
+plan shipped an ask with zero questions, rendered as an empty bordered box, and
+was reverted.
 
-**Plan.** Extract `ask_user` tool calls + their `ToolMessage` results from `subagent_finished.transcript` in `extractToolsFromTranscript` (`activityReducer.ts:395`) or a sibling helper, expose them on `SubagentRow.asks: AskRecord[]` (`activityReducer.ts:137`), render an inline Q&A pair under the row in `SubagentRowView` (`ActivityPanel.tsx`). Backend already persists everything needed (the tool call args carry the question + options; the tool result carries the rendered selection string).
+**What shipped instead.** A durable `subagent_asked_user` entry in
+`activity_log`, written once per batch by `_dispatch_return` with the questions
+**and** answers together — the `ActivityEventAskedUser` TypedDict already
+existed in `models.py` for the live event and now documents both writers.
+`invoke_subagent` collects each resolved exchange at the HITL bridge
+(`_record_ask`, gated on `type == "ask_user"` so tool approvals are excluded,
+deduped on `request_id` because the node re-runs per resume leg). The frontend
+reducer creates `SubagentRow.asks` from the durable entry and dedupes the live
+overlay against it.
 
-**Schema hooks.** None — purely a frontend projection over data already in `activity_log[*].subagent_finished.transcript`.
+**Schema hooks.** None — `activity_log` is an append-only state channel with an
+existing event vocabulary. No migration.
 
 ### LangSmith eval for ask cadence
 

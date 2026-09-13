@@ -27,7 +27,7 @@ from __future__ import annotations
 import asyncio
 import json
 import re
-from typing import Any
+from typing import Any, cast
 
 from langchain_core.messages import BaseMessage, HumanMessage
 from langchain_core.runnables import RunnableConfig
@@ -38,7 +38,7 @@ from langsmith import tracing_context
 from harness.lg_client import client as lg_client
 from harness.logging_setup import get_logger
 from harness.subagent_factory import SubagentBuild, seed_files
-from harness.tools.ask_user import ask_user_context
+from harness.tools.ask_user import ask_user_context, normalise_answer_entries
 
 try:  # writer is only available inside a LangGraph node context
     from langgraph.config import get_stream_writer as _get_stream_writer
@@ -350,6 +350,10 @@ async def invoke_subagent(
             writer = None
 
     seen_tool_call_ids: set[str] = set()
+    # The ask_user exchanges this dispatch resolved, in order. Returned so the
+    # node can persist them: the live custom events are the only other record
+    # and they die with the browser session.
+    asks: list[dict[str, Any]] = []
 
     async def _drive(drive_input: Any) -> tuple[dict[str, Any], Interrupt | None]:
         """Stream one leg of the subagent; return (values, pending_interrupt).
@@ -456,6 +460,7 @@ async def invoke_subagent(
             # Supervisor-level pause: raises GraphInterrupt on the first hit
             # (frontend renders the card); returns the decision on resume.
             decision = interrupt(payload)
+            _record_ask(asks, payload, decision)
             values, pending = await _drive(Command(resume=decision))
 
     result: dict[str, Any] = values or {}
@@ -475,7 +480,48 @@ async def invoke_subagent(
         "call_id": call_id,
         "transcript": transcript,
         "transcript_truncated": truncated,
+        "asks": asks,
     }
+
+
+def _record_ask(
+    asks: list[dict[str, Any]],
+    payload: Any,
+    decision: Any,
+) -> None:
+    """Capture one resolved ask_user exchange for the durable activity log.
+
+    Only ``ask_user``: ``tool_approval`` interrupts come through the same loop
+    and are a different thing — an approval is not a question with an answer.
+
+    The node re-runs from the top on every resume leg, and a replayed
+    ``interrupt()`` returns its cached decision without pausing, so this is
+    reached once per leg per ask. ``request_id`` dedupes — it hashes the
+    questions, so the same ask cannot be recorded twice.
+    """
+    if not isinstance(payload, dict):
+        return
+    payload_dict: dict[str, Any] = payload  # type: ignore[assignment]
+    if payload_dict.get("type") != "ask_user":
+        return
+    request_id = payload_dict.get("request_id")
+    if not isinstance(request_id, str):
+        return
+    if any(a.get("request_id") == request_id for a in asks):
+        return
+    raw_questions: Any = payload_dict.get("questions")
+    if not isinstance(raw_questions, list):
+        return
+    answers = normalise_answer_entries(decision)
+    asks.append(
+        {
+            "request_id": request_id,
+            "questions": cast("list[Any]", raw_questions),
+            # ``None`` means the resume payload was not an answer set at all —
+            # kept distinct from "answered nothing" so the panel can say so.
+            "answers": answers,
+        }
+    )
 
 
 # ---------------------------------------------------------------------------

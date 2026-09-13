@@ -60,6 +60,7 @@ from langgraph.types import interrupt
 from pydantic import BaseModel, Field
 
 from harness.logging_setup import get_logger
+from harness.models import AnswerEntry
 
 log = get_logger(__name__)
 
@@ -715,24 +716,25 @@ def _emit_asked_event(payload: dict[str, Any]) -> None:
         pass
 
 
-def _emit_responded_event(
-    call_id: str,
-    agent_name: str,
-    agent_id: str,
-    request_id: str,
-    decision: Any,
-) -> None:
-    writer = _maybe_writer()
-    if writer is None:
-        return
+def normalise_answer_entries(decision: Any) -> list[AnswerEntry] | None:
+    """Coerce a resume decision into position-matched ``AnswerEntry`` records.
+
+    Shared by the live ``subagent_user_responded`` event and the durable
+    ``subagent_asked_user`` activity-log entry the dispatch bridge writes — the
+    two must agree on what "the user picked nothing" looks like, and a second
+    copy of this coercion is how they would stop agreeing.
+
+    ``None`` (not ``[]``) when the decision is not an answer payload at all, so
+    callers can tell "no answers" from "answered nothing".
+    """
     if not isinstance(decision, dict):
-        return
+        return None
     decision_dict: dict[str, Any] = decision  # type: ignore[assignment]
     raw_answers: Any = decision_dict.get("answers")
     if not isinstance(raw_answers, list):
-        return
+        return None
     answers_src = cast("list[Any]", raw_answers)
-    answers: list[dict[str, Any]] = []
+    answers: list[AnswerEntry] = []
     for raw in answers_src:
         if not isinstance(raw, dict):
             answers.append({"selected": [SKIP_ID]})
@@ -744,11 +746,27 @@ def _emit_responded_event(
             if isinstance(raw_selected, list)
             else [SKIP_ID]
         )
-        entry: dict[str, Any] = {"selected": selected}
+        entry: AnswerEntry = {"selected": selected}
         raw_other: Any = raw_dict.get("other")
         if isinstance(raw_other, str):
             entry["other"] = raw_other
         answers.append(entry)
+    return answers
+
+
+def _emit_responded_event(
+    call_id: str,
+    agent_name: str,
+    agent_id: str,
+    request_id: str,
+    decision: Any,
+) -> None:
+    writer = _maybe_writer()
+    if writer is None:
+        return
+    answers = normalise_answer_entries(decision)
+    if answers is None:
+        return
     try:
         writer(
             {

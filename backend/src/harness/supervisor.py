@@ -367,6 +367,31 @@ def _dispatch_return(
     which must not reach the chat bubble.
     """
     finished_evt = finished_event(result, stage_idx, duration_ms)
+    # Ask/answer exchanges, persisted between start and finish so the frontend
+    # reducer sees them in causal order.
+    #
+    # Durable on purpose: the live `subagent_asked_user` custom events die with
+    # the browser session, and the transcript cannot stand in for them — it
+    # strips message content (the reply) and caps tool args at 200 chars, which
+    # an ask_user payload always exceeds (the questions). Without this, a turn
+    # you scroll back to tomorrow shows that a specialist asked something but
+    # not what, nor what you picked. See DEFERRED.md "Question history in the
+    # Activity Panel's subagent row" — whose original plan assumed the
+    # transcript carried it, which ADR-0001's slimming made untrue.
+    raw_asks: list[dict[str, Any]] = result.get("asks") or []
+    asked_evts: list[dict[str, Any]] = [
+        {
+            "kind": "subagent_asked_user",
+            "ts": _now(),
+            "call_id": result["call_id"],
+            "agent_name": result["agent_name"],
+            "agent_id": result["agent_id"],
+            "request_id": ask["request_id"],
+            "questions": ask["questions"],
+            "answers": ask["answers"],
+        }
+        for ask in raw_asks
+    ]
     return {
         "stage_results": [result],
         "stage_outputs": {
@@ -380,7 +405,7 @@ def _dispatch_return(
                 }
             ]
         },
-        "activity_log": [started_evt, finished_evt],
+        "activity_log": [started_evt, *asked_evts, finished_evt],
     }
 
 
