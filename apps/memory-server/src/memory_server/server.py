@@ -31,6 +31,7 @@ from .auth import BearerAuthMiddleware
 from .config import Settings, load_settings
 from .db import close_pool, init_pool
 from .migrate import bootstrap as bootstrap_db
+from .migrate import bootstrap_lock
 from .seed import seed_if_empty
 from . import resources, tools
 
@@ -82,7 +83,13 @@ def build_app(settings: Settings) -> Starlette:
         await bootstrap_db(settings.database_url)
         await init_pool(settings.database_url)
         if settings.autoseed_if_empty:
-            inserted = await seed_if_empty(settings.owner_user_id)
+            # Same advisory lock as the migration runner: seed_if_empty is a
+            # check-then-act ("no facts yet?" then insert), so two processes
+            # booting together would both see empty and both seed. The lock
+            # uses its own connection rather than one from the pool, so it
+            # cannot contend with the inserts it guards.
+            async with bootstrap_lock(settings.database_url):
+                inserted = await seed_if_empty(settings.owner_user_id)
             if inserted:
                 log.info("memory-server.autoseed", inserted=inserted)
         # FastMCP's HTTP app has its own lifespan (session manager). Mounted

@@ -1,7 +1,10 @@
 {
-  "dependencies": ["."],
+  "dependencies": [
+    "."
+  ],
   "graphs": {
-    "supervisor": "./src/harness/supervisor.py:make_supervisor_graph"
+    "supervisor": "./src/harness/supervisor.py:make_supervisor_graph",
+    "agent": "./src/harness/direct.py:make_direct_graph"
   },
   "http": {
     "app": "./src/harness/control_plane/app.py:app"

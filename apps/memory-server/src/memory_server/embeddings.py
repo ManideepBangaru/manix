@@ -20,6 +20,8 @@ from .config import Settings
 # fails loudly at write time instead of silently corrupting recall.
 EMBEDDING_DIM = 1536
 
+_OPENAI_TIMEOUT_S = 10.0
+
 _client: AsyncOpenAI | None = None
 
 
@@ -32,7 +34,9 @@ def _get_client(settings: Settings) -> AsyncOpenAI:
                 "summaries on write and query text on similarity search; set "
                 "the key in apps/memory-server/.env or your shell env."
             )
-        _client = AsyncOpenAI(api_key=settings.openai_api_key)
+        # Bounded: an unanswered OpenAI call holds the MCP request open, and
+        # with it the client-side session the harness is waiting on.
+        _client = AsyncOpenAI(api_key=settings.openai_api_key, timeout=_OPENAI_TIMEOUT_S)
     return _client
 
 

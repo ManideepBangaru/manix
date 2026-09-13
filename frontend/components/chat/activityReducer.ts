@@ -27,7 +27,8 @@
 export type RouterDecidedEntry = {
   kind: "router_decided";
   ts: string;
-  mode: "chitchat" | "delegate";
+  /** "direct" = a direct-to-agent turn, no supervisor in the loop. */
+  mode: "chitchat" | "delegate" | "direct";
   rationale: string;
   /** Older backends copied the whole plan in here. Never read — each task is
    *  already carried per-agent in `subagent_started.task`. Optional so
@@ -72,6 +73,17 @@ export type SubagentFinishedEntry = {
   transcript: unknown[];
   transcript_truncated: boolean;
   duration_ms: number;
+  /** Present only when the dispatch failed — a timeout, a provider error, or
+   *  an agent that vanished between plan and dispatch. Carries the technical
+   *  string (`"RuntimeError: ..."`) for the panel and the logs; the
+   *  user-facing note lives in the message content, deliberately separate
+   *  because a provider error can embed the raw response body.
+   *
+   *  An ADDITIVE field on this existing kind rather than a new
+   *  `subagent_failed` kind: `isActivityLogEntry` is an allowlist with
+   *  `default: return false`, and the switch below has no exhaustiveness
+   *  check, so an unknown kind would be dropped before the reducer saw it. */
+  error?: string;
 };
 
 export type ChitchatRepliedEntry = {
@@ -85,7 +97,8 @@ export type FinalEmittedEntry = {
   kind: "final_emitted";
   ts: string;
   message_id: string;
-  mode: "chitchat" | "delegate";
+  /** "direct" = a direct-to-agent turn, no supervisor in the loop. */
+  mode: "chitchat" | "delegate" | "direct";
   source_agents: string[];
 };
 
@@ -129,7 +142,30 @@ export type SubagentToolCallEvent = {
   args: unknown;
 };
 
-export type CustomEvent = SubagentStartedEvent | SubagentToolCallEvent;
+/** The subagent paused to ask the user (ADR-0007/0008). */
+export type SubagentAskedUserEvent = {
+  kind: "subagent_asked_user";
+  call_id: string;
+  agent_name: string;
+  agent_id: string;
+  request_id: string;
+  questionCount: number;
+};
+
+/** The user answered; the subagent is resuming. */
+export type SubagentUserRespondedEvent = {
+  kind: "subagent_user_responded";
+  call_id: string;
+  agent_name: string;
+  agent_id: string;
+  request_id: string;
+};
+
+export type CustomEvent =
+  | SubagentStartedEvent
+  | SubagentToolCallEvent
+  | SubagentAskedUserEvent
+  | SubagentUserRespondedEvent;
 
 // ---------------------------------------------------------------------------
 // Output shapes (consumed by <ActivityPanel/>).
@@ -147,7 +183,8 @@ export interface SubagentRow {
   agentName: string;
   agentId: string;
   task: string;
-  status: "running" | "complete" | "error";
+  /** "awaiting" = paused on an ask_user card, waiting for the person. */
+  status: "running" | "awaiting" | "complete" | "error";
   startedAt: number; // ms epoch
   finishedAt: number | null;
   durationMs: number | null;
@@ -157,12 +194,15 @@ export interface SubagentRow {
 export interface ActivityTimeline {
   turnId: string; // final_emitted/chitchat_replied.message_id, else IN_FLIGHT
   status: "active" | "collapsed"; // collapsing is a transient UI-only state
-  mode: "chitchat" | "delegate" | "unknown";
+  mode: "chitchat" | "delegate" | "direct" | "unknown";
   rationale: string;
   startedAt: number; // ms epoch — first router_decided.ts
   finishedAt: number | null; // final_emitted.ts (or chitchat_replied.ts)
   subagents: SubagentRow[];
   toolCount: number;
+  /** Specialists currently parked on an ask_user card. Drives the queue
+   *  banner's "who else is waiting" copy. */
+  awaitingCount: number;
   agentCount: number;
 }
 
@@ -253,7 +293,11 @@ export function reduceActivity(
       case "subagent_finished": {
         const existing = current.subagentsByCallId.get(entry.call_id);
         if (existing) {
-          existing.status = "complete";
+          // `error` is present only when the dispatch failed — a timeout, a
+          // provider error, or an agent that vanished between plan and
+          // dispatch. It carries the technical string for the panel; the
+          // user-facing note is in the message itself.
+          existing.status = entry.error ? "error" : "complete";
           existing.finishedAt = parseTs(entry.ts);
           existing.durationMs = entry.duration_ms;
           // Persisted transcript carries tool calls — project them in if the
@@ -331,6 +375,24 @@ export function reduceActivity(
         knownCallIds.add(ev.call_id);
         continue;
       }
+      if (ev.kind === "subagent_asked_user") {
+        // The specialist is parked on a question. Without this the row kept
+        // rendering as "running" with a ticking clock while nothing was
+        // happening and the person was the one being waited on.
+        const row = liveTurn.subagentsByCallId.get(ev.call_id);
+        if (!row) continue;
+        row.status = "awaiting";
+        continue;
+      }
+      if (ev.kind === "subagent_user_responded") {
+        // Answered — back to work. This is what makes the panel move again the
+        // instant you submit, instead of staying frozen for the whole resume
+        // round-trip (which includes the subagent's next model call).
+        const row = liveTurn.subagentsByCallId.get(ev.call_id);
+        if (!row) continue;
+        if (row.status === "awaiting") row.status = "running";
+        continue;
+      }
       if (ev.kind === "subagent_tool_call") {
         const row = liveTurn.subagentsByCallId.get(ev.call_id);
         if (!row) continue;
@@ -366,6 +428,7 @@ export function reduceActivity(
       finishedAt: draft.finishedAt,
       subagents,
       toolCount: subagents.reduce((n, r) => n + r.tools.length, 0),
+      awaitingCount: subagents.filter((r) => r.status === "awaiting").length,
       agentCount: subagents.length,
     });
   }

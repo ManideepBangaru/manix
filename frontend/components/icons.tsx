@@ -41,6 +41,7 @@ export const Icons = {
   ),
   Plus: (p: IconProps) => <Svg {...p}><path d="M12 5v14" /><path d="M5 12h14" /></Svg>,
   Send: (p: IconProps) => <Svg {...p}><path d="M5 12 19 5l-4 14-3-6-7-1Z" /></Svg>,
+  Square: (p: IconProps) => <Svg {...p}><rect x="6" y="6" width="12" height="12" rx="2" /></Svg>,
   Trash: (p: IconProps) => (
     <Svg {...p}>
       <path d="M4 7h16" />

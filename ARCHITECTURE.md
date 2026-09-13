@@ -178,9 +178,12 @@ Yellow = supervisor graph nodes. Blue = user-created deep-agents.
 
 Three properties carry most of the design weight:
 
-- **Supervisor and all subagents share one `AsyncPostgresSaver`** — that's what
-  lets HITL interrupts unwind cleanly across the boundary, and what the
-  interrupt bridge (ADR-0012) relies on to find a paused subagent again.
+- **Supervisor and all subagents share one checkpointer** — that's what lets HITL
+  interrupts unwind cleanly across the boundary, and what the interrupt bridge
+  (ADR-0012) relies on to find a paused subagent again. **The Agent Server
+  provides it**, injecting its own saver into the factory graph on every run;
+  the harness compiles with `checkpointer=None` ("inherit") and no longer owns a
+  pool of its own. The invariant is unchanged — only its owner is.
 - **Each subagent run is isolated under `checkpoint_ns = sub:<name>:<call_id>`**,
   where `call_id` is sealed deterministically into the plan. Two parallel runs of
   the same agent never collide.
@@ -447,8 +450,11 @@ The frontend's `useStream` sees the interrupt event and renders `HitlApprovalCar
 > so the stage never dangles. Deferred — see `DEFERRED.md`.
 
 **Key requirement that makes this work:** supervisor and all subagents share the
-same `AsyncPostgresSaver` instance. If they didn't, the bridge could not find the
-paused subagent's state to resume it. **This is non-negotiable.**
+same checkpointer instance. If they didn't, the bridge could not find the paused
+subagent's state to resume it. **This is non-negotiable** — but it is satisfied
+by the runtime, not by us: `langgraph_api` overwrites `graph.checkpointer` on
+every run of a factory graph, so the supervisor compiles with `None` ("inherit")
+and the subagents, compiled without one, inherit the same instance.
 
 ---
 
@@ -692,6 +698,246 @@ GET    /providers                   # list of supported providers + their models
 ---
 
 ## Design changelog (post-lock)
+
+### 2026-09-13 — Direct-to-agent mode (second graph)
+
+**Change.** New `agent` graph (`harness/direct.py`) registered beside `supervisor`, and the
+composer's `auto-route` chip becomes a real picker. See [ADR-0014](docs/adr/0014-direct-to-agent-mode.md).
+
+**Why.** Every turn paid for a router LLM call even when the user already knew who should answer.
+The supervisor is now **fully bypassed** in direct mode — no routing, no chitchat node, no
+`emit_final` wrapper — so a direct turn costs exactly one dispatch.
+
+Rejected a `force_agent` flag on the supervisor: its state is plan-shaped (`stages`,
+`stage_outputs`, dependency splicing) and none of it applies, so a bypass would leave every one of
+those channels meaningless on every direct turn. Rejected one-graph-plus-N-assistants, the more
+native answer, because it needs an assistant row lifecycle-synced per agent on every create, rename
+and delete.
+
+Three things the supervisor was silently providing had to be re-provided:
+- **The panel's opening event.** The reducer opens a turn *only* on `router_decided`, so the direct
+  graph emits one with `mode: "direct"`. A new event kind would have been dropped silently by the
+  frontend allowlist.
+- **Post-turn memory extraction**, scheduled from `chitchat_node` and `emit_final_node` — neither
+  runs here, so a direct thread would have stopped learning with no signal.
+- **A replay-stable `call_id`.** It *is* the subagent's `checkpoint_ns`, so a `begin` node seals it
+  into state; a node that re-runs on resume cannot mint one.
+
+**Also.** The `auto-route` chip had been an inert `<span>` — styled, with a chevron implying a menu
+that never existed — next to two equally inert buttons. The chip is now real; the other two are
+removed until they do something.
+
+**Impact.** New `harness/direct.py`, `components/chat/RouteChip.tsx`, ADR-0014;
+`langgraph.json` + `Dockerfile` (second graph), `supervisor.py` (`finished_event` extracted for
+sharing), `Composer.tsx`, `Chat.tsx`, `activityReducer.ts` (`direct` mode, and the `error` field's
+frontend half — a P1 loose end a P7 test caught), agent detail page, `globals.css`.
+Backend 180 → 187; frontend 33 → 35.
+
+**Classification.** Refactor — a new graph and a new run-config key, additive throughout. No schema
+change: the binding rides in thread metadata, which the server already persists.
+
+### 2026-09-13 — One failing specialist no longer takes the whole turn down
+
+**Change.** `run_subagent` dispatches through a module-level `_run_guarded`: `asyncio.wait_for` with
+a 600 s per-leg budget, `GraphBubbleUp` re-raised first, everything else converted into a failure
+*result*. `subagent_finished` gains an optional `error`. A `RetryPolicy` on the router only. MCP,
+memory, loopback-SDK and OpenAI calls all get deadlines. Always-mode skill assets finally reach the
+agent. The HITL tool gate fails closed.
+
+**Why.**
+
+- **Sibling loss.** LangGraph cancels every in-flight `Send` sibling when one raises a
+  non-`GraphBubbleUp` exception (`pregel/_runner.py`). So one provider hiccup in one specialist
+  discarded the *completed* answers of every other specialist in the same parallel stage. Now a
+  failure is a result, not a raise, and `emit_final` renders it as that agent's section.
+- **Two strings, not one.** `content` is rendered verbatim into the chat bubble, spliced into
+  downstream stage tasks and persisted forever; a provider's `APIStatusError.__str__` carries the
+  raw response body. The user-facing note and the technical `error` are deliberately separate, and a
+  test asserts a secret in the error never reaches the bubble.
+- **The masquerade.** A leg cancelled by the deadline leaves its namespace with messages, no pending
+  interrupt, and `next != ()`. Re-entering would take the "already complete" path and return the
+  last message as the answer — for an early abort, the *task text echoed back* as if the specialist
+  wrote it. No path re-enters today; the dispatch now raises loudly if one ever does.
+- **Nothing had a deadline.** The MCP SDK's default read timeout is **300 s**, so a stalled MCP or
+  memory server held a turn for five minutes and looked exactly like a dead one. Memory recall runs
+  *before the first token* of a chitchat reply, so it gets 3 s. The loopback SDK client talks to the
+  server it runs inside — unbounded, a wedged server hung on itself.
+- **Skill assets were broken three ways**, not one: monkeypatched onto `ainvoke` while dispatch
+  streams, written as `dict[str, str]` where deepagents reads `dict[str, FileData]`, and keyed
+  relatively where the backend treats the VFS as absolute. The Test panel only *looked* like it
+  worked.
+- **`None` was approval.** The HITL wrapper treated a malformed or empty resume as approve, silently
+  executing the very tool the user asked to gate.
+
+**Not retried, deliberately:** `run_subagent` (after the guard it raises nothing but
+`GraphBubbleUp`, it is non-idempotent, and a retry *is* the aborted-leg path) and `chitchat` (it
+streams before a failure could occur, so a retry double-emits). The predicate is bespoke because
+langgraph's `default_retry_on` is an everything-except-a-blocklist and would retry a 400 or a 401.
+
+**Impact.** `supervisor.py`, `subagent_dispatch.py`, `subagent_factory.py`, `skill_loader.py`,
+`memory_client.py`, `lg_client.py`, new `mcp_connection.py` (centralises the per-transport timeout
+typing trap — `streamable_http` wants `timedelta`, `sse` wants `float`); memory-server
+`embeddings.py`, `extractor/llm.py`. Backend 165 → 180 passing.
+
+**Classification.** Tweak — no schema change. `subagent_finished.error` is additive on an existing
+kind, chosen over a new kind because the frontend's event allowlist would drop an unknown one
+silently.
+
+### 2026-09-13 — The HITL round-trip stops looking frozen
+
+**Change.** `SubagentRow.status` gains `"awaiting"`, fed by the `subagent_asked_user` /
+`subagent_user_responded` custom events the backend already emitted and the frontend was throwing
+away. The ask card collapses to an echo of what you chose while the resume is in flight. The typing
+indicator is no longer suppressed once you have answered. The queue banner names the specialists
+still waiting.
+
+**Why.** Answering a question was the deadest moment in the product, and none of it was a routing
+or recompute problem — the router does not re-run on resume (the plan is already checkpointed).
+What actually happens is a real subagent model call with nothing narrating it, and every liveness
+cue was gated on `!interruptPending`, which stays true for that entire window. So the instant you
+submitted: the indicator vanished, the card sat unchanged, and the specialist's row kept rendering
+as "running" with a ticking clock while the thing being waited on was *you*.
+
+Three separate fixes, one feeling:
+- The row is honest about who is blocking — `awaiting` while parked, back to `running` the moment
+  the answer is submitted, with the elapsed clock frozen in between.
+- The card shows the answer back instead of the unchanged question. Deliberately the card's own
+  state, **not** a synthetic human message injected into the transcript: the ask/answer exchange
+  lives in the subagent's messages, never the supervisor's, so a fake bubble would vanish the moment
+  real state arrived.
+- `resuming` is tracked separately from `interruptPending`, because being asked and having answered
+  are different states that were sharing one flag.
+
+`subagent_asked_user` and `subagent_user_responded` were being emitted and silently dropped by
+`coerceCustomEvent`'s allowlist — the same shape of trap that made P1's event design pick an
+existing kind over a new one.
+
+**Impact.** `activityReducer.ts` (new events, `awaiting` status, `awaitingCount`),
+`useActivityStream.ts` (coercion), `ActivityPanel.tsx`, `AskUserCard.tsx`, `Chat.tsx`,
+`globals.css`. Frontend: 33 tests passing, typecheck and `next build` clean.
+
+**Classification.** Tweak — additive status member and two additive event kinds; no schema change.
+
+### 2026-09-13 — Chat reliability: cards that can't freeze, and the ask memo survives a pause
+
+**Change.** HITL cards release on stream error and are keyed by interrupt id. `reconnectOnMount`
+plus a Stop control. Titling moves to `onFinish`. The `startsWith("{")` transcript filter is
+replaced by a router-plan shape check. Branch navigation is memoised and history drops 200 → 25.
+The JS typewriter becomes a CSS reveal. `ask_user_context` no longer clears its dedup memo when the
+dispatch merely pauses.
+
+**Why.** The through-line is that a paused or failed turn had no way back.
+
+- **`stream.submit` resolves even on failure** — the SDK catches everything into its own `error`
+  state — so neither awaiting it nor a `try/catch` could tell a card its resume had died. The card
+  stayed disabled forever, and the composer is disabled while an interrupt is pending, so reload was
+  the only exit. That was the most user-visible bug in the system.
+- **The queue reused one card instance.** With a different question count in the next payload that
+  submitted a wrong-length `answers` array or threw on a missing index. Keying by `Interrupt.id`
+  fixes it and resets the busy latch for free.
+- **`ask_user_context` cleared its seen-set in a `finally`**, and the supervisor-level `interrupt()`
+  raises straight through that block — so the memo was wiped at *every* pause. On resume the
+  replayed batch looked new, firing a second `subagent_asked_user` event (a duplicate question row
+  in the panel, exactly what the "only emit on first-seen" comment was written to prevent) and
+  resetting the one-batch-per-dispatch cap, so an agent could ask again after every answer.
+- **The transcript filter deleted real answers.** Any assistant reply beginning with `{` was dropped
+  while still sitting in thread state. Router output cannot reach persisted state at all —
+  `router_node` returns no `messages` key — so the guard only ever had to catch a live chunk.
+- **Render cost.** `getMessagesMetadata` is an uncached getter that walks the whole checkpoint
+  history and re-maps every message of every state; it was called per user message *inside the
+  render loop*, on a component that re-renders on every stream tick and every 100 ms while a panel
+  is live. The typewriter re-parsed the entire markdown document ~60×/second on top of that.
+
+**Impact.** `Chat.tsx`, `AskUserCard.tsx`, `HitlApprovalCard.tsx`, `Composer.tsx`,
+`MessageBubble.tsx`, `useActivityStream.ts`, `useMediaQuery.ts`, `globals.css`, `icons.tsx`;
+backend `tools/ask_user.py`. New `components/chat/messages.ts` (pure transforms, extracted so they
+are testable without a DOM) and the project's first `vitest.config.ts`.
+
+**Classification.** Tweak. No schema or contract change; `Composer` gains two optional props.
+
+**Verification gap.** Frontend changes are type-checked but **not test-run**: a `pnpm add` for
+jsdom/testing-library failed against the sandboxed global pnpm store and pruned `node_modules`,
+which pnpm could not then rebuild in that environment. Run `pnpm install` in `frontend/` before
+trusting `pnpm typecheck` / `vitest`. Backend: 156 passing.
+
+### 2026-09-13 — Boot safety, and the control plane gets its missing authorization
+
+**Change.** Both migration runners take a `pg_advisory_lock`. The provider probe validates
+caller-supplied `base_url`s and stops following redirects. `model_params` is filtered through an
+allowlist. `build_chat_model` raises on a model that is not enabled. Ten `/agents/{id}/…` routes
+gain an ownership guard. `PATCH /models` rolls back on a missing row. `X-Harness-User` is only
+honoured behind a flag. `/health` reports fail-soft boot errors.
+
+**Why.** Five of these were latent rather than theoretical:
+
+- **Two runners, no lock.** The API process and the langgraph-api queue worker *both* enter the
+  control plane's lifespan, so `migrate.run()` was already being called concurrently on every boot.
+  Unserialised, the loser dies on a duplicate `CREATE TRIGGER` or the migrations-table primary key.
+- **SSRF with a credential attached.** `POST /providers/{p}/test` fetched a caller-supplied
+  `base_url` with redirects on and echoed the result back, on a route that also accepts a plaintext
+  API key. The guard is deliberately narrow — Ollama's whole point is running on `localhost`,
+  `host.docker.internal` or a LAN box, so a private-range blocklist would break the feature it
+  protects. Link-local is what fronts cloud metadata, and that is what is blocked.
+- **`model_params` could redirect a key.** It was splatted into `init_chat_model(**kwargs)`, and
+  `base_url` is not `setdefault`-ed on non-Ollama providers, so one request body could ship the
+  decrypted key anywhere — via `POST /agents/test`, with no DB write and nothing persisted.
+- **The catalog was enforced at write time only.** `build_chat_model` never re-checked
+  `is_enabled`, and on a miss fell through to the newest *any* keyed model for the provider. So
+  disabling or deleting a model did not stop it: the agent kept running on a sibling's key. ADR-0009
+  calls the catalog "hard-enforced"; it now is. Paired with `return_exceptions=True` on the
+  supervisor's build gather, because a stale agent config must fail its own build without taking
+  every other agent down with it.
+- **Ten routes had no authorization.** Skills, MCP servers, builtin tools and the sub-subagent list
+  never derived a user, while their siblings three lines away did. One helper supplies the missing
+  403 *and* the 404 that `_bump_agent_version_if_exists` was written to enable and that no caller
+  ever used.
+
+**Impact.** `migrate.py` (both), `provider_probe.py`, `model_registry.py`, `control_plane/agents.py`,
+`control_plane/models.py`, `control_plane/_helpers.py`, `control_plane/app.py`, `supervisor.py`,
+`memory_server/{migrate,server}.py`. Suite 116 → 155.
+
+**Classification.** Tweak — no schema change. `/health` gains a `boot_errors` key when degraded;
+it stays 200, because a degraded install is still usable and a 503 would restart-loop the container
+instead of letting the user fix the cause.
+
+**Not done.** Removing the legacy skills mount (`DEFERRED.md`) — `backend/data/skills` still holds
+three real `SKILL.md` files and whether they have been backfilled into the DB is unverifiable
+without a database. Deleting the only path to that data on an assumption is not a tweak.
+
+### 2026-09-13 — The harness stops owning a checkpointer; the supervisor graph becomes testable
+
+**Change.** `build_supervisor` takes a `checkpointer: Checkpointer = None` kwarg and no longer
+calls `get_checkpointer()`. `harness/checkpoint.py` is deleted, along with the eager
+`get_checkpointer()` in the control-plane lifespan. New `tests/dbutil.py` holds the Postgres
+helpers four test modules each carried a private copy of, and `conftest.py` gains a
+`FakeChatModel` + `supervisor_env` fixture.
+
+**Why.** `langgraph_api.graph` does `graph_obj.copy(update={"checkpointer": checkpointer})`
+unconditionally for factory graphs, so the `AsyncPostgresSaver` we compiled in was overwritten on
+every single run. It bought nothing and cost a second 20-connection pool plus a `setup()` that ran
+its `CREATE TABLE` DDL from **every** process at boot (the API process and the queue worker both
+enter the lifespan) to create tables nobody read. The shared-saver invariant ADR-0012 depends on is
+unchanged — the runtime supplies it.
+
+The test scaffolding is the other half. Nothing imported `build_supervisor`, so the gather over
+agent builds, the router's unknown-agent fallback and `emit_final`'s no-re-polish rule had no
+coverage at all; they were reachable only by running the real app against Postgres with a provider
+key. Patch targets are load-bearing and fail silently when wrong: `supervisor.py` binds most of its
+collaborators with `from … import`, so they must be patched as `harness.supervisor.<name>`, while
+`build_model_for` is called through the module and is patched at its home.
+
+**Impact.**
+- `backend/src/harness/supervisor.py` — `Checkpointer` import, new kwarg, eager fetch removed.
+- `backend/src/harness/control_plane/app.py` — import + lifespan call removed.
+- `backend/src/harness/checkpoint.py` — **deleted**.
+- `backend/tests/dbutil.py` — new: `postgres_reachable`, `requires_db`, `sync_run` (keeping the
+  load-bearing `get_engine.cache_clear()`), `migrated_fixture`. The dead, weaker `has_db` fixture
+  is gone.
+- `backend/tests/test_supervisor_graph.py` — new: 5 tests, no DB, no provider key.
+- Suite: 111 → 116 passing, and the supervisor tests run in 0.5 s instead of 31 s because they no
+  longer dial Postgres.
+
+**Classification.** Tweak — one parameter, one deletion. No schema change, no contract change.
 
 ### 2026-08-29 — Activity events drop the answer text and the plan copy
 

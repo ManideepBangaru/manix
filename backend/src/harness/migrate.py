@@ -18,6 +18,19 @@ from harness.logging_setup import configure_logging, get_logger
 MIGRATIONS_DIR = Path(__file__).resolve().parents[2] / "migrations"
 MIGRATION_FILENAME = re.compile(r"^(\d{3,})_.+\.sql$")
 
+# Session-scoped advisory lock serialising the whole migrate run.
+#
+# The API process and the langgraph-api queue worker BOTH enter the control
+# plane's lifespan, so both call this concurrently on every boot — and a second
+# replica doubles that again. Unserialised, two runners read the same `applied`
+# set, both try to apply 001, and the loser dies on a duplicate CREATE TRIGGER
+# or on the migrations-table primary key, failing the boot.
+#
+# The memory server has its own runner against its own database with different
+# bookkeeping (`schema_migrations`/`filename` vs ours). It uses a DIFFERENT
+# constant, which makes the per-database-vs-cluster-wide question moot.
+_MIGRATE_LOCK_ID = 0x6D616E78_01  # "manx" + 01
+
 log = get_logger(__name__)
 
 
@@ -48,6 +61,29 @@ async def run() -> None:
     await bootstrap_postgres()  # start docker / local pg if the configured server is down
     await ensure_database()     # CREATE DATABASE if missing
     engine = get_engine()
+
+    # The lock is session-scoped, so it has to live on its own connection for
+    # the whole run — the per-file work below deliberately uses a transaction
+    # each (so a failing file rolls back its own INSERT with it) and a
+    # transaction-scoped lock would be dropped at the first commit.
+    #
+    # The explicit unlock in `finally` is not optional: closing an async
+    # connection returns it to the pool rather than to the server, and a
+    # session-level lock would ride along on the pooled connection forever.
+    async with engine.connect() as lock_conn:
+        await lock_conn.execute(
+            text("SELECT pg_advisory_lock(:k)"), {"k": _MIGRATE_LOCK_ID}
+        )
+        try:
+            await _apply_all(engine)
+        finally:
+            await lock_conn.execute(
+                text("SELECT pg_advisory_unlock(:k)"), {"k": _MIGRATE_LOCK_ID}
+            )
+
+
+async def _apply_all(engine) -> None:
+    """Apply every unapplied migration. Caller holds the advisory lock."""
     async with engine.begin() as conn:
         await _ensure_table(conn)
         applied = await _applied(conn)

@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useMemo, useState } from "react";
+import { memo, useEffect, useMemo, useState } from "react";
 import { Icons } from "@/components/icons";
 import type { ActivityTimeline, SubagentRow, ToolChip } from "./activityReducer";
 
@@ -10,7 +10,7 @@ interface Props {
   defaultOpen?: boolean;
 }
 
-export function ActivityPanel({ timeline, forceActive, defaultOpen }: Props) {
+function ActivityPanelImpl({ timeline, forceActive, defaultOpen }: Props) {
   const isLive = forceActive || timeline.status === "active";
   const [userToggled, setUserToggled] = useState<boolean | null>(null);
 
@@ -97,7 +97,9 @@ export function ActivityPanel({ timeline, forceActive, defaultOpen }: Props) {
 function SubagentRowView({ row, live }: { row: SubagentRow; live: boolean }) {
   const elapsedMs = useElapsed(
     row.startedAt,
-    row.status === "running" && live ? null : row.finishedAt,
+    (row.status === "running" || row.status === "awaiting") && live
+      ? null
+      : row.finishedAt,
   );
   const elapsedLabel = formatElapsed(elapsedMs);
 
@@ -107,10 +109,15 @@ function SubagentRowView({ row, live }: { row: SubagentRow; live: boolean }) {
         <span className="rf-sa-dot" data-status={row.status}>
           {row.status === "complete" ? <Icons.Check size={10} /> : null}
           {row.status === "running" ? <span className="inner" /> : null}
+          {row.status === "awaiting" ? <Icons.Sparkle size={10} /> : null}
           {row.status === "error" ? <span style={{ fontSize: 10 }}>✕</span> : null}
         </span>
         <span className="rf-sa-name">{row.agentName}</span>
-        <span className="rf-sa-stage">stage {row.stage + 1}</span>
+        {row.status === "awaiting" ? (
+          <span className="rf-sa-awaiting">waiting on you</span>
+        ) : (
+          <span className="rf-sa-stage">stage {row.stage + 1}</span>
+        )}
         <span style={{ flex: 1 }} />
         <span className="rf-sa-elapsed">{elapsedLabel}</span>
       </div>
@@ -166,3 +173,7 @@ function formatElapsed(ms: number): string {
   const rs = Math.round(s - m * 60);
   return `${m}m ${rs}s`;
 }
+
+/** Memoised — see MessageBubble. The panel drives a 100ms interval while live,
+ *  so without this every tick re-rendered every other panel in the thread. */
+export const ActivityPanel = memo(ActivityPanelImpl);

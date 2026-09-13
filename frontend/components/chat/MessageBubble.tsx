@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import { memo, useEffect, useRef, useState } from "react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { Icons } from "@/components/icons";
@@ -28,7 +28,7 @@ interface Props {
   isStreaming?: boolean;
 }
 
-export function MessageBubble({ msg, onEdit, siblings, disableEdit, isFresh, isStreaming }: Props) {
+function MessageBubbleImpl({ msg, onEdit, siblings, disableEdit, isFresh, isStreaming }: Props) {
   if (msg.role === "tool" || msg.role === "system") return null;
   const isUser = msg.role === "user";
   if (isUser) {
@@ -61,13 +61,23 @@ function UserBubble({
   const showActions = hover || isMobile;
   const taRef = useRef<HTMLTextAreaElement>(null);
 
+  // Focus and place the caret once, when the editor opens.
+  //
+  // `draft.length` used to be a dependency, so every keystroke that changed the
+  // length re-ran this and slammed the caret to the end — editing a word in the
+  // middle of a message was impossible. Autosizing still needs to follow the
+  // text, so that part keeps its own effect below.
   useEffect(() => {
     if (editing && taRef.current) {
       taRef.current.focus();
       taRef.current.setSelectionRange(draft.length, draft.length);
-      autosize(taRef.current);
     }
-  }, [editing, draft.length]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [editing]);
+
+  useEffect(() => {
+    if (editing && taRef.current) autosize(taRef.current);
+  }, [editing, draft]);
 
   async function save() {
     if (!onEdit) return;
@@ -193,8 +203,15 @@ function AssistantBubble({
   isFresh: boolean;
   isStreaming: boolean;
 }) {
-  const rendered = useTypewriter(content, isFresh && !isStreaming);
-  const showCaret = isStreaming || rendered.length < content.length;
+  // CSS reveal, not a JS typewriter.
+  //
+  // The old implementation re-rendered ReactMarkdown over the *whole* document
+  // every 16 ms — roughly 60 full markdown re-parses a second, ~1250 of them
+  // for a 5k-character answer. It also had to be suppressed whenever the reply
+  // was genuinely streaming, which is where the two-mode gate and the
+  // `seenAtLoadRef` bookkeeping in Chat came from. Markdown is now parsed once
+  // and the reveal is a compositor-only animation.
+  const showCaret = isStreaming;
   return (
     <div className="rf-msg-row asst">
       <div className="rf-asst-wrap">
@@ -205,8 +222,11 @@ function AssistantBubble({
           <span style={{ color: "var(--fg-faint)", fontSize: 11 }}>just now</span>
         </div>
         <div className="rf-bubble-asst">
-          <div className={showCaret ? "markdown markdown-streaming" : "markdown"}>
-            <ReactMarkdown remarkPlugins={[remarkGfm]}>{rendered || ""}</ReactMarkdown>
+          <div
+            className={showCaret ? "markdown markdown-streaming" : "markdown"}
+            data-fresh={isFresh && !isStreaming ? "" : undefined}
+          >
+            <ReactMarkdown remarkPlugins={[remarkGfm]}>{content || ""}</ReactMarkdown>
           </div>
         </div>
         <div className="rf-asst-actions">
@@ -224,40 +244,16 @@ function AssistantBubble({
   );
 }
 
-function useTypewriter(content: string, enabled: boolean): string {
-  const [out, setOut] = useState<string>(() => (enabled ? "" : content));
-  const idxRef = useRef<number>(enabled ? 0 : content.length);
-  const sourceRef = useRef<string>(content);
-
-  useEffect(() => {
-    if (!enabled) {
-      idxRef.current = content.length;
-      sourceRef.current = content;
-      setOut(content);
-      return;
-    }
-    if (sourceRef.current !== content) {
-      sourceRef.current = content;
-      if (idxRef.current > content.length) idxRef.current = content.length;
-    }
-    if (idxRef.current >= content.length) {
-      setOut(content);
-      return;
-    }
-    const STEP_CHARS = 4;
-    const TICK_MS = 16;
-    const id = window.setInterval(() => {
-      idxRef.current = Math.min(content.length, idxRef.current + STEP_CHARS);
-      setOut(content.slice(0, idxRef.current));
-      if (idxRef.current >= content.length) window.clearInterval(id);
-    }, TICK_MS);
-    return () => window.clearInterval(id);
-  }, [content, enabled]);
-
-  return out;
-}
-
 function autosize(el: HTMLTextAreaElement) {
   el.style.height = "auto";
   el.style.height = `${Math.min(el.scrollHeight, 320)}px`;
 }
+
+/**
+ * Memoised: the transcript re-renders on every throttled stream tick and on the
+ * Activity Panel's 100ms elapsed-time interval, and each bubble re-parses its
+ * markdown when it does. Nothing here depends on anything but its props, so the
+ * default shallow compare is exactly right — the only reference-typed props are
+ * `siblings` (now a stable Map lookup in Chat) and the `onEdit` closure.
+ */
+export const MessageBubble = memo(MessageBubbleImpl);

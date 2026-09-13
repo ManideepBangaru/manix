@@ -68,8 +68,8 @@ def _python_exec_factory(_config: dict[str, Any]) -> BaseTool:
     """
 
     def _run(code: str) -> str:
-        import io
         import contextlib
+        import io
 
         buf = io.StringIO()
         try:

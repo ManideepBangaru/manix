@@ -119,9 +119,15 @@ Supervisor prompt is updated to "always call `find_agent` first if you're unsure
 
 **Schema hooks (already present).** None needed; this is a runtime change. We may add an `agent_configs.embedding vector(1536)` column when this lands. Postgres `pgvector` extension would be enabled then.
 
-### `@agent-name` mention syntax for direct addressing
+### ~~`@agent-name` mention syntax for direct addressing~~ — superseded 2026-09-13
 
-**Why deferred.** Always-supervisor routing covers the common case. Direct addressing is an escape hatch for when the supervisor is wrong, and we don't yet know how often that happens.
+**Status.** Superseded by [ADR-0014](docs/adr/0014-direct-to-agent-mode.md), which ships direct
+addressing as a per-*thread* binding (a second graph + a real composer picker) rather than a
+per-*message* mention. Per-message addressing was rejected because it lets one thread interleave
+routed and direct turns, which makes "what is this thread" unanswerable and the checkpoint
+namespaces inconsistent.
+
+**Why it was deferred.** Always-supervisor routing covers the common case. Direct addressing is an escape hatch for when the supervisor is wrong, and we don't yet know how often that happens.
 
 **Trigger.** User reports frustration with supervisor's choices, or LangSmith eval shows >10% routing errors.
 

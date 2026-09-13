@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { Icons } from "@/components/icons";
 
 export interface ToolApprovalPayload {
@@ -13,23 +13,36 @@ export interface ToolApprovalPayload {
 
 interface Props {
   payload: ToolApprovalPayload;
-  onResume: (decision: unknown) => void;
+  onResume: (decision: unknown) => void | Promise<void>;
+  /** True once the stream reports an error — see `decide`. */
+  resumeFailed?: boolean;
 }
 
-export function HitlApprovalCard({ payload, onResume }: Props) {
+export function HitlApprovalCard({ payload, onResume, resumeFailed }: Props) {
   const [editing, setEditing] = useState(false);
   const [argsText, setArgsText] = useState(() => JSON.stringify(payload.args, null, 2));
   const [busy, setBusy] = useState(false);
   const [parseError, setParseError] = useState<string | null>(null);
 
-  function decide(decision: unknown) {
+  // Release the card when the resume fails.
+  //
+  // `stream.submit` resolves even on failure — the SDK catches everything into
+  // its own `error` state — so neither awaiting it nor a try/catch can tell us
+  // the run died. Without this the card stayed disabled forever on a 5xx or a
+  // dropped connection, and because the composer is disabled while an interrupt
+  // is pending, reloading the page was the only way out.
+  useEffect(() => {
+    if (resumeFailed) setBusy(false);
+  }, [resumeFailed]);
+
+  async function decide(decision: unknown) {
     if (busy) return;
     setBusy(true);
     try {
-      onResume(decision);
+      await onResume(decision);
     } catch (e) {
-      // Latch `busy` until the card unmounts. Clearing it in a `finally` put it
-      // back in the same tick (`onResume` is synchronous), so React batched
+      // Latch `busy` until the card unmounts or the resume fails. Clearing it
+      // in a `finally` put it back in the same tick, so React batched
       // true→false and the busy state never rendered — the card stayed fully
       // interactive for the whole resume round-trip and read as frozen.
       setBusy(false);
@@ -41,7 +54,7 @@ export function HitlApprovalCard({ payload, onResume }: Props) {
     try {
       const parsed = JSON.parse(argsText);
       setParseError(null);
-      decide({ edit: parsed });
+      void decide({ edit: parsed });
     } catch (e) {
       setParseError(String(e));
     }

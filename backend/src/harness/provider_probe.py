@@ -11,7 +11,10 @@ never raised — so the UI always gets a clean result.
 
 from __future__ import annotations
 
+import asyncio
+import ipaddress
 from typing import Any, Literal
+from urllib.parse import urlparse
 
 import httpx
 from pydantic import BaseModel
@@ -25,6 +28,74 @@ log = get_logger(__name__)
 OLLAMA_CLOUD_DEFAULT_URL = "https://ollama.com"
 
 _TIMEOUT = 12.0
+
+# Hostnames that front cloud instance-metadata services. Blocked by name as
+# well as by address because a name can resolve to the link-local address
+# without ever appearing as a literal in the URL.
+_METADATA_HOSTS = frozenset(
+    {
+        "metadata.google.internal",
+        "metadata.goog",
+        "metadata",
+        "instance-data",
+    }
+)
+
+
+class UnsafeProbeURLError(ValueError):
+    """Raised when a caller-supplied base_url is not safe to fetch."""
+
+
+async def assert_safe_probe_url(url: str) -> None:
+    """Reject caller-supplied URLs that could reach instance metadata.
+
+    ``base_url`` arrives from the Settings UI and is fetched server-side, so it
+    is an SSRF sink: the response body (Ollama tag names) and the error string
+    are both echoed back to the caller.
+
+    Deliberately **not** a private-range blocklist. Ollama's whole point is that
+    it runs on ``localhost``, ``host.docker.internal`` or a machine on the LAN,
+    so blocking RFC1918 and loopback would break the feature it protects. What
+    is blocked is the link-local range (``169.254.0.0/16``, ``fe80::/10``) that
+    fronts every cloud metadata service, plus the well-known metadata
+    hostnames, plus any non-HTTP scheme.
+
+    Callers must also disable redirects — otherwise an allowed host can 302 to
+    ``169.254.169.254`` after this check has passed.
+    """
+    parsed = urlparse(url)
+    if parsed.scheme not in ("http", "https"):
+        raise UnsafeProbeURLError(f"unsupported scheme {parsed.scheme!r} (use http or https)")
+    host = parsed.hostname
+    if not host:
+        raise UnsafeProbeURLError("missing host")
+    if host.lower().rstrip(".") in _METADATA_HOSTS:
+        raise UnsafeProbeURLError(f"host {host!r} is a metadata endpoint")
+
+    # Resolve and check every address the name maps to, so a hostname pointing
+    # at link-local is caught as well as a bare IP literal.
+    #
+    # Resolution failure is NOT a rejection. This is a safety check, not a
+    # reachability check: `host.docker.internal` only resolves inside the
+    # container, and a dev box running `langgraph dev` would otherwise have a
+    # working Ollama config rejected outright. An unresolvable name has no
+    # link-local address to reach, and httpx will fail the connection a moment
+    # later with an honest error.
+    try:
+        infos = await asyncio.get_running_loop().getaddrinfo(
+            host, parsed.port or (443 if parsed.scheme == "https" else 80)
+        )
+    except OSError:
+        return
+
+    for info in infos:
+        addr = info[4][0]
+        try:
+            ip = ipaddress.ip_address(addr)
+        except ValueError:  # pragma: no cover - getaddrinfo returned a non-IP
+            continue
+        if ip.is_link_local:
+            raise UnsafeProbeURLError(f"host {host!r} resolves to link-local {addr}")
 
 
 class ProbeResult(BaseModel):
@@ -64,7 +135,9 @@ async def probe(
 ) -> ProbeResult:
     """Live-ping a provider with the supplied credentials. Never raises."""
     try:
-        async with httpx.AsyncClient(timeout=_TIMEOUT, follow_redirects=True) as client:
+        # follow_redirects=False: an allowed host must not be able to 302 us
+        # onto a metadata endpoint after assert_safe_probe_url has passed.
+        async with httpx.AsyncClient(timeout=_TIMEOUT, follow_redirects=False) as client:
             if provider == "anthropic":
                 r = await client.get(
                     "https://api.anthropic.com/v1/models",
@@ -88,6 +161,7 @@ async def probe(
 
             if provider == "ollama":
                 base = resolve_ollama_base(deployment, base_url, ollama_base_url)
+                await assert_safe_probe_url(base)
                 headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
                 r = await client.get(f"{base}/api/tags", headers=headers)
                 if r.status_code != 200:
@@ -128,7 +202,8 @@ async def list_ollama_models(*, base_url: str, api_key: str | None = None) -> li
     base = base_url.rstrip("/")
     headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
     try:
-        async with httpx.AsyncClient(timeout=_TIMEOUT, follow_redirects=True) as client:
+        await assert_safe_probe_url(base)
+        async with httpx.AsyncClient(timeout=_TIMEOUT, follow_redirects=False) as client:
             r = await client.get(f"{base}/api/tags", headers=headers)
             if r.status_code != 200:
                 return []

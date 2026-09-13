@@ -45,7 +45,7 @@ RUN uv pip install --system -c /api/constraints.txt -e .
 # The langgraph-api base image's entrypoint reads LANGSERVE_GRAPHS, which is
 # set from langgraph.json by `langgraph build`. Replicate that here so our
 # graph + custom HTTP app are picked up automatically.
-ENV LANGSERVE_GRAPHS='{"supervisor": "/deps/harness/src/harness/supervisor.py:make_supervisor_graph"}' \
+ENV LANGSERVE_GRAPHS='{"supervisor": "/deps/harness/src/harness/supervisor.py:make_supervisor_graph", "agent": "/deps/harness/src/harness/direct.py:make_direct_graph"}' \
     LANGGRAPH_HTTP='{"app": "/deps/harness/src/harness/control_plane/app.py:app"}'
 
 EXPOSE 8000
