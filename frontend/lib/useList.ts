@@ -23,6 +23,11 @@ export function useList<T>(
   // The fetcher is almost always an inline arrow, so it cannot be a dependency
   // without re-fetching on every render. `deps` is the caller's explicit answer
   // to "when should this run again?".
+  //
+  // The `[]` default is a fresh array on every call — safe only because
+  // useCallback compares element-by-element and two empty arrays are equal. If
+  // you pass `deps`, pass a stable reference or primitives: an inline
+  // `[{ id }]` is a new object each render and will re-fetch in a loop.
   const reload = useCallback(() => {
     fetcher()
       .then(setData)

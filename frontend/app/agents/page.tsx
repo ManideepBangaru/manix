@@ -1,7 +1,7 @@
 "use client";
 
 import Link from "next/link";
-import { useEffect, useMemo, useState } from "react";
+import { useMemo, useState } from "react";
 import { Icons } from "@/components/icons";
 import { listAgents, type Agent } from "@/lib/control-plane";
 import { useList } from "@/lib/useList";
