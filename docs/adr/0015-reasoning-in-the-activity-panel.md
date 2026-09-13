@@ -113,9 +113,20 @@ rather than silently emptying the panel.
    store-not-stream design consumes. The fallback plan (move capture to the
    messages `invoke_subagent` returns) is unnecessary.
 
-The capture point is `_emit_message_chunk`, accumulating into a list that
-`invoke_subagent` returns — the same shape the `ask_user` exchange already uses,
-so the two durable side-channels stay symmetrical.
+**Amendment, 2026-09-13 (same day).** The capture point above was wrong, and
+the spike did not reach far enough to catch it. LangGraph's node-end emitter
+drops anything produced inside a **nested** graph unless the stream asks for
+`subgraphs=True` (`if not self.subgraphs and len(ns) > 0: return`), and
+deepagents nests its agent loop — so the subagent model's own message never
+reached `_emit_message_chunk` and capture was always empty, with every flag,
+provider and transport correct. The spike's finding stands (a `nostream` model's
+finished message *is* emitted at node end); it just measured a single-node graph
+and so never exercised the namespace gate.
+
+Capture therefore reads the **final messages** on the subagent's returned
+state, which carry everything it produced regardless of namespace and depend on
+nothing about streaming. That was listed above as the fallback; it should have
+been the first choice.
 
 ## Consequences
 

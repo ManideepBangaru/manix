@@ -2564,3 +2564,35 @@ Anthropic was unaffected: `thinking` works on its single transport.
 `backend/tests/test_nostream_reasoning_reach.py` (+3 tests).
 
 **Classification.** Tweak — one function, no schema change.
+
+---
+
+### 2026-09-13 — Fix: reasoning capture read the wrong source
+
+Reasoning produced `blocks=0` on every dispatch with the flag applied, the
+model correct (`gpt-5.6-luna`) and the transport correct. The capture point was
+wrong.
+
+`_collect_reasoning` hooked `_drive`'s messages stream. LangGraph's node-end
+emitter drops anything produced inside a **nested** graph unless the stream
+asks for `subgraphs=True` — `if not self.subgraphs and len(ns) > 0: return` in
+`pregel/_messages.py` — and deepagents nests its agent loop. So the subagent
+model's own message never arrived. The ADR-0015 spike's finding was correct but
+incomplete: it proved a `nostream` model's finished message *is* emitted at node
+end, measured on a single-node graph, and so never exercised the namespace gate.
+
+Capture now reads the **final messages** on the subagent's returned state
+(`_reasoning_from_messages`), which carry everything it produced regardless of
+namespace and depend on nothing about streaming. ADR-0015 had listed this as the
+fallback; it should have been the first choice, and the ADR is amended to say so.
+
+`subagent.reasoning_captured` now also logs `block_kinds` — the content-block
+types actually seen — which separates "the provider withheld the summary" from
+"we looked in the wrong place". That distinction cost several rebuilds to
+establish by elimination.
+
+**Files.** `backend/src/harness/subagent_dispatch.py`,
+`backend/tests/test_nostream_reasoning_reach.py` (rewritten against the new
+API), `docs/adr/0015-reasoning-in-the-activity-panel.md`.
+
+**Classification.** Tweak — one function moved, one log field added.

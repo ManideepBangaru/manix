@@ -112,69 +112,74 @@ async def test_the_tag_still_suppresses_token_streaming() -> None:
 
 # ---------------------------------------------------------------------------
 # Capture: what the dispatch keeps, and what it refuses to keep
+#
+# Read off the FINAL messages, not the stream. The stream's node-end emitter
+# drops anything from a nested graph unless asked for `subgraphs=True`, and
+# deepagents nests its agent loop — so a stream-based capture collected nothing
+# while every flag looked correct.
 # ---------------------------------------------------------------------------
 
 
-def _block(text: str) -> dict[str, Any]:
-    return {"type": "reasoning", "reasoning": text}
-
-
-def _payload(*blocks: dict[str, Any]) -> tuple[Any, dict[str, Any]]:
-    """Shape `_collect_reasoning` receives: (message, metadata)."""
-
-    class _Msg:
-        content_blocks = list(blocks)
-
-    return (_Msg(), {})
+def _thinking(text: str) -> AIMessage:
+    """Anthropic's wire shape."""
+    return AIMessage(
+        content=[{"type": "thinking", "thinking": text, "signature": "s"}],
+        response_metadata={"model_provider": "anthropic"},
+    )
 
 
 def test_collect_keeps_reasoning_blocks_in_order() -> None:
-    from harness.subagent_dispatch import _collect_reasoning
+    from harness.subagent_dispatch import _reasoning_from_messages
 
-    out: list[str] = []
-    _collect_reasoning(out, _payload(_block("First thought."), {"type": "text", "text": "hi"}))
-    _collect_reasoning(out, _payload(_block("Second thought.")))
-    assert out == ["First thought.", "Second thought."]
+    out, kinds = _reasoning_from_messages([_thinking("First."), _thinking("Second.")])
+    assert out == ["First.", "Second."]
+    assert "reasoning" in kinds
 
 
 def test_collect_caps_at_the_budget_and_marks_the_cut() -> None:
     """`activity_log` is cumulative and re-sent on every values event, so an
     unbounded thought would be paid for on every stream update for the life of
     the thread."""
-    from harness.subagent_dispatch import _REASONING_CAP_CHARS, _collect_reasoning
+    from harness.subagent_dispatch import _REASONING_CAP_CHARS, _reasoning_from_messages
 
-    out: list[str] = []
-    _collect_reasoning(out, _payload(_block("x" * (_REASONING_CAP_CHARS * 2))))
+    out, _ = _reasoning_from_messages(
+        [_thinking("x" * (_REASONING_CAP_CHARS * 2)), _thinking("later thought")]
+    )
     assert len("".join(out)) <= _REASONING_CAP_CHARS + 1
     assert out[0].endswith("…")
-
-    # Anything after the cap is dropped, not appended past it.
-    _collect_reasoning(out, _payload(_block("later thought")))
     assert "later thought" not in "".join(out)
 
 
-def test_collect_ignores_everything_that_is_not_reasoning() -> None:
-    from harness.subagent_dispatch import _collect_reasoning
+def test_collect_reports_the_kinds_it_saw() -> None:
+    """This is what separates "the provider withheld the summary" from "we
+    looked in the wrong place"."""
+    from harness.subagent_dispatch import _reasoning_from_messages
 
-    out: list[str] = []
-    _collect_reasoning(out, _payload({"type": "text", "text": "the answer"}))
-    _collect_reasoning(out, _payload(_block("   ")))
-    _collect_reasoning(out, "not a payload tuple")
+    out, kinds = _reasoning_from_messages(
+        [AIMessage(content=[{"type": "text", "text": "the answer"}])]
+    )
+    assert out == []
+    assert kinds == {"text"}
+
+
+def test_collect_ignores_blank_reasoning() -> None:
+    from harness.subagent_dispatch import _reasoning_from_messages
+
+    out, _ = _reasoning_from_messages([_thinking("   ")])
     assert out == []
 
 
 def test_collect_survives_a_message_whose_blocks_will_not_parse() -> None:
     """`content_blocks` parses lazily; a malformed block must not fail the
     dispatch it was only narrating."""
-    from harness.subagent_dispatch import _collect_reasoning
+    from harness.subagent_dispatch import _reasoning_from_messages
 
     class _Exploding:
         @property
         def content_blocks(self) -> Any:
             raise ValueError("unparseable content")
 
-    out: list[str] = []
-    _collect_reasoning(out, (_Exploding(), {}))
+    out, _ = _reasoning_from_messages([_Exploding()])  # type: ignore[list-item]
     assert out == []
 
 
@@ -290,7 +295,7 @@ def test_openai_summaries_normalise_to_reasoning_blocks() -> None:
     reading `.get("reasoning")` is right for both. If a LangChain upgrade stops
     flattening, this fails instead of the panel going quietly empty on OpenAI.
     """
-    from harness.subagent_dispatch import _collect_reasoning
+    from harness.subagent_dispatch import _reasoning_from_messages
 
     msg = AIMessage(
         content=[
@@ -307,6 +312,6 @@ def test_openai_summaries_normalise_to_reasoning_blocks() -> None:
         response_metadata={"model_provider": "openai"},
     )
 
-    out: list[str] = []
-    _collect_reasoning(out, (msg, {}))
+    out, kinds = _reasoning_from_messages([msg])
     assert out == ["Checking this week's AI news.", "Then grouping by topic."]
+    assert kinds == {"reasoning", "text"}

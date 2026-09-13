@@ -354,9 +354,6 @@ async def invoke_subagent(
     # node can persist them: the live custom events are the only other record
     # and they die with the browser session.
     asks: list[dict[str, Any]] = []
-    # Reasoning blocks this dispatch produced, in order, capped. Same shape as
-    # `asks`: collected here, returned, persisted by the node (ADR-0015).
-    reasoning: list[str] = []
 
     async def _drive(drive_input: Any) -> tuple[dict[str, Any], Interrupt | None]:
         """Stream one leg of the subagent; return (values, pending_interrupt).
@@ -378,7 +375,6 @@ async def invoke_subagent(
                 mode, payload = event
                 if mode == "messages":
                     _emit_message_chunk(writer, payload, build, call_id, seen_tool_call_ids)
-                    _collect_reasoning(reasoning, payload)
                 elif mode == "values" and isinstance(payload, dict):
                     final_state = payload
         except GraphInterrupt:
@@ -467,21 +463,36 @@ async def invoke_subagent(
             _record_ask(asks, payload, decision)
             values, pending = await _drive(Command(resume=decision))
 
-    # Says which of the three silences you are looking at: the flag never
-    # reached the build (no `reasoning_enabled` line at all), the provider
-    # declined (`reasoning_unsupported`), or the model answered without
-    # thinking (`blocks=0` here).
+    result: dict[str, Any] = values or {}
+
+    msgs: list[BaseMessage] = result.get("messages", []) or []
+
+    # Reasoning is read off the FINAL messages, not off the stream.
+    #
+    # The first cut hooked `_drive`'s messages stream, which was wrong for a
+    # reason the spike did not reach: LangGraph's node-end emitter drops
+    # anything from a nested graph unless the stream asks for `subgraphs=True`
+    # (`if not self.subgraphs and len(ns) > 0: return`), and deepagents nests
+    # its agent loop. So the model's own message never arrived and capture was
+    # always empty — with every flag correct, which is what made it so
+    # confusing to diagnose.
+    #
+    # The subagent's final state carries every message it produced, whatever
+    # namespace produced it, so reading it here depends on nothing about
+    # streaming. ADR-0015 named this as the fallback; it should have been the
+    # first choice.
+    reasoning, seen_kinds = _reasoning_from_messages(msgs)
     log.info(
         "subagent.reasoning_captured",
         agent=build.name,
         call_id=call_id,
         blocks=len(reasoning),
         chars=sum(len(b) for b in reasoning),
+        # Distinguishes "the provider withheld the summary" (no `reasoning`
+        # kind present at all) from "we looked in the wrong place" (it is
+        # there and we collected none).
+        block_kinds=sorted(seen_kinds),
     )
-
-    result: dict[str, Any] = values or {}
-
-    msgs: list[BaseMessage] = result.get("messages", []) or []
     if not msgs:
         content = "(subagent returned no messages)"
     else:
@@ -509,52 +520,57 @@ async def invoke_subagent(
 _REASONING_CAP_CHARS = 4000
 
 
-def _collect_reasoning(out: list[str], payload: Any) -> None:
-    """Pull `reasoning` content blocks off a node-end message.
+def _reasoning_from_messages(
+    msgs: list[BaseMessage],
+) -> tuple[list[str], set[str]]:
+    """Pull reasoning text out of a finished dispatch's messages.
 
-    Reachable *because* of how `nostream` works, which is not obvious: the tag
-    gates the model-level callbacks, so no token deltas arrive — but the
-    node-end emission that carries the finished `AIMessage` has no such gate,
-    and its `content_blocks` include reasoning. Proven in
-    `tests/test_nostream_reasoning_reach.py`; if that test ever fails, this
-    silently collects nothing.
+    Returns the capped blocks plus every content-block kind seen, so the caller
+    can log the difference between "the provider sent no reasoning" and "we
+    failed to read the reasoning it sent".
 
-    So there are no deltas to stitch: each message contributes whole blocks.
+    Both providers are handled by one path: LangChain normalises Anthropic's
+    `{"type": "thinking", "thinking": ...}` and OpenAI's `{"type": "reasoning",
+    "summary": [{"type": "summary_text", ...}]}` into the same
+    `{"type": "reasoning", "reasoning": "..."}` block — one per summary entry
+    in OpenAI's case. Pinned by
+    `tests/test_nostream_reasoning_reach.py`.
     """
-    if not isinstance(payload, tuple):
-        return
-    parts = cast("tuple[Any, ...]", payload)
-    if len(parts) < 1:
-        return
-    chunk: Any = parts[0]
-    try:
-        # `content_blocks` parses `content` lazily, so this can raise on a
-        # shape LangChain does not recognise. A malformed block must not fail
-        # the dispatch it was narrating.
-        blocks: Any = getattr(chunk, "content_blocks", None)
-    except Exception:  # pragma: no cover - lazy parse on exotic content
-        return
-    if not isinstance(blocks, list):
-        return
-    used = sum(len(t) for t in out)
-    for block_any in cast("list[Any]", blocks):
-        if not isinstance(block_any, dict):
+    out: list[str] = []
+    kinds: set[str] = set()
+    used = 0
+    for m in msgs:
+        try:
+            # `content_blocks` parses `content` lazily, so this can raise on a
+            # shape LangChain does not recognise. A malformed block must not
+            # fail the dispatch it was only narrating.
+            blocks: Any = getattr(m, "content_blocks", None)
+        except Exception:  # pragma: no cover - lazy parse on exotic content
             continue
-        block = cast("dict[str, Any]", block_any)
-        if block.get("type") != "reasoning":
+        if not isinstance(blocks, list):
             continue
-        text_any: Any = block.get("reasoning")
-        if not isinstance(text_any, str) or not text_any.strip():
-            continue
-        text_val: str = text_any.strip()
-        if used >= _REASONING_CAP_CHARS:
-            return
-        room = _REASONING_CAP_CHARS - used
-        if len(text_val) > room:
-            out.append(text_val[:room] + "…")
-            return
-        out.append(text_val)
-        used += len(text_val)
+        for block_any in cast("list[Any]", blocks):
+            if not isinstance(block_any, dict):
+                continue
+            block = cast("dict[str, Any]", block_any)
+            kind_any: Any = block.get("type")
+            if isinstance(kind_any, str):
+                kinds.add(kind_any)
+            if kind_any != "reasoning":
+                continue
+            text_any: Any = block.get("reasoning")
+            if not isinstance(text_any, str) or not text_any.strip():
+                continue
+            text_val: str = text_any.strip()
+            if used >= _REASONING_CAP_CHARS:
+                return out, kinds
+            room = _REASONING_CAP_CHARS - used
+            if len(text_val) > room:
+                out.append(text_val[:room] + "…")
+                return out, kinds
+            out.append(text_val)
+            used += len(text_val)
+    return out, kinds
 
 
 def _record_ask(
