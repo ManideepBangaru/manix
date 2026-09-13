@@ -10,12 +10,17 @@
  * state or touches the stream; everything takes props.
  */
 
+import { useEffect, useState } from "react";
 import { Icons } from "@/components/icons";
-import type { AskUserPayloadV1 } from "@/lib/control-plane";
+import {
+  generateChatExamples,
+  type AskUserPayloadV1,
+  type ChatExample,
+} from "@/lib/control-plane";
 import type { BoundAgent } from "./Chat";
 
-/** Cycled so a list of agents still reads as four distinct cards, not a column
- *  of the same glyph. Purely decorative — an agent has no icon of its own. */
+/** Cycled so the cards read as distinct suggestions, not a column of the same
+ *  glyph. Purely decorative — an agent has no icon of its own. */
 const SUGGEST_ICONS = [Icons.Tool, Icons.Stack, Icons.Sparkle, Icons.Paper];
 
 export function EmptyHero({
@@ -30,12 +35,39 @@ export function EmptyHero({
   /** False until `/agents` has answered — an empty list before that means
    *  "not fetched yet", not "you have none". */
   agentsLoaded: boolean;
-  /** Bind the composer to an agent. Omitted when the thread is already bound. */
-  onPick?: (next: { id: string; name: string }) => void;
+  /** Put an example in the composer, bound to the agent it came from. */
+  onPick?: (example: { text: string; agent: BoundAgent }) => void;
 }) {
-  // When the thread is already bound, the only relevant agent is that one.
-  const shown = agent ? agents.filter((a) => a.id === agent.id) : agents;
-  const pickable = !agent && !!onPick;
+  const [examples, setExamples] = useState<ChatExample[] | null>(null);
+
+  // Drafted fresh every time an empty chat is opened, on the owner's default
+  // model. Deliberately not cached: the roster and its descriptions change as
+  // agents are edited, and a stale example is worse than a slightly slower one.
+  //
+  // Fails soft — the endpoint returns `[]` on any error, and a failed fetch
+  // leaves `examples` empty. A blank area is a fine empty chat; an error
+  // banner on every new chat is not.
+  useEffect(() => {
+    if (!agentsLoaded || agents.length === 0) return;
+    let cancelled = false;
+    generateChatExamples()
+      .then((rows) => {
+        if (!cancelled) setExamples(rows);
+      })
+      .catch(() => {
+        if (!cancelled) setExamples([]);
+      });
+    return () => {
+      cancelled = true;
+    };
+    // Re-drafted when the roster changes, not on every render.
+  }, [agentsLoaded, agents.map((a) => a.id).join(",")]);
+
+  // A bound thread only talks to its own agent, so only its examples apply.
+  const shown = (examples ?? []).filter(
+    (e) => !agent || e.agent_id === agent.id,
+  );
+  const loading = agentsLoaded && agents.length > 0 && examples === null;
 
   return (
     <div className="rf-empty">
@@ -50,43 +82,45 @@ export function EmptyHero({
             : "The supervisor will pick a subagent and brief them. You stay in the loop and approve anything risky."}
         </p>
       </div>
-      {shown.length > 0 ? (
+
+      {loading ? (
+        <div className="rf-suggest-grid" aria-hidden>
+          {[0, 1, 2, 3].map((i) => (
+            <div key={i} className="rf-suggest rf-suggest-ghost">
+              <span className="rf-suggest-icon" />
+              <span style={{ flex: 1 }}>
+                <span className="title" />
+                <div className="sub" />
+              </span>
+            </div>
+          ))}
+        </div>
+      ) : shown.length > 0 ? (
         <div className="rf-suggest-grid">
-          {shown.map((a, i) => {
+          {shown.map((e, i) => {
             const Icon = SUGGEST_ICONS[i % SUGGEST_ICONS.length];
-            const body = (
-              <>
-                <span className="rf-suggest-icon"><Icon size={14} /></span>
-                <span>
-                  <span className="title">{a.name}</span>
-                  <div className="sub">
-                    {a.description?.trim() || "No description yet."}
-                  </div>
-                </span>
-              </>
-            );
-            // The card has always had `cursor: pointer` and a hover lift while
-            // being an inert <div> — the same promise-nothing affordance
-            // ADR-0014 found on the route chip. Clicking now does the obvious
-            // thing: bind the thread to that agent.
-            return pickable ? (
+            return (
               <button
-                key={a.id}
+                key={`${e.agent_id}-${i}`}
                 type="button"
                 className="rf-suggest"
-                onClick={() => onPick?.({ id: a.id, name: a.name })}
-                title={`Talk to ${a.name} directly`}
+                onClick={() =>
+                  onPick?.({
+                    text: e.prompt,
+                    agent: { id: e.agent_id, name: e.agent_name },
+                  })
+                }
               >
-                {body}
+                <span className="rf-suggest-icon"><Icon size={14} /></span>
+                <span>
+                  <span className="title">{e.prompt}</span>
+                  <div className="sub">{e.agent_name}</div>
+                </span>
               </button>
-            ) : (
-              <div key={a.id} className="rf-suggest" style={{ cursor: "default" }}>
-                {body}
-              </div>
             );
           })}
         </div>
-      ) : agentsLoaded ? (
+      ) : agentsLoaded && agents.length === 0 ? (
         // First boot, or every agent disabled. The old copy advertised four
         // agents that did not exist — an Engineer, an Analyst, a Researcher and
         // a Writer — which is a worse first run than saying there are none.
@@ -103,12 +137,13 @@ export function EmptyHero({
           </a>
         </div>
       ) : null}
+
       <div className="rf-empty-foot">
         <span>
           {agent
             ? `Direct to ${agent.name}`
-            : shown.length > 0
-              ? `Manix routes to ${shown.length} subagent${shown.length === 1 ? "" : "s"}`
+            : agents.length > 0
+              ? `Manix routes to ${agents.length} subagent${agents.length === 1 ? "" : "s"}`
               : "Manix routes to your subagents"}
         </span>
         <span className="dotsep" />

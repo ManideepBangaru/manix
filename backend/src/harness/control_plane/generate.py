@@ -18,12 +18,14 @@ from typing import Any
 
 from langchain_core.messages import HumanMessage, SystemMessage
 from pydantic import BaseModel, Field
+from sqlalchemy import text
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
 
 from harness import model_registry
 from harness.control_plane._helpers import current_user_id, err, ok, parse_body
+from harness.db import connection
 from harness.logging_setup import get_logger
 from harness.model_registry import UnknownModelError
 from harness.models import GenerateAgentPromptRequest, GenerateSkillRequest
@@ -52,6 +54,25 @@ class _AgentPromptDraft(BaseModel):
             "The full operating instructions the subagent itself follows, "
             "written in the second person ('You are ...'). Markdown allowed."
         )
+    )
+
+
+class _ChatExample(BaseModel):
+    agent_name: str = Field(
+        description="Exactly one of the agent names given, verbatim."
+    )
+    prompt: str = Field(
+        description=(
+            "A short first-person request a user would actually type to start "
+            "a conversation with that agent. One sentence, under 80 characters, "
+            "no trailing period, no quotes."
+        )
+    )
+
+
+class _ChatExamplesDraft(BaseModel):
+    examples: list[_ChatExample] = Field(
+        description="One example per agent, in the order the agents were given."
     )
 
 
@@ -89,6 +110,24 @@ tasks, expected output format, and any guardrails implied by the description. \
 Be specific and actionable — no generic filler, and do not invent capabilities \
 the description doesn't imply. Use short markdown sections or bullet lists \
 where they aid clarity.
+
+Return structured output only."""
+
+_CHAT_EXAMPLES_SYSTEM_PROMPT = """You write example opening messages for a \
+personal multi-agent assistant's empty chat screen.
+
+You are given the user's own subagents — each with a name and a description \
+written for the supervisor that routes to it. For EACH agent, write one \
+example request the user might type to start a conversation that would be \
+routed to that agent.
+
+Rules:
+- First person, as the user speaking ("Find me ...", "Summarise ...").
+- Concrete and specific enough to be worth clicking — not "Help me with movies".
+- Under 80 characters. No trailing period. No quotes. No agent names in the text.
+- Stay inside what the agent's description actually claims. Do not invent \
+capabilities it does not have.
+- Exactly one example per agent, using the agent's name verbatim.
 
 Return structured output only."""
 
@@ -202,7 +241,66 @@ async def generate_skill(request: Request) -> Response:
     )
 
 
+async def generate_chat_examples(request: Request) -> Response:
+    """Draft one example opening message per enabled subagent.
+
+    Feeds the empty-chat screen. Unlike the other two routes in this module
+    this is **not** user-clicked — it fires when a new chat is opened — so it
+    fails soft like ``memory_extract`` rather than surfacing a toast: on any
+    error the caller gets ``[]`` and simply renders no cards. A blank area is a
+    fine empty chat; an error banner on every new chat is not.
+
+    The roster is read here rather than taken from the request so the client
+    cannot ask us to describe agents it does not own.
+    """
+    user_id = current_user_id(request)
+    sql = text(
+        """
+        SELECT id, name, description FROM agent_configs
+        WHERE (owner_id = :u OR visibility = 'public')
+          AND subagent_enabled IS NOT FALSE
+        ORDER BY name
+        """
+    )
+    async with connection() as conn:
+        rows = (await conn.execute(sql, {"u": user_id})).mappings().all()
+    roster = [dict(r) for r in rows]
+    if not roster:
+        return ok([])
+
+    by_name = {str(r["name"]): r for r in roster}
+    listing = "\n".join(
+        f"- {r['name']}: {str(r['description'] or '').strip() or '(no description)'}"
+        for r in roster
+    )
+    draft = await _generate(
+        user_id,
+        _CHAT_EXAMPLES_SYSTEM_PROMPT,
+        f"The user's subagents:\n{listing}",
+        _ChatExamplesDraft,
+    )
+    if isinstance(draft, JSONResponse):
+        log.info("generate.chat_examples_soft_failed", user_id=user_id)
+        return ok([])
+
+    out: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for ex in draft.examples:
+        row = by_name.get(ex.agent_name.strip())
+        prompt = ex.prompt.strip()
+        # Drop hallucinated agent names and duplicates rather than showing a
+        # card that routes nowhere.
+        if row is None or not prompt or ex.agent_name.strip() in seen:
+            continue
+        seen.add(ex.agent_name.strip())
+        out.append(
+            {"agent_id": str(row["id"]), "agent_name": str(row["name"]), "prompt": prompt}
+        )
+    return ok(out)
+
+
 routes: list[Route] = [
     Route("/generate/agent-prompt", generate_agent_prompt, methods=["POST"]),
     Route("/generate/skill", generate_skill, methods=["POST"]),
+    Route("/generate/chat-examples", generate_chat_examples, methods=["POST"]),
 ]

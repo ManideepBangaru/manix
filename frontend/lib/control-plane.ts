@@ -55,6 +55,17 @@ export interface Agent {
 }
 
 export const listAgents = () => call<Agent[]>("/agents");
+
+/** One example opening message, drafted for the empty-chat screen. */
+export interface ChatExample {
+  agent_id: string;
+  agent_name: string;
+  prompt: string;
+}
+/** Drafts one example per enabled agent on the owner's default model. Fails
+ *  soft server-side: any error comes back as `[]`, never a toast. */
+export const generateChatExamples = () =>
+  call<ChatExample[]>("/generate/chat-examples", { method: "POST", body: "{}" });
 export const getAgent = (id: string) => call<Agent>(`/agents/${id}`);
 export const createAgent = (body: Partial<Agent>) =>
   call<Agent>("/agents", { method: "POST", body: JSON.stringify(body) });

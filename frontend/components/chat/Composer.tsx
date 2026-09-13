@@ -16,6 +16,10 @@ interface Props {
   routeOptions?: RouteOption[];
   onRouteChange?: (next: { id: string; name: string } | null) => void;
   routeLocked?: boolean;
+  /** Text to drop into the input, from outside. Bump `seq` to apply the same
+   *  text again — the value alone cannot distinguish "clicked the same example
+   *  twice" from a re-render. */
+  prefill?: { text: string; seq: number };
 }
 
 export function Composer({
@@ -27,6 +31,7 @@ export function Composer({
   routeOptions = [],
   onRouteChange,
   routeLocked,
+  prefill,
 }: Props) {
   const [value, setValue] = useState("");
   const ref = useRef<HTMLTextAreaElement>(null);
@@ -40,6 +45,21 @@ export function Composer({
     if (wasDisabled.current && !disabled) ref.current?.focus();
     wasDisabled.current = !!disabled;
   }, [disabled]);
+
+  // Applied on `seq`, not on the text: clicking the same example twice must
+  // refill an input the user has since cleared.
+  useEffect(() => {
+    if (!prefill) return;
+    setValue(prefill.text);
+    const el = ref.current;
+    if (!el) return;
+    el.focus();
+    // Caret to the end, so typing continues the example rather than prefixing
+    // it, and the box resizes to whatever was dropped in.
+    el.setSelectionRange(prefill.text.length, prefill.text.length);
+    requestAnimationFrame(grow);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [prefill?.seq]);
 
   function grow() {
     const el = ref.current;

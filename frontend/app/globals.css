@@ -996,6 +996,24 @@ kbd {
   background: color-mix(in oklab, var(--accent) 4%, var(--bg-elev));
   transform: translateY(-1px);
 }
+/* Placeholder cards while the examples are being drafted. They are generated
+ * per empty chat on the owner's default model, so there is a real wait. */
+.rf-suggest-ghost { cursor: default; pointer-events: none; }
+.rf-suggest-ghost .rf-suggest-icon,
+.rf-suggest-ghost .title,
+.rf-suggest-ghost .sub {
+  background: color-mix(in oklab, var(--fg) 8%, transparent);
+  border-radius: 6px; color: transparent;
+  animation: rf-await-pulse 1.6s ease-in-out infinite;
+}
+.rf-suggest-ghost .title { height: 12px; width: 80%; }
+.rf-suggest-ghost .sub { height: 10px; width: 40%; margin-top: 7px; }
+@media (prefers-reduced-motion: reduce) {
+  .rf-suggest-ghost .rf-suggest-icon,
+  .rf-suggest-ghost .title,
+  .rf-suggest-ghost .sub { animation: none; }
+}
+
 .rf-suggest-icon {
   width: 28px; height: 28px; border-radius: 8px;
   background: var(--accent-soft); color: var(--accent);

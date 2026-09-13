@@ -2136,7 +2136,53 @@ Confirmed against the LangChain docs: Anthropic `thinking` blocks and OpenAI
 
 ---
 
-### 2026-09-13 — Empty-chat suggestions come from the real agent list (tweak)
+### 2026-09-13 — Empty-chat cards are generated example queries (tweak)
+
+Supersedes the entry below, from an hour earlier. That one replaced four
+fictional agents with the owner's real ones — correct data, wrong shape: a grid
+of agent name + description reads as an entry gate to the agents, not as
+something to ask.
+
+The cards are now **example queries**, one per enabled agent, drafted by
+`POST /generate/chat-examples`:
+
+- The endpoint reads the roster itself (name + description) rather than taking
+  it from the request, so a client cannot ask us to describe agents it does not
+  own. Structured output on the owner's default model, same `_generate` helper
+  the agent-prompt and skill drafts use. Examples naming an agent that is not on
+  the roster, or duplicating one, are dropped — a card that routes nowhere is
+  worse than one fewer card.
+- **It fails soft**, unlike the other two routes in that module. Those are
+  user-clicked and surface a toast; this fires on opening a chat, so any error
+  returns `[]` and the area is simply blank. An error banner on every new chat
+  would be worse than no cards.
+- **Drafted fresh per empty chat, deliberately** (owner's call, made with the
+  cost stated): a model call and a visible wait each time, against always
+  matching the current roster and descriptions. Skeleton cards cover the wait.
+- **Clicking prefills the composer** rather than sending — you can edit the
+  wording first — and binds the thread to the agent the example was written
+  for, since the route chip locks once the thread has a message. The prefill is
+  keyed on a `seq` counter, not the text: clicking the same card twice after
+  clearing the box has to refill it.
+- Zero agents still says so and links to `/agents`; `agentsLoaded` still
+  prevents that claim from flashing during the fetch.
+
+**Files.** `backend/src/harness/control_plane/generate.py`,
+`frontend/lib/control-plane.ts`, `frontend/components/chat/ChatChrome.tsx`,
+`frontend/components/chat/Chat.tsx`, `frontend/components/chat/Composer.tsx`,
+`frontend/app/globals.css`, `frontend/components/chat/__tests__/EmptyHero.test.tsx`
+(6 tests), `frontend/components/chat/__tests__/Composer.test.tsx` (+1).
+
+**Considered and rejected:** an `example_prompts` column on `agent_configs`,
+authored once and AI-draftable. Cheaper at runtime and editable, but the owner
+chose freshness over the migration.
+
+**Classification.** Tweak — one additive route, three frontend components. No
+schema change.
+
+---
+
+### 2026-09-13 — Empty-chat suggestions come from the real agent list (tweak, superseded above)
 
 `EmptyHero` advertised four hardcoded agents — an Engineer, an Analyst, a
 Researcher and a Writer — none of which exist in any install. On a first boot

@@ -94,6 +94,8 @@ export function Chat({ threadId }: Props) {
   // The empty hero lists real agents, so it must not claim there are none
   // during the fetch — that flashed on every new chat.
   const [agentsLoaded, setAgentsLoaded] = useState(false);
+  // Example clicked on the empty screen, handed to the composer.
+  const [prefill, setPrefill] = useState<{ text: string; seq: number }>();
 
   // "New chat" reset, driven by an event rather than by navigation.
   //
@@ -604,7 +606,12 @@ export function Chat({ threadId }: Props) {
               agent={boundAgent}
               agents={agents}
               agentsLoaded={agentsLoaded}
-              onPick={setBoundAgent}
+              onPick={({ text, agent }) => {
+                // Bind first: the example was written for that specialist, and
+                // the picker locks as soon as the thread has a message.
+                setBoundAgent(agent);
+                setPrefill((p) => ({ text, seq: (p?.seq ?? 0) + 1 }));
+              }}
             />
           ) : null}
 
@@ -757,6 +764,7 @@ export function Chat({ threadId }: Props) {
             // different graphs with different state, so switching mid-thread
             // would leave a half-routed transcript behind.
             routeLocked={messages.length > 0}
+            prefill={prefill}
           />
         </div>
       </div>
