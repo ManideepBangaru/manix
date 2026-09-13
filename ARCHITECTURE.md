@@ -2534,3 +2534,33 @@ new chat" to see reasoning was wrong.
 `backend/tests/test_nostream_reasoning_reach.py` (+4 tests).
 
 **Classification.** Tweak — a bug fix in the read path plus its regression test.
+
+---
+
+### 2026-09-13 — Fix: OpenAI reasoning needs the Responses transport
+
+Reasoning was enabled, logged as enabled, and produced nothing on OpenAI —
+permanently. Two faults in `_apply_reasoning`, both from setting `reasoning`
+and stopping there:
+
+1. **Summaries exist only on `/v1/responses`.** Chat Completions never returns
+   reasoning content: an o-series model reasons internally and the tokens are
+   simply not in the response. The harness routes OpenAI to Chat Completions
+   unless the model *name* forces Responses
+   (`model_registry._prefers_responses_api`, scoped to `gpt-5.` and codex), so
+   an `o3` agent sat on the one transport that cannot return what was being
+   asked for. Enabling reasoning now sets `use_responses_api = True`.
+2. **Only some OpenAI models reason at all.** Sending `reasoning` to `gpt-4o`
+   is an API error, so an agent left on a non-reasoning model would have broken
+   every dispatch it made rather than quietly doing without.
+   `_OPENAI_REASONING_PREFIXES` gates it — a name heuristic carrying the same
+   caveat as its neighbour in `model_registry`, kept deliberately narrow
+   because a model wrongly included 400s the dispatch while one wrongly
+   excluded only logs `reasoning_unsupported`.
+
+Anthropic was unaffected: `thinking` works on its single transport.
+
+**Files.** `backend/src/harness/subagent_factory.py`,
+`backend/tests/test_nostream_reasoning_reach.py` (+3 tests).
+
+**Classification.** Tweak — one function, no schema change.

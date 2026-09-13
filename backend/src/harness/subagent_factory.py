@@ -300,7 +300,22 @@ _ANSWER_HEADROOM = 4096
 REASONING_PROVIDERS: frozenset[str] = frozenset({"anthropic", "openai"})
 
 
-def _apply_reasoning(model: BaseChatModel, provider: str, budget: int | None) -> bool:
+#: OpenAI families that actually produce reasoning. A name-prefix heuristic,
+#: with the same caveat `model_registry._OPENAI_RESPONSES_ONLY_PREFIXES`
+#: carries: it will go stale, and the durable fix is a capability column on
+#: `models` (migration 006's `deployment` is the precedent). Kept narrow on
+#: purpose — a model wrongly included here 400s the whole dispatch, while one
+#: wrongly excluded just logs `reasoning_unsupported`.
+_OPENAI_REASONING_PREFIXES = ("o1", "o3", "o4", "gpt-5")
+
+
+def _openai_model_reasons(model_name: str) -> bool:
+    return model_name.lower().startswith(_OPENAI_REASONING_PREFIXES)
+
+
+def _apply_reasoning(
+    model: BaseChatModel, provider: str, model_name: str, budget: int | None
+) -> bool:
     """Turn on extended thinking for a model that supports it (ADR-0015).
 
     Set on the built instance, deliberately — **not** through ``model_params``.
@@ -325,10 +340,24 @@ def _apply_reasoning(model: BaseChatModel, provider: str, budget: int | None) ->
         return True
 
     if provider == "openai":
-        # Reasoning models return a *summary* of their reasoning, not the raw
-        # chain; without asking for it the blocks come back empty.
-        if not hasattr(model, "reasoning"):
+        # Two things have to be true, and the first version of this got both
+        # wrong by only setting `reasoning`.
+        #
+        # 1. Only *some* OpenAI models reason. Sending `reasoning` to one that
+        #    does not is an API error, so a gpt-4o agent with the switch on
+        #    must degrade to "unsupported", not break every dispatch.
+        # 2. Reasoning summaries exist **only on `/v1/responses`**. Chat
+        #    Completions never returns reasoning content — an o-series model
+        #    reasons internally and the tokens are simply not in the response.
+        #    The harness otherwise routes OpenAI to Chat Completions unless the
+        #    model name forces Responses (`_prefers_responses_api`), so without
+        #    flipping the transport here the flag was applied, logged as
+        #    enabled, and produced nothing, for ever.
+        if not _openai_model_reasons(model_name):
             return False
+        if not hasattr(model, "reasoning") or not hasattr(model, "use_responses_api"):
+            return False
+        model.use_responses_api = True  # type: ignore[attr-defined]
         model.reasoning = {"effort": "medium", "summary": "auto"}  # type: ignore[attr-defined]
         return True
 
@@ -524,7 +553,7 @@ async def _compile(cfg: dict[str, Any]) -> tuple[Any, dict[str, str]]:
     if cfg.get("reasoning_enabled"):
         raw_budget = cfg.get("reasoning_budget")
         budget = raw_budget if isinstance(raw_budget, int) else None
-        if _apply_reasoning(model, cfg["provider"], budget):
+        if _apply_reasoning(model, cfg["provider"], cfg["model"], budget):
             # Logged on the success path too. Without it, "I turned it on and
             # saw nothing" has no evidence either way: silence looked identical
             # whether the flag never arrived, the provider declined, or the

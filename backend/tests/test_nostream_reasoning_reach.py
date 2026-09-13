@@ -190,6 +190,13 @@ class _FakeAnthropic:
     max_tokens: Any = None
 
 
+class _FakeOpenAI:
+    """Stands in for ChatOpenAI: has `reasoning` and `use_responses_api`."""
+
+    reasoning: Any = None
+    use_responses_api: Any = None
+
+
 class _FakeOllama:
     """No reasoning fields at all — the unsupported case."""
 
@@ -200,7 +207,7 @@ def test_anthropic_gets_thinking_and_headroom_under_max_tokens() -> None:
     from harness.subagent_factory import _apply_reasoning
 
     model = _FakeAnthropic()
-    assert _apply_reasoning(model, "anthropic", 4096) is True  # type: ignore[arg-type]
+    assert _apply_reasoning(model, "anthropic", "claude-sonnet-4-6", 4096) is True  # type: ignore[arg-type]
     assert model.thinking == {"type": "enabled", "budget_tokens": 4096}
     assert isinstance(model.max_tokens, int)
     assert model.max_tokens > 4096
@@ -210,7 +217,7 @@ def test_anthropic_budget_is_floored_at_the_provider_minimum() -> None:
     from harness.subagent_factory import _MIN_THINKING_BUDGET, _apply_reasoning
 
     model = _FakeAnthropic()
-    _apply_reasoning(model, "anthropic", 16)  # type: ignore[arg-type]
+    _apply_reasoning(model, "anthropic", "claude-sonnet-4-6", 16)  # type: ignore[arg-type]
     assert model.thinking == {"type": "enabled", "budget_tokens": _MIN_THINKING_BUDGET}
 
 
@@ -219,7 +226,7 @@ def test_a_generous_max_tokens_is_left_alone() -> None:
 
     model = _FakeAnthropic()
     model.max_tokens = 64000
-    _apply_reasoning(model, "anthropic", 2048)  # type: ignore[arg-type]
+    _apply_reasoning(model, "anthropic", "claude-sonnet-4-6", 2048)  # type: ignore[arg-type]
     assert model.max_tokens == 64000
 
 
@@ -228,7 +235,45 @@ def test_unsupported_provider_changes_nothing_and_says_so() -> None:
     instead of leaving the user wondering why nothing appeared."""
     from harness.subagent_factory import _apply_reasoning
 
-    assert _apply_reasoning(_FakeOllama(), "ollama", 4096) is False  # type: ignore[arg-type]
+    assert _apply_reasoning(_FakeOllama(), "ollama", "llama3", 4096) is False  # type: ignore[arg-type]
     # And a provider we do map, on a model object lacking the field, is also
     # honest rather than crashing the dispatch.
-    assert _apply_reasoning(_FakeOllama(), "anthropic", 4096) is False  # type: ignore[arg-type]
+    assert _apply_reasoning(_FakeOllama(), "anthropic", "claude-sonnet-4-6", 4096) is False  # type: ignore[arg-type]
+
+
+def test_openai_reasoning_forces_the_responses_transport() -> None:
+    """Reasoning summaries exist ONLY on /v1/responses.
+
+    The harness routes OpenAI to Chat Completions unless the model name forces
+    otherwise, and Chat Completions never returns reasoning content — the model
+    reasons internally and the tokens are simply not in the response. Setting
+    `reasoning` without flipping the transport is the bug that made the feature
+    log itself as enabled and then produce nothing, for ever.
+    """
+    from harness.subagent_factory import _apply_reasoning
+
+    model = _FakeOpenAI()
+    assert _apply_reasoning(model, "openai", "o3-mini", None) is True  # type: ignore[arg-type]
+    assert model.use_responses_api is True
+    assert model.reasoning == {"effort": "medium", "summary": "auto"}
+
+
+def test_openai_model_that_does_not_reason_is_declined() -> None:
+    """Sending `reasoning` to gpt-4o is an API error, so an agent left on a
+    non-reasoning model must degrade to unsupported rather than breaking every
+    dispatch it makes."""
+    from harness.subagent_factory import _apply_reasoning
+
+    model = _FakeOpenAI()
+    assert _apply_reasoning(model, "openai", "gpt-4o", None) is False  # type: ignore[arg-type]
+    assert model.reasoning is None
+    assert model.use_responses_api is None
+
+
+def test_openai_reasoning_families() -> None:
+    from harness.subagent_factory import _openai_model_reasons
+
+    for name in ("o1", "o3-mini", "o4-mini", "gpt-5", "gpt-5.6-luna", "GPT-5-MINI"):
+        assert _openai_model_reasons(name) is True, name
+    for name in ("gpt-4o", "gpt-4.1", "chatgpt-4o-latest", ""):
+        assert _openai_model_reasons(name) is False, name
