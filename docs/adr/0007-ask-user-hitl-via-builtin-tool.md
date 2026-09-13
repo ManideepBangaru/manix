@@ -193,9 +193,11 @@ preference — past 3 distinct asks the tool returns an explicit "stop
 asking, answer now" tool result. If LangSmith shows the cap firing often,
 the prompt tightens.
 
-**Sub-sub-agents do not get `ask_user`.** Sub-sub-agents are background
-workers; pausing them for a user prompt would be jarring. The parent
-deepagent consolidates questions.
+**Sub-sub-agents do not get `ask_user`.** *[Amended v1.12 — this is true of
+every helper the user configures, and false for the auto-added
+`general-purpose` one. See the note at the top of this ADR.]* Sub-sub-agents
+are background workers; pausing them for a user prompt would be jarring. The
+parent deepagent consolidates questions.
 
 **HITL stacking.** A subagent with `require_tool_approval = true` AND
 `ask_user_enabled = true` can interrupt for both reasons in the same
