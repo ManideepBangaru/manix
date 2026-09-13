@@ -176,3 +176,59 @@ def test_collect_survives_a_message_whose_blocks_will_not_parse() -> None:
     out: list[str] = []
     _collect_reasoning(out, (_Exploding(), {}))
     assert out == []
+
+
+# ---------------------------------------------------------------------------
+# Provider configuration
+# ---------------------------------------------------------------------------
+
+
+class _FakeAnthropic:
+    """Stands in for ChatAnthropic: has `thinking` and `max_tokens` fields."""
+
+    thinking: Any = None
+    max_tokens: Any = None
+
+
+class _FakeOllama:
+    """No reasoning fields at all — the unsupported case."""
+
+
+def test_anthropic_gets_thinking_and_headroom_under_max_tokens() -> None:
+    """The budget is spent INSIDE max_tokens, so a cap below it is an API
+    error rather than a shorter answer."""
+    from harness.subagent_factory import _apply_reasoning
+
+    model = _FakeAnthropic()
+    assert _apply_reasoning(model, "anthropic", 4096) is True  # type: ignore[arg-type]
+    assert model.thinking == {"type": "enabled", "budget_tokens": 4096}
+    assert isinstance(model.max_tokens, int)
+    assert model.max_tokens > 4096
+
+
+def test_anthropic_budget_is_floored_at_the_provider_minimum() -> None:
+    from harness.subagent_factory import _MIN_THINKING_BUDGET, _apply_reasoning
+
+    model = _FakeAnthropic()
+    _apply_reasoning(model, "anthropic", 16)  # type: ignore[arg-type]
+    assert model.thinking == {"type": "enabled", "budget_tokens": _MIN_THINKING_BUDGET}
+
+
+def test_a_generous_max_tokens_is_left_alone() -> None:
+    from harness.subagent_factory import _apply_reasoning
+
+    model = _FakeAnthropic()
+    model.max_tokens = 64000
+    _apply_reasoning(model, "anthropic", 2048)  # type: ignore[arg-type]
+    assert model.max_tokens == 64000
+
+
+def test_unsupported_provider_changes_nothing_and_says_so() -> None:
+    """Returning False is what makes the caller log `reasoning_unsupported`
+    instead of leaving the user wondering why nothing appeared."""
+    from harness.subagent_factory import _apply_reasoning
+
+    assert _apply_reasoning(_FakeOllama(), "ollama", 4096) is False  # type: ignore[arg-type]
+    # And a provider we do map, on a model object lacking the field, is also
+    # honest rather than crashing the dispatch.
+    assert _apply_reasoning(_FakeOllama(), "anthropic", 4096) is False  # type: ignore[arg-type]

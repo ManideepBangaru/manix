@@ -694,6 +694,13 @@ async def test_agent(request: Request) -> Response:
         # otherwise default-on so the test panel surfaces the chip UI for
         # unsaved configs too.
         "ask_user_enabled": True,
+        # Off in the test panel regardless of the saved agent: the panel is a
+        # one-shot prompt-iteration surface with no Activity Panel, so
+        # reasoning would be captured nowhere and billed anyway. Stated
+        # explicitly because `build_transient` requires every key the loader
+        # returns — an omission here reads as an oversight.
+        "reasoning_enabled": False,
+        "reasoning_budget": None,
         "version": 0,
         "skills": [],
         "mcps": [],

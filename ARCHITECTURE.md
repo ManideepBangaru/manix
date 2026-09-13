@@ -2494,3 +2494,43 @@ be proven on one agent first; it now has a switch.
 `frontend/components/agent-form/__tests__/reasoningPayload.test.ts` (new, 4 tests).
 
 **Classification.** Tweak — one additive response field, one form section.
+
+---
+
+### 2026-09-13 — Fix: reasoning was silently off, the loader never selected it
+
+The toggle saved, the panel was wired, the migration ran — and reasoning never
+appeared, because `_load_agent_full` selects an **explicit column list** and the
+two new columns were not in it. `cfg.get("reasoning_enabled")` returned `None`,
+`_apply_reasoning` was never called, and nothing anywhere logged a thing.
+
+That is the failure mode of an explicit column list: adding a column to the
+schema, the API and the UI leaves the read path silently behind, and the feature
+is off with no error to follow.
+
+- The list is now `_AGENT_COLUMNS`, a named constant, with
+  `test_agent_config_columns.py` asserting every key `_compile` reads is in it.
+  A future column that repeats this mistake fails a test instead of shipping.
+- `POST /agents/test` builds its config dict by hand and so under-supplied the
+  same keys. Reasoning stays **off** there on purpose — the test panel has no
+  Activity Panel, so it would be captured nowhere and billed anyway — but it is
+  now stated rather than omitted, since `build_transient` requires every key the
+  loader returns.
+- `_apply_reasoning` gained direct tests: the Anthropic `max_tokens` headroom
+  (the budget is spent *inside* `max_tokens`, so a cap below it is an API error,
+  not a shorter answer), the 1024 floor, that a generous existing `max_tokens`
+  is left alone, and that an unsupported provider returns False so the caller
+  logs `reasoning_unsupported` rather than the user being left to wonder.
+
+**Also corrected:** an existing thread *does* pick up a changed agent config.
+`build_subagent` always loads the current row and rebuilds when `version`
+changes; the thread's snapshot is recorded for the drift warning only, since
+historical replay is still deferred. Earlier advice in this session to "start a
+new chat" to see reasoning was wrong.
+
+**Files.** `backend/src/harness/subagent_factory.py`,
+`backend/src/harness/control_plane/agents.py`,
+`backend/tests/test_agent_config_columns.py` (new, 2 tests),
+`backend/tests/test_nostream_reasoning_reach.py` (+4 tests).
+
+**Classification.** Tweak — a bug fix in the read path plus its regression test.

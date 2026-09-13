@@ -202,15 +202,27 @@ async def build_transient(cfg: dict[str, Any]) -> tuple[Any, dict[str, str]]:
 # ---------------------------------------------------------------------------
 
 
+#: Columns `_compile` reads off the config row.
+#:
+#: An explicit list, not `SELECT *` — but that means **a new agent_configs
+#: column is invisible here until it is added**, and invisible silently:
+#: `cfg.get(...)` just returns None and the feature is quietly off. That is
+#: exactly what happened to `reasoning_enabled` on its first day. Anything
+#: `_compile` or `build_subagent` reads must appear here, and
+#: `test_agent_columns_cover_what_compile_reads` checks it.
+_AGENT_COLUMNS = (
+    "id::text, owner_id, name, description, provider, model, "
+    "model_params, system_prompt, require_tool_approval, "
+    "ask_user_enabled, reasoning_enabled, reasoning_budget, version"
+)
+
+
 async def _load_agent_full(agent_id: str) -> dict[str, Any] | None:
     async with connection() as conn:
         row = (
             await conn.execute(
                 text(
-                    "SELECT id::text, owner_id, name, description, provider, model, "
-                    "model_params, system_prompt, require_tool_approval, "
-                    "ask_user_enabled, version "
-                    "FROM agent_configs WHERE id = :id"
+                    f"SELECT {_AGENT_COLUMNS} FROM agent_configs WHERE id = :id"
                 ),
                 {"id": agent_id},
             )
