@@ -1008,6 +1008,13 @@ kbd {
 }
 .rf-marquee {
   overflow: hidden;
+  /* `overflow: hidden` clips BOTH axes — CSS has no overflow-x-only, since a
+   * hidden axis forces the other to `auto`. The cards sit flush against the
+   * row, so the hover lift and its border were being cut off along the top and
+   * bottom edges. Pad the clip box out and pull it back with a matching
+   * negative margin: the row occupies the same space, with room to breathe. */
+  padding-block: 4px;
+  margin-block: -4px;
   /* Fade the cards out at both edges instead of clipping them mid-word. */
   -webkit-mask-image: linear-gradient(90deg, transparent, #000 7%, #000 93%, transparent);
   mask-image: linear-gradient(90deg, transparent, #000 7%, #000 93%, transparent);
@@ -1222,6 +1229,12 @@ kbd {
   transition: transform 160ms ease;
 }
 .rf-sa-thought[open] .arrow { transform: rotate(90deg); }
+.rf-sa-thought .label {
+  display: inline-block; margin-right: 7px;
+  font-size: 9.5px; font-weight: 700; letter-spacing: 0.07em; text-transform: uppercase;
+  color: var(--fg-faint);
+  vertical-align: 1px;
+}
 .rf-sa-thought .body {
   overflow: hidden;
   display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2;

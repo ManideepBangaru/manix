@@ -18,11 +18,14 @@ import {
 
 interface Props {
   timeline: ActivityTimeline;
+  /** The user message this turn answered. Used only to suppress a brief that
+   *  is a verbatim echo of it. */
+  requestText?: string;
   forceActive?: boolean;
   defaultOpen?: boolean;
 }
 
-function ActivityPanelImpl({ timeline, forceActive, defaultOpen }: Props) {
+function ActivityPanelImpl({ timeline, forceActive, defaultOpen, requestText }: Props) {
   const isLive = forceActive || timeline.status === "active";
   const [userToggled, setUserToggled] = useState<boolean | null>(null);
 
@@ -97,7 +100,12 @@ function ActivityPanelImpl({ timeline, forceActive, defaultOpen }: Props) {
               </div>
             ) : null}
             {timeline.subagents.map((row) => (
-              <SubagentRowView key={`sa-${row.callId}`} row={row} live={isLive} />
+              <SubagentRowView
+                key={`sa-${row.callId}`}
+                row={row}
+                live={isLive}
+                requestText={requestText}
+              />
             ))}
           </div>
         </div>
@@ -106,7 +114,15 @@ function ActivityPanelImpl({ timeline, forceActive, defaultOpen }: Props) {
   );
 }
 
-function SubagentRowView({ row, live }: { row: SubagentRow; live: boolean }) {
+function SubagentRowView({
+  row,
+  live,
+  requestText,
+}: {
+  row: SubagentRow;
+  live: boolean;
+  requestText?: string;
+}) {
   const elapsedMs = useElapsed(
     row.startedAt,
     (row.status === "running" || row.status === "awaiting") && live
@@ -133,14 +149,23 @@ function SubagentRowView({ row, live }: { row: SubagentRow; live: boolean }) {
         <span style={{ flex: 1 }} />
         <span className="rf-sa-elapsed">{elapsedLabel}</span>
       </div>
-      {row.task ? (
-        // The brief this specialist was given — the closest thing the panel has
-        // to "what it was thinking". Clamped to two lines closed, full text
-        // open; one <summary> either way, so the text is never duplicated.
+      {row.task && !isEchoOfRequest(row.task, requestText) ? (
+        // The BRIEF — the task the router handed this specialist. Labelled,
+        // because unlabelled prose in a card headed "Thought for 8s" reads as
+        // the model's reasoning, which it is not. (That is ADR-0015, and it is
+        // not built.) On a simple single-specialist request the router often
+        // passes the request through nearly verbatim; `isEchoOfRequest` drops
+        // it in that case rather than quoting the user back at themselves.
+        //
+        // Clamped to two lines closed, full text open — one <summary> either
+        // way, so the text exists once.
         <details className="rf-sa-thought">
           <summary>
             <span className="arrow" aria-hidden>›</span>
-            <span className="body">{row.task}</span>
+            <span className="body">
+              <span className="label">Brief</span>
+              {row.task}
+            </span>
           </summary>
         </details>
       ) : null}
@@ -188,6 +213,25 @@ function ChildRowView({ child }: { child: ChildRow }) {
       {child.task ? <span className="rf-child-task">{child.task}</span> : null}
     </div>
   );
+}
+
+/**
+ * Is this brief just the user's own request handed straight back?
+ *
+ * The router writes the task for each specialist, and for a single-agent turn
+ * with nothing to clarify it frequently passes the message through unchanged.
+ * Rendering that under "Thought for 8.4s" shows the user their own sentence and
+ * calls it thinking. Compared on letters and digits only, so punctuation,
+ * casing and whitespace differences do not keep an echo on screen.
+ *
+ * Deliberately equality, not containment: a brief that *includes* the request
+ * plus routing detail is genuinely more than the request, and stays.
+ */
+export function isEchoOfRequest(task: string, requestText?: string): boolean {
+  if (!requestText) return false;
+  const norm = (s: string) => s.toLowerCase().replace(/[^a-z0-9]+/g, "");
+  const t = norm(task);
+  return t.length > 0 && t === norm(requestText);
 }
 
 /**

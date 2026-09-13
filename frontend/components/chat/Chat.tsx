@@ -668,6 +668,13 @@ export function Chat({ threadId }: Props) {
                 {showPanel && timeline ? (
                   <ActivityPanel
                     timeline={timeline}
+                    requestText={
+                      // The user message this turn answered — the panel uses it
+                      // only to suppress a brief that echoes it verbatim.
+                      i > 0 && messages[i - 1].role === "user"
+                        ? messages[i - 1].content
+                        : undefined
+                    }
                     forceActive={panelIsLive}
                     defaultOpen={!isPending && m.id === latestAssistantId}
                   />

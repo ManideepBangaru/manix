@@ -2245,3 +2245,44 @@ with an empty catalog it promised four specialists and routed to nobody.
 `frontend/components/chat/__tests__/EmptyHero.test.tsx` (new, 4 tests).
 
 **Classification.** Tweak — two components and a stylesheet, no schema change.
+
+---
+
+### 2026-09-13 — Marquee hover clipping + the brief stops echoing the request (tweak)
+
+Two things the rebuild surfaced.
+
+**1. The hover border was being cut off.** `.rf-marquee` uses `overflow: hidden`,
+and CSS has no overflow-x-only — a hidden axis forces the other to `auto`, so
+the clip applies vertically too. The cards sit flush against the row, so
+`.rf-suggest:hover`'s 1px lift and its border were clipped along the top and
+bottom edges. Fixed with `padding-block: 4px; margin-block: -4px`: the clip box
+gets room, the row occupies the same space.
+
+**2. The panel's brief was quoting the user back at themselves.** The line under
+a subagent row is the **brief** — the task the router wrote for that specialist —
+not the model's reasoning. On a simple single-agent turn with nothing to
+clarify, the router routinely passes the request through unchanged, so a card
+headed "Thought for 8.4s" showed the user their own sentence and called it
+thinking.
+
+- The line is now labelled `BRIEF`. Unlabelled prose under that header invites
+  exactly the wrong reading.
+- `isEchoOfRequest` drops it when it is the request verbatim, compared on
+  letters and digits only so punctuation and casing cannot keep an echo on
+  screen. Deliberately equality, not containment: a brief that includes the
+  request *plus* routing detail (`MISSING: era, genre`) says more than the
+  request and stays.
+- `Chat` passes the preceding user message down for that comparison, and for
+  nothing else.
+
+**The model's actual reasoning is still not shown** — that is
+[ADR-0015](docs/adr/0015-reasoning-in-the-activity-panel.md), proposed and not
+built. This change stops the panel implying otherwise.
+
+**Files.** `frontend/app/globals.css`,
+`frontend/components/chat/ActivityPanel.tsx`,
+`frontend/components/chat/Chat.tsx`,
+`frontend/components/chat/__tests__/askAnswer.test.ts` (+3 tests).
+
+**Classification.** Tweak — two components and a stylesheet.

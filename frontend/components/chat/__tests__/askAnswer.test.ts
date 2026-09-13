@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { answerText } from "../ActivityPanel";
+import { answerText, isEchoOfRequest } from "../ActivityPanel";
 import type { AskUserQuestion } from "@/lib/control-plane";
 
 const q: AskUserQuestion = {
@@ -30,5 +30,31 @@ describe("answerText", () => {
 
   it("falls back to the raw id when an option is gone", () => {
     expect(answerText(q, { selected: ["vanished"] }, true)).toBe("vanished");
+  });
+});
+
+describe("isEchoOfRequest", () => {
+  const request = "can you help me with all time best hits from hollywood";
+
+  it("drops a brief that is the request handed straight back", () => {
+    // The router often passes a simple single-agent request through unchanged.
+    // Rendering that under "Thought for 8.4s" quotes the user at themselves.
+    expect(isEchoOfRequest(request, request)).toBe(true);
+    expect(isEchoOfRequest("Can you help me with all-time best hits from Hollywood?", request)).toBe(true);
+  });
+
+  it("keeps a brief that says more than the request", () => {
+    expect(
+      isEchoOfRequest(
+        `${request}. Ask clarifying questions first. MISSING: era, genre`,
+        request,
+      ),
+    ).toBe(false);
+    expect(isEchoOfRequest("Recommend five recent comedies", request)).toBe(false);
+  });
+
+  it("keeps the brief when there is no request to compare against", () => {
+    expect(isEchoOfRequest(request, undefined)).toBe(false);
+    expect(isEchoOfRequest("", request)).toBe(false);
   });
 });
