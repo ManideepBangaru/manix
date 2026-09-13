@@ -699,6 +699,43 @@ GET    /providers                   # list of supported providers + their models
 
 ## Design changelog (post-lock)
 
+### 2026-09-13 — Direct-to-agent mode (second graph)
+
+**Change.** New `agent` graph (`harness/direct.py`) registered beside `supervisor`, and the
+composer's `auto-route` chip becomes a real picker. See [ADR-0014](docs/adr/0014-direct-to-agent-mode.md).
+
+**Why.** Every turn paid for a router LLM call even when the user already knew who should answer.
+The supervisor is now **fully bypassed** in direct mode — no routing, no chitchat node, no
+`emit_final` wrapper — so a direct turn costs exactly one dispatch.
+
+Rejected a `force_agent` flag on the supervisor: its state is plan-shaped (`stages`,
+`stage_outputs`, dependency splicing) and none of it applies, so a bypass would leave every one of
+those channels meaningless on every direct turn. Rejected one-graph-plus-N-assistants, the more
+native answer, because it needs an assistant row lifecycle-synced per agent on every create, rename
+and delete.
+
+Three things the supervisor was silently providing had to be re-provided:
+- **The panel's opening event.** The reducer opens a turn *only* on `router_decided`, so the direct
+  graph emits one with `mode: "direct"`. A new event kind would have been dropped silently by the
+  frontend allowlist.
+- **Post-turn memory extraction**, scheduled from `chitchat_node` and `emit_final_node` — neither
+  runs here, so a direct thread would have stopped learning with no signal.
+- **A replay-stable `call_id`.** It *is* the subagent's `checkpoint_ns`, so a `begin` node seals it
+  into state; a node that re-runs on resume cannot mint one.
+
+**Also.** The `auto-route` chip had been an inert `<span>` — styled, with a chevron implying a menu
+that never existed — next to two equally inert buttons. The chip is now real; the other two are
+removed until they do something.
+
+**Impact.** New `harness/direct.py`, `components/chat/RouteChip.tsx`, ADR-0014;
+`langgraph.json` + `Dockerfile` (second graph), `supervisor.py` (`finished_event` extracted for
+sharing), `Composer.tsx`, `Chat.tsx`, `activityReducer.ts` (`direct` mode, and the `error` field's
+frontend half — a P1 loose end a P7 test caught), agent detail page, `globals.css`.
+Backend 180 → 187; frontend 33 → 35.
+
+**Classification.** Refactor — a new graph and a new run-config key, additive throughout. No schema
+change: the binding rides in thread metadata, which the server already persists.
+
 ### 2026-09-13 — One failing specialist no longer takes the whole turn down
 
 **Change.** `run_subagent` dispatches through a module-level `_run_guarded`: `asyncio.wait_for` with

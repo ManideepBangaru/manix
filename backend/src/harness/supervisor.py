@@ -319,6 +319,36 @@ async def _run_guarded(
         )
 
 
+def finished_event(
+    result: dict[str, Any], stage_idx: int, duration_ms: int
+) -> dict[str, Any]:
+    """The ``subagent_finished`` activity event for one dispatch result.
+
+    Shared with the direct-agent graph, which has no stages but the same
+    per-dispatch story to tell.
+
+    No ``content`` on purpose (ADR-0001): the panel narrates *how*, not *what*.
+    ``error`` is an ADDITIVE field on this existing kind, never a new kind — the
+    frontend's `isActivityLogEntry` is an allowlist with `default: return false`
+    and its reducer switch has no exhaustiveness check, so an unknown kind is
+    dropped before the reducer ever sees it with nothing to catch the mistake.
+    """
+    evt: dict[str, Any] = {
+        "kind": "subagent_finished",
+        "ts": _now(),
+        "stage": stage_idx,
+        "call_id": result["call_id"],
+        "agent_name": result["agent_name"],
+        "agent_id": result.get("agent_id", ""),
+        "transcript": result.get("transcript", []),
+        "transcript_truncated": bool(result.get("transcript_truncated")),
+        "duration_ms": duration_ms,
+    }
+    if result.get("error"):
+        evt["error"] = result["error"]
+    return evt
+
+
 def _dispatch_return(
     result: dict[str, Any],
     stage_idx: int,
@@ -336,23 +366,7 @@ def _dispatch_return(
     event rather than the message — it can carry a provider's raw response body,
     which must not reach the chat bubble.
     """
-    finished_evt: dict[str, Any] = {
-        "kind": "subagent_finished",
-        "ts": _now(),
-        "stage": stage_idx,
-        "call_id": result["call_id"],
-        "agent_name": result["agent_name"],
-        "agent_id": result.get("agent_id", ""),
-        "transcript": result.get("transcript", []),
-        "transcript_truncated": bool(result.get("transcript_truncated")),
-        "duration_ms": duration_ms,
-    }
-    # An ADDITIVE field on the existing kind, never a new kind: the frontend's
-    # `isActivityLogEntry` is an allowlist with `default: return false`, and its
-    # reducer switch has no exhaustiveness check — so a new kind would be
-    # dropped before the reducer ever saw it, with nothing to catch it.
-    if result.get("error"):
-        finished_evt["error"] = result["error"]
+    finished_evt = finished_event(result, stage_idx, duration_ms)
     return {
         "stage_results": [result],
         "stage_outputs": {

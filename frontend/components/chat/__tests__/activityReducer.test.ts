@@ -481,3 +481,61 @@ describe("ask/answer row state", () => {
     expect(t.subagents[0].status).toBe("complete");
   });
 });
+
+// ---------------------------------------------------------------------------
+// P7 — direct-to-agent turns
+// ---------------------------------------------------------------------------
+
+describe("direct mode", () => {
+  it("builds a timeline from a direct turn", () => {
+    // The direct graph emits router_decided too — the reducer opens a turn ONLY
+    // on that kind, so without it the Activity Panel would render nothing for a
+    // direct turn at all.
+    const log: ActivityLogEntry[] = [
+      { kind: "router_decided", ts: ts(0), mode: "direct", rationale: "" },
+      { kind: "subagent_started", ts: ts(5), stage: 0, call_id: "c1", agent_name: "movie-agent", agent_id: "a1", task: "recommend" },
+      {
+        kind: "subagent_finished",
+        ts: ts(60),
+        stage: 0,
+        call_id: "c1",
+        agent_name: "movie-agent",
+        agent_id: "a1",
+        transcript: [],
+        transcript_truncated: false,
+        duration_ms: 55,
+      },
+      { kind: "final_emitted", ts: ts(61), message_id: "m1", mode: "direct", source_agents: ["movie-agent"] },
+    ];
+
+    const t = reduceActivity(log, []).get("m1")!;
+
+    expect(t.mode).toBe("direct");
+    expect(t.status).toBe("collapsed");
+    expect(t.subagents).toHaveLength(1);
+    expect(t.subagents[0].status).toBe("complete");
+  });
+
+  it("marks a failed direct dispatch as an error row", () => {
+    const log: ActivityLogEntry[] = [
+      { kind: "router_decided", ts: ts(0), mode: "direct", rationale: "" },
+      { kind: "subagent_started", ts: ts(5), stage: 0, call_id: "c1", agent_name: "movie-agent", agent_id: "a1", task: "x" },
+      {
+        kind: "subagent_finished",
+        ts: ts(9),
+        stage: 0,
+        call_id: "c1",
+        agent_name: "movie-agent",
+        agent_id: "a1",
+        transcript: [],
+        transcript_truncated: false,
+        duration_ms: 4,
+        error: "LookupError: agent_config gone",
+      },
+      { kind: "final_emitted", ts: ts(10), message_id: "m2", mode: "direct", source_agents: ["movie-agent"] },
+    ];
+
+    const t = reduceActivity(log, []).get("m2")!;
+    expect(t.subagents[0].status).toBe("error");
+  });
+});

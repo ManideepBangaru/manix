@@ -27,7 +27,8 @@
 export type RouterDecidedEntry = {
   kind: "router_decided";
   ts: string;
-  mode: "chitchat" | "delegate";
+  /** "direct" = a direct-to-agent turn, no supervisor in the loop. */
+  mode: "chitchat" | "delegate" | "direct";
   rationale: string;
   /** Older backends copied the whole plan in here. Never read — each task is
    *  already carried per-agent in `subagent_started.task`. Optional so
@@ -72,6 +73,17 @@ export type SubagentFinishedEntry = {
   transcript: unknown[];
   transcript_truncated: boolean;
   duration_ms: number;
+  /** Present only when the dispatch failed — a timeout, a provider error, or
+   *  an agent that vanished between plan and dispatch. Carries the technical
+   *  string (`"RuntimeError: ..."`) for the panel and the logs; the
+   *  user-facing note lives in the message content, deliberately separate
+   *  because a provider error can embed the raw response body.
+   *
+   *  An ADDITIVE field on this existing kind rather than a new
+   *  `subagent_failed` kind: `isActivityLogEntry` is an allowlist with
+   *  `default: return false`, and the switch below has no exhaustiveness
+   *  check, so an unknown kind would be dropped before the reducer saw it. */
+  error?: string;
 };
 
 export type ChitchatRepliedEntry = {
@@ -85,7 +97,8 @@ export type FinalEmittedEntry = {
   kind: "final_emitted";
   ts: string;
   message_id: string;
-  mode: "chitchat" | "delegate";
+  /** "direct" = a direct-to-agent turn, no supervisor in the loop. */
+  mode: "chitchat" | "delegate" | "direct";
   source_agents: string[];
 };
 
@@ -181,7 +194,7 @@ export interface SubagentRow {
 export interface ActivityTimeline {
   turnId: string; // final_emitted/chitchat_replied.message_id, else IN_FLIGHT
   status: "active" | "collapsed"; // collapsing is a transient UI-only state
-  mode: "chitchat" | "delegate" | "unknown";
+  mode: "chitchat" | "delegate" | "direct" | "unknown";
   rationale: string;
   startedAt: number; // ms epoch — first router_decided.ts
   finishedAt: number | null; // final_emitted.ts (or chitchat_replied.ts)
@@ -280,7 +293,11 @@ export function reduceActivity(
       case "subagent_finished": {
         const existing = current.subagentsByCallId.get(entry.call_id);
         if (existing) {
-          existing.status = "complete";
+          // `error` is present only when the dispatch failed — a timeout, a
+          // provider error, or an agent that vanished between plan and
+          // dispatch. It carries the technical string for the panel; the
+          // user-facing note is in the message itself.
+          existing.status = entry.error ? "error" : "complete";
           existing.finishedAt = parseTs(entry.ts);
           existing.durationMs = entry.duration_ms;
           // Persisted transcript carries tool calls — project them in if the

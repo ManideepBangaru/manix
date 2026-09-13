@@ -4,7 +4,7 @@ import { useStream } from "@langchain/langgraph-sdk/react";
 import type { StreamMode } from "@langchain/langgraph-sdk";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { env } from "@/lib/env";
-import { titleThread } from "@/lib/control-plane";
+import { listAgents, titleThread } from "@/lib/control-plane";
 import { toast } from "@/components/ui/Toast";
 import { Icons } from "@/components/icons";
 import { Composer } from "./Composer";
@@ -33,6 +33,20 @@ import { errorText, normaliseMessages } from "./messages";
  */
 const STREAM_MODE: StreamMode[] = ["values", "updates", "custom"];
 
+/** Graph id of the direct-to-agent graph, registered in `langgraph.json`. */
+const DIRECT_ASSISTANT_ID = "agent";
+
+export interface BoundAgent {
+  id: string;
+  name: string;
+}
+
+interface AgentOption {
+  id: string;
+  name: string;
+  description?: string;
+}
+
 interface Props {
   threadId?: string;
 }
@@ -57,6 +71,16 @@ export function Chat({ threadId }: Props) {
   // not the same state as being asked, so it gets its own flag.
   const [resuming, setResuming] = useState(false);
 
+  // Which agent this thread talks to. `null` = auto-route through the
+  // supervisor, which is the historical behaviour and stays the default.
+  //
+  // Per THREAD, not per message: the two modes run different graphs with
+  // different state shapes, so a thread that switched mid-conversation would
+  // have a half-routed transcript and inconsistent checkpoint namespaces. The
+  // picker locks as soon as the thread has a message.
+  const [boundAgent, setBoundAgent] = useState<BoundAgent | null>(null);
+  const [agents, setAgents] = useState<AgentOption[]>([]);
+
   // Activity stream — owns its own custom-event accumulator. The hook
   // returns a stable `pushCustomEvent` callback we forward via a ref so the
   // `useStream` constructor only needs to capture a stable shim.
@@ -67,7 +91,9 @@ export function Chat({ threadId }: Props) {
     activity_log?: ActivityLogEntry[];
   }>({
     apiUrl: env.apiUrl,
-    assistantId: env.assistantId,
+    // The graph itself changes with the mode: "supervisor" routes and fans
+    // out, "agent" dispatches one specialist with no router call at all.
+    assistantId: boundAgent ? DIRECT_ASSISTANT_ID : env.assistantId,
     threadId: activeThreadId,
     // 25, not 200. The only consumer of history is `getMessagesMetadata` for
     // branch navigation, and that walk is O(messages x states) — at 200 it was
@@ -129,6 +155,66 @@ export function Chat({ threadId }: Props) {
     liveThreadIdRef.current = threadId;
     setActiveThreadId(threadId);
     setHasRendered(false);
+    // A new thread starts unbound; an existing one has its binding restored
+    // below. Clearing here stops the previous thread's agent leaking into the
+    // next one, since Chat is never remounted on thread navigation.
+    setBoundAgent(null);
+  }, [threadId]);
+
+  // Agents offered by the picker. Enabled-only: a disabled agent is not
+  // dispatchable, and `build_chat_model` would reject it at run time anyway.
+  useEffect(() => {
+    let cancelled = false;
+    listAgents()
+      .then((rows) => {
+        if (cancelled) return;
+        const opts = rows
+          .filter((a) => a.subagent_enabled !== false)
+          .map((a) => ({ id: a.id, name: a.name, description: a.description }));
+        setAgents(opts);
+        // `/chat?agent=<id>` — the "Chat with this agent" entry point. Only
+        // honoured on a thread that does not exist yet; an existing thread's
+        // binding is whatever it was started with.
+        if (threadId || typeof window === "undefined") return;
+        const wanted = new URLSearchParams(window.location.search).get("agent");
+        if (!wanted) return;
+        const match = opts.find((o) => o.id === wanted);
+        if (match) setBoundAgent({ id: match.id, name: match.name });
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [threadId]);
+
+  // Restore the binding when an existing thread is opened.
+  //
+  // Read from thread metadata rather than local state: the binding has to
+  // survive a reload and follow the thread across devices. The SDK client is
+  // the native way in — there is no single-thread control-plane route, and
+  // adding one just for this would duplicate what the server already exposes.
+  useEffect(() => {
+    if (!threadId) return;
+    let cancelled = false;
+    const client = (stream as unknown as { client?: { threads?: { get: (id: string) => Promise<{ metadata?: Record<string, unknown> }> } } }).client;
+    if (!client?.threads?.get) return;
+    client.threads
+      .get(threadId)
+      .then((t) => {
+        if (cancelled) return;
+        const meta = t?.metadata ?? {};
+        const id = typeof meta.agent_id === "string" ? meta.agent_id : null;
+        if (!id) return;
+        const name =
+          typeof meta.agent_name === "string" ? meta.agent_name : "agent";
+        setBoundAgent({ id, name });
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [threadId]);
 
   const realMessages: DisplayMessage[] = useMemo(
@@ -149,7 +235,7 @@ export function Chat({ threadId }: Props) {
   const pendingSlotId = useMemo(() => {
     const inFlight = activity.inFlight;
     if (!inFlight) return null;
-    if (inFlight.mode !== "delegate") return null;
+    if (inFlight.mode !== "delegate" && inFlight.mode !== "direct") return null;
     const lastIsAssistant =
       realMessages.length > 0 &&
       realMessages[realMessages.length - 1].role === "assistant";
@@ -281,6 +367,15 @@ export function Chat({ threadId }: Props) {
       .map((r) => r.agentName);
   }, [activity.inFlight, interruptValue]);
 
+  // `agent_id` rides in run config for the graph to read, and in metadata so
+  // it lands on the thread — that is what makes the binding survive a reload.
+  const runConfigurable: Record<string, unknown> = boundAgent
+    ? { owner_id: env.ownerId, agent_id: boundAgent.id }
+    : { owner_id: env.ownerId };
+  const runMetadata: Record<string, unknown> = boundAgent
+    ? { owner_id: env.ownerId, agent_id: boundAgent.id, agent_name: boundAgent.name }
+    : { owner_id: env.ownerId };
+
   function send(text: string) {
     lastSentRef.current = text;
     const isFirstMessage = (stream.messages?.length ?? 0) === 0;
@@ -291,8 +386,8 @@ export function Chat({ threadId }: Props) {
     stream.submit(
       { messages: [{ type: "human", content: text }] },
       {
-        config: { configurable: { owner_id: env.ownerId } },
-        metadata: { owner_id: env.ownerId },
+        config: { configurable: runConfigurable },
+        metadata: runMetadata,
         streamMode: STREAM_MODE,
         optimisticValues: (prev) => ({
           ...prev,
@@ -320,6 +415,7 @@ export function Chat({ threadId }: Props) {
     setResuming(true);
     return stream.submit(undefined, {
       command: { resume: id ? { [id]: decision } : decision },
+      config: { configurable: runConfigurable },
       streamMode: STREAM_MODE,
     }) as unknown as Promise<void>;
   }
@@ -338,8 +434,8 @@ export function Chat({ threadId }: Props) {
       { messages: [{ type: orig.type ?? "human", content: newContent }] },
       {
         checkpoint,
-        config: { configurable: { owner_id: env.ownerId } },
-        metadata: { owner_id: env.ownerId },
+        config: { configurable: runConfigurable },
+        metadata: runMetadata,
         streamMode: STREAM_MODE,
         optimisticValues: (prev) => {
           const list = (prev?.messages ?? []) as Array<{ id?: string; type: string; content: string }>;
@@ -442,7 +538,7 @@ export function Chat({ threadId }: Props) {
         <div key={threadId ?? "new"} className="fade-in rf-chat-inner">
           <ConfigDriftBanner threadId={threadId} />
           {showInitialSkeleton ? <ThreadLoadingSkeleton /> : null}
-          {showEmpty ? <EmptyHero /> : null}
+          {showEmpty ? <EmptyHero agent={boundAgent} /> : null}
 
           {messages.map((m, i) => {
             const isUser = m.role === "user";
@@ -468,7 +564,8 @@ export function Chat({ threadId }: Props) {
             // the post-completion stream-in reveal never fires. Treat
             // delegate replies as non-streaming so isFresh alone drives the
             // typewriter.
-            const isDelegateReply = liveTimeline?.mode === "delegate";
+            const isDelegateReply =
+              liveTimeline?.mode === "delegate" || liveTimeline?.mode === "direct";
             const isStreamingAsst =
               !isDelegateReply && isLastAsst && stream.isLoading && !isPending;
             // Pin the latest non-null timeline by slot, then read back from
@@ -483,8 +580,13 @@ export function Chat({ threadId }: Props) {
             // Activity Panel narrates the multi-agent system. Chitchat is
             // a single supervisor LLM call with nothing to narrate — render
             // panels only for delegate-mode turns.
+            // Chitchat is a single supervisor LLM call with nothing to
+            // narrate. Delegate and direct both dispatch a real specialist, so
+            // both get a panel.
             const showPanel =
-              isAssistant && !!timeline && timeline.mode === "delegate";
+              isAssistant &&
+              !!timeline &&
+              (timeline.mode === "delegate" || timeline.mode === "direct");
             const panelIsLive = !keyedTimeline && isLastAsst && stream.isLoading;
             return (
               <div key={reactKey}>
@@ -580,6 +682,13 @@ export function Chat({ threadId }: Props) {
             disabled={stream.isLoading || interruptPending}
             running={stream.isLoading && !interruptPending}
             onStop={() => stream.stop()}
+            route={boundAgent}
+            routeOptions={agents}
+            onRouteChange={setBoundAgent}
+            // Locked once the thread has a message: the two modes are
+            // different graphs with different state, so switching mid-thread
+            // would leave a half-routed transcript behind.
+            routeLocked={messages.length > 0}
           />
         </div>
       </div>
@@ -587,7 +696,7 @@ export function Chat({ threadId }: Props) {
   );
 }
 
-function EmptyHero() {
+function EmptyHero({ agent }: { agent: BoundAgent | null }) {
   const suggestions = [
     { icon: Icons.Tool, title: "Trace a backend regression", sub: "Engineer reads the repo, follows the call graph, proposes a patch." },
     { icon: Icons.Stack, title: "Query the warehouse", sub: "Analyst opens a read-only session, writes SQL, charts the result." },
@@ -600,8 +709,12 @@ function EmptyHero() {
         <div className="rf-empty-icon">
           <Icons.Sparkle size={26} />
         </div>
-        <h1>What should we work on?</h1>
-        <p className="sub">The supervisor will pick a subagent and brief them. You stay in the loop and approve anything risky.</p>
+        <h1>{agent ? `What should ${agent.name} work on?` : "What should we work on?"}</h1>
+        <p className="sub">
+          {agent
+            ? `Talking to ${agent.name} directly — no routing, no supervisor in between. You stay in the loop and approve anything risky.`
+            : "The supervisor will pick a subagent and brief them. You stay in the loop and approve anything risky."}
+        </p>
       </div>
       <div className="rf-suggest-grid">
         {suggestions.map((s) => (
@@ -615,7 +728,7 @@ function EmptyHero() {
         ))}
       </div>
       <div className="rf-empty-foot">
-        <span>Manix routes to your subagents</span>
+        <span>{agent ? `Direct to ${agent.name}` : "Manix routes to your subagents"}</span>
         <span className="dotsep" />
         <span><kbd>⌘K</kbd> for everything</span>
       </div>
